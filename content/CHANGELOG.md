@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-11-30
+
+### Changed
+- Scrolling with the contents list open is much lighter: the list draws only the entries in view, and is built again only when the highlighted entry changes, not on every page. Scrolling a large Markdown file or a long book with the sidebar open takes about half the CPU it did.
+- **Link previews** open once Ctrl (Cmd on a Mac) has been held over a link for a moment, so Ctrl+C, Ctrl+F or Ctrl+wheel over a link no longer opens a card, and pointing at a link no longer takes focus from the find field.
+- Floating cards: scrolling or zooming closes a link's preview or the Look up card, and only one is open at a time. Enter follows the card (Go there, Go to note, Open in browser). A footnote's card looks like a link's preview. Buttons on the cards look like buttons, and a long title shows in full on hover. The Look up card opens below the selected text rather than over it, a failed lookup has **Try again**, and the keys that move through a document (arrows, Page Up and Down, Space, Home, End) close the card and go on to the page.
+- While **Private reading** is on, an icon in the title bar says so; click it to turn Private reading off. The command palette has Private reading on or off, and library search says documents opened meanwhile aren't added.
+- The tab close button is a larger target, and on a narrow tab it no longer shows a square of a different shade.
+- With animations off, a setting found by search is marked without fading.
+
+### Fixed
+- The Markdown editor's undo history kept a full copy of the file for every Backspace, Delete or Enter (up to 200 of them): in a 1 MB file, 200 Backspaces took about 200 MB. It now keeps only what changed, a few bytes each, and a key press no longer copies or rescans the whole file.
+- The Markdown editor no longer jumps a whole screen when the caret moves past the bottom edge (Enter or Down on the last line in view); it scrolls just enough.
+- A failed Markdown save showed in green and disappeared after three seconds. It now shows in red until the next edit or save.
+- Pages no longer flash white before they are drawn in the Dark, Soft grey and theme page colours.
+- The keyboard highlight in menus, the menu bar and the command palette is visible in dark themes.
+- Graphics memory kept after use is freed: deep zoom's tiles in a hidden or closed tab (up to 128 MB a tab), Mermaid diagrams drawn at earlier zoom levels, and the page previews of Page tools and Combine once they close.
+- Back to page N no longer covers the markup toolbar.
+- Mac: shortcuts in Settings' descriptions say Cmd, not Ctrl.
+- Markdown: a picture's file is looked for at most every two seconds and math is read once, not on every frame.
+
 ## [1.8.0] - 2026-11-30
 
 ### Added
