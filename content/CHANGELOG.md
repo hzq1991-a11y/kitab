@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-11-30
+
+### Added
+- **Look up** selected text from the right-click menu: Wikipedia, Wiktionary, Google, DuckDuckGo, Bing, and translation with Google Translate or DeepL, each with its logo, opening in your browser ([#35](https://github.com/t21dev/kitab/issues/35), [#33](https://github.com/t21dev/kitab/issues/33)). Settings › Reading › Look up chooses which sites are listed, the language for Wikipedia, Wiktionary and translations (your computer's by default), or turns it off. Not offered where a document forbids copying its text.
+- **Wikipedia and Wiktionary inside Kitab**: turn on Settings › Reading › Look up › Show Wikipedia and Wiktionary inside Kitab, and they open in a card beside the page instead of the browser: the article's summary, or the word's meanings, pronunciation and origin. While it loads, the card shows the shape of the text to come. Off by default, since Kitab then asks the wiki itself.
+- Flatpak: network access, for the Wikipedia and Wiktionary card (and remote images you allow in a file).
+- **Private reading**, in Settings › Reading: Kitab doesn't remember what you read. Tabs aren't reopened (it starts on Home), files you open stay out of Recent and the library, and no reading position, reading time or search index is saved. Bookmarks and highlights last until the file closes; in a PDF, Save writes highlights into the file, and Kitab asks before closing one with unsaved highlights. Off by default; turning it on explains all this first. History from before stays until you clear it (Settings › Advanced).
+
+- **See where a link goes without going** ([#36](https://github.com/t21dev/kitab/issues/36)): hold Ctrl (Cmd on a Mac) and point at a link to another place in a PDF, or Ctrl+click or right-click it, and a small card shows where it goes: a citation's reference as text, or a figure, a table or a section as that part of its page (trimmed to what's on it, in your page colour, with a mark where the link lands), with **Go there**. Esc closes it. On by default; Settings › Reading › Link previews turns it off. A link's tooltip says how to preview it.
+- After following a link within a PDF, **Back to page N** floats at the top for a few seconds (Alt+Left works too).
+
+### Changed
+- Editing Markdown, the source and the preview scroll together ([#37](https://github.com/t21dev/kitab/issues/37)): scroll either side and the other shows the same place, matched through each block's source lines, and both reach the end together. The preview shades the block with the caret's line, as the editor shades the line, and clicking a block in the preview puts the source's caret on it.
+
+### Fixed
+- macOS: Kitab no longer takes `.cbz`, `.cbr` and `.cb7` files over from other comic readers, which cost them their cover thumbnails in Finder. Kitab now uses the identifiers those apps share for comic archives ([#34](https://github.com/t21dev/kitab/issues/34)).
+
 ## [1.7.1] - 2026-11-28
 
 ### Added
