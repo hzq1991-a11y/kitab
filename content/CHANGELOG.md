@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-11-30
+
+### Changed
+- **Smoother scrolling**: the mouse wheel's glide keeps to your screen's refresh rate (60, 120, 144, 165 Hz and so on), so pages and Markdown move evenly instead of with a slight shake, and the first turn of the wheel no longer jumps further than the rest.
+- **Middle-click scrolling** moves a little on every frame instead of in jumps of up to 60 pixels at an uneven beat, at the same speeds as before.
+- **Tab bar:** the arrows for tabs hidden past an edge sit beside the tabs instead of over them, as plain chevrons that dim when there's nothing more that way, so pointing at one no longer lights up a tab. Settings › Appearance › Tabs › Show arrows when tabs don't fit hides them (on by default). The arrows and the mouse wheel over the tabs glide the row instead of jumping, and pinned tabs show a pin.
+- The slider in the dock can be dragged as well as clicked, it has room at both ends, and the percentage beside it no longer makes the dock wider when it reaches 100 %.
+- Form fields have a faint outline in your accent colour, so a form that draws no boxes of its own still shows where to fill in.
+
+### Fixed
+- Markdown editor: a click a few hundred lines down a file placed the caret on the line above the one clicked.
+
 ## [1.8.2] - 2026-11-30
 
 ### Changed
