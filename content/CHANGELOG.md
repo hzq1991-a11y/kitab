@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-11-30
+
+### Changed
+- **Tab bar:** when tabs are hidden past an edge, an arrow there brings them into view. Picking a tab that is already in full view no longer moves the row of tabs.
+- **Look up:** a word with several Wikipedia meanings ("Preview may refer to:") lists them, grouped as on Wikipedia, rather than only that first line, whether the word was found by its exact title or by Wikipedia's search. Click a meaning to read its article in the card; the arrow at its top goes back to the list.
+- Floating cards: Esc closes a card first, even while the find field has focus. Up and Down scroll the Look up card's text (the other page keys still go to the page), and the cards' buttons can be reached with Tab.
+- The keyboard's row in menus, the menu bar and the command palette, and picked toggles (markup tools and sizes, print options), stand out more, in dark themes especially.
+- Markdown editor: the caret's line stays clear of the sideways scroll bar at the bottom.
+- Library search reads a new document's text only while no pages are being drawn, so it never slows scrolling just after a large document opens.
+- Crash recovery no longer copies an edited Markdown file's text every three seconds while nothing has changed, and drawing pages, Markdown and pen strokes copies less on every frame.
+
 ## [1.8.1] - 2026-11-30
 
 ### Changed
