@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-01
+
+Home's shelves sort the way you want, by title, file name or date, and cards can show file names. A collection made from a folder now keeps in step with it. And Settings › Advanced backs up your settings and library to one file, ready to restore after a reinstall or on a new computer.
+
+### Added
+- **Sort any shelf** ([#39](https://github.com/t21dev/kitab/issues/39)): All, Favourites, In progress, Finished and each collection have a sort button on the right of Home's shelf row: Recently opened, Title, File name, Recently added or Recently changed. Each shelf remembers its own; numbers sort as numbers ("Part 2" before "Part 10").
+- **Show file names** (Settings › Home): cards on Home name each book by its file name instead of the title inside it, in Covers and List.
+- **Collections that follow their folder** ([#38](https://github.com/t21dev/kitab/issues/38)): a collection made with + From folder, or given one with Add a folder…, keeps in step with it. New files join it and files gone from the folder leave it (the collection, never the library or the disk). Such collections wear a link on their chip. They sync a moment after start-up, and **Sync folders** on Home (or the collection's right-click menu) syncs them now. A folder on a drive that isn't connected is left alone. Stop following its folder ends it; the documents stay. Collections made from a folder before this version can follow it again with Add a folder….
+- **Back up and restore** ([#40](https://github.com/t21dev/kitab/issues/40)), in Settings › Advanced › Backup: one `.zip` with your settings, shortcuts, library, collections, reading places, bookmarks, notes and trusted certificates (not the documents themselves). Restore checks the file and swaps it in the next time Kitab opens, keeping what it replaced in `before-restore/` in the data folder. A backup from another user folder (a new computer, a new user name) has its paths moved to this one.
+- **A moved folder follows in one go**: after Locate… finds a missing book somewhere new, Kitab offers to update the other missing books that moved the same way (a drive with a new letter, a renamed folder), with their watched folders and collections.
+
 ## [1.9.0] - 2026-12-01
 
 Kitab reads more than books and PDFs now. AsciiDoc and MDX open like Markdown; JSON, logs, settings files, `.env`, CSV, subtitles and two dozen other text formats open straight into an editor with syntax colours, folding, find and a minimap; and a `.txt` book turns into its text when you start typing. Every new type has its own document icon and its place in Settings › File types.
