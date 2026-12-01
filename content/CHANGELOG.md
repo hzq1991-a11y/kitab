@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-01
+
+Kitab reads more than books and PDFs now. AsciiDoc and MDX open like Markdown; JSON, logs, settings files, `.env`, CSV, subtitles and two dozen other text formats open straight into an editor with syntax colours, folding, find and a minimap; and a `.txt` book turns into its text when you start typing. Every new type has its own document icon and its place in Settings › File types.
+
+### Added
+
+#### New document formats
+- **AsciiDoc** (`.adoc`, `.asciidoc`) opens like Markdown, with the outline, find, print, read aloud, the editor beside a live preview, live reload and file-manager thumbnails. Kitab reads the document header (title, authors, revision), sections (with Asciidoctor's ids and `:sectnums:`), admonitions, tables (PSV, CSV and DSV, with `cols`, header rows and column spans), bullet, numbered, check and description lists with `+` continuations, listings with syntax colours, literal, quote, verse, sidebar, example and collapsible blocks, images, footnotes, links and cross references, `kbd:`, `btn:` and `menu:`, attributes and `ifdef`/`ifndef`/`ifeval`, STEM (LaTeX) math and Mermaid diagrams. `include::` shows as a link to the file and is never read, and AsciiDoc's raw HTML goes through the same allow-list as Markdown's.
+- **MDX** (`.mdx`) opens like Markdown, with the outline, editor and live reload. Imports, exports and `{/* comments */}` are left out, the Markdown inside components shows as written, and a component with nothing inside (`<Chart />`) shows as its name. Nothing in the file runs.
+
+#### Text and data files, in an editor
+- **JSON, logs, settings files, `.env` and more open straight into an editor**, with no Edit button: line numbers, syntax colours, undo, Ctrl+S to save, find (Ctrl+F), a right-click menu (undo, redo, cut, copy, paste, select all, save, the file's path and folder) and a dot on the tab while something is unsaved.
+- The formats, each named in the tab, the toolbar and the status bar ("TOML", "Git ignore list", "systemd service", "Subtitles"…) and coloured by what it is:
+  - JSON and its relatives: `.json`, `.jsonc`, `.json5`, `.geojson`, `.webmanifest`, `.har`, `.code-workspace`, `.jsonl` and `.ndjson`, and `.babelrc`, `.eslintrc`, `.prettierrc` and the like;
+  - settings: `.ini`, `.cfg`, `.conf`, `.toml`, `.properties`, `.editorconfig`, `.gitconfig`, `.gitmodules`, `.npmrc`; Linux `.desktop` files and systemd `.service`, `.timer`, `.socket` and `.mount` units; Windows `.inf`, `.url` and `.reg` files;
+  - `.env` files (`.env`, `.env.local`, `prod.env`), logs, CSV and TSV (separators, numbers and quoted fields coloured), `.srt` and `.vtt` subtitles, `.gitignore`-style lists, and files with no extension such as `LICENSE`, `hosts` and `fstab`.
+- **JSON folds**: objects and arrays fold and unfold from the arrows beside the line numbers (or Fold all from the right-click menu), and a note says where JSON stops being valid (it still saves as written).
+- **A minimap** down the right edge shows the whole file in its colours, with a box around what's on screen: click or drag it to jump. A long file is drawn as a sample, so a 100,000-line log draws no more than a short one.
+- **Logs follow the file**: a file being written to updates on its own while nothing in it is unsaved.
+- **Its own font and size**: the dock's typography button and Settings › Reading › Text file font choose the typeface (until then, the code font) and the size; Ctrl+wheel, Ctrl+= and Ctrl+- make the text bigger or smaller.
+- The sidebar and the dock's page slider, zoom and back/forward stay out of the way for these files, the status bar shows the caret's line and column, and the tab shows the whole file name (`settings.json`, `.env`).
+- **Private by default**: these files are never added to Home or to folder scans, and `.env` files never get a thumbnail, in Kitab or in a file manager, so their secrets stay out of sight.
+- **Edit a text file you're reading**: a `.txt` still opens as a book. Start typing (or press Ctrl+E) and it turns into its text, ready to edit near where you were reading; Back to book (or Esc) returns to the book at the same place, with your saved changes.
+
+#### Everywhere
+- **Document icons and file types for every new format**: AsciiDoc, MDX, JSON, JSON Lines, GeoJSON, logs, settings files, TOML, properties, `.env`, CSV, TSV, systemd units, `.desktop` entries, `.inf`, `.url` and `.reg` files, ignore lists and subtitles each have their own document icon and a row in Settings › File types. Kitab can be the app for AsciiDoc; for the text and data files it is offered under Open with, and never takes them over. The Microsoft Store package leaves out `.url`, `.reg` and `.inf`, which Windows keeps for itself.
+- **Select all**: Ctrl+A (Cmd+A on a Mac), or Edit › Select all, selects all the text of a PDF, book, Markdown document or file being edited, and Ctrl+C then copies all of it (up to 5,000 pages), including Markdown not scrolled to yet.
+- **Unsaved changes show on the tab** as a dot where its close button sits (the close button comes back under the pointer), for every kind of document: text and data files, Markdown and AsciiDoc being edited, filled-in PDF forms and removed annotations.
+
+### Changed
+- Edit › Edit Markdown is now Edit text, for Markdown, AsciiDoc and text files alike, and the editor's tooltips say "file" rather than "Markdown".
+- Tables without a header row (common in AsciiDoc) draw and print without an empty first row.
+
+### Fixed
+- Editing Markdown on a Mac, Cmd+A, C, X, V, Z, Y and S work in the editor (they needed Ctrl).
+- Ctrl+X and Ctrl+V reach the Markdown editor after a click on its toolbar.
+- The dock's hide arrow, and its handle, work while a file is being edited.
+
 ## [1.8.3] - 2026-11-30
 
 ### Changed
