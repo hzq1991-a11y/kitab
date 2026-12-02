@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-02
+
+Mermaid diagrams in Markdown can now be zoomed, moved, opened larger, copied and saved (issue #41).
+
+### Added
+- **Diagram controls**: hovering a Mermaid diagram shows a small toolbar: zoom out and in with the size in %, Expand to the window's width, Open larger, Copy image and Save. Zooming from the toolbar expands the diagram to the reader's width first.
+- **Expanded diagrams**: an expanded diagram leaves the text column for the reader's width, with its own header (zoom, Fit, Open larger, Copy, Save, Back to the column). Drag it to move it. The mouse wheel still scrolls the page, and Ctrl+wheel still zooms the whole app.
+- **Open larger**: a diagram fills a lightbox over the reader, with zoom (− % +), Fit and 1:1 in its toolbar. The wheel zooms around the pointer (a touchpad's two-finger scroll moves it, a pinch zooms), the left or middle mouse button drags it, a double-click switches between fitted and 100 %, and + − 0 1, the arrow keys and Esc work. Zoom runs from 10 % to 800 %, and the diagram is drawn again sharp at the zoom you stop at.
+- **Save diagram**: as PNG (1×, 2× or 4×) or SVG, in the theme's colours or Light (dark lines on white, for documents), on its background or transparent. The file is named after the document and the heading the diagram sits under.
+- **Copy image**: puts the diagram on the clipboard as a 2× picture in the theme's colours.
+- **Right-click on a diagram or an image**: the page menu gains Open larger, Expand, Copy image, Copy Mermaid source and Save diagram as… for a diagram; Copy image, Save image as…, Open image and Copy image path for a picture.
+
+### Fixed
+- **Copied images paste everywhere on Windows**: Kitab now puts copied pictures on the clipboard as a bitmap too, so Paint, Teams, Office and the clipboard history can paste them.
+
 ## [1.10.3] - 2026-12-02
 
 ### Fixed
