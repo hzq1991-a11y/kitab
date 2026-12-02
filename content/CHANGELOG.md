@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.3] - 2026-12-02
+
+### Fixed
+- **The editor's text stays clear of its scroll bar**: in the editor beside the preview (Markdown, AsciiDoc, MDX) and in text and data files, long lines now stop before the vertical scroll bar instead of running under it.
+
+### Changed
+- **Resize the editor and the preview**: drag the line between them to give either side more room (each keeps at least 240 pixels); double-click it to split them evenly again. The split holds for every tab until Kitab closes.
+
 ## [1.10.2] - 2026-12-02
 
 ### Fixed
