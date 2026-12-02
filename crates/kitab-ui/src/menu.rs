@@ -10,8 +10,38 @@ use crate::style::Style;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
+    StatefulInteractiveElement, Styled, Window, div, img, prelude::FluentBuilder, px, svg,
 };
+
+/// A site's logo (Look up's sites): drawn in its own colours, or in one
+/// colour (the brand's, or the theme's text colour for black marks, so they
+/// show on dark themes too). The path is under `assets/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Logo {
+    Color(&'static str),
+    Mono(&'static str, Option<u32>),
+}
+
+/// A logo `size` pixels square.
+pub fn logo(l: Logo, size: f32, st: &Style) -> AnyElement {
+    match l {
+        Logo::Color(path) => img(gpui::ImageSource::Resource(gpui::Resource::Embedded(
+            path.into(),
+        )))
+        .size(px(size))
+        .flex_none()
+        .into_any_element(),
+        Logo::Mono(path, hex) => svg()
+            .path(path)
+            .size(px(size))
+            .flex_none()
+            .text_color(match hex {
+                Some(h) => gpui::rgb(h).into(),
+                None => st.c(|c| c.text),
+            })
+            .into_any_element(),
+    }
+}
 use std::rc::Rc;
 
 pub type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -22,6 +52,8 @@ pub type RowBuilder = Rc<dyn Fn(&Style, &mut App) -> AnyElement>;
 pub enum MenuItem {
     Row {
         icon: Option<&'static str>,
+        /// Shown in place of `icon`.
+        logo: Option<Logo>,
         label: SharedString,
         shortcut: Option<&'static str>,
         /// Shown with a check (a toggle that is on, the current choice).
@@ -43,6 +75,7 @@ impl MenuItem {
     ) -> Self {
         Self::Row {
             icon: None,
+            logo: None,
             label: label.into(),
             shortcut: None,
             checked: false,
@@ -54,6 +87,13 @@ impl MenuItem {
     pub fn icon(mut self, name: &'static str) -> Self {
         if let Self::Row { icon, .. } = &mut self {
             *icon = Some(name);
+        }
+        self
+    }
+
+    pub fn logo(mut self, l: Logo) -> Self {
+        if let Self::Row { logo, .. } = &mut self {
+            *logo = Some(l);
         }
         self
     }
@@ -274,6 +314,7 @@ pub fn panel(
             MenuItem::Custom(f) => rows.push(f(st, cx)),
             MenuItem::Row {
                 icon: ic,
+                logo: site_logo,
                 label,
                 shortcut,
                 checked,
@@ -299,7 +340,7 @@ pub fn panel(
                         .rounded(st.px(|m| m.control_radius))
                         .text_size(st.px(|m| m.ui_text))
                         .text_color(fg)
-                        .when(menu.hi == Some(i), |d| d.bg(st.c(|c| c.hover)))
+                        .when(menu.hi == Some(i), |d| d.bg(st.selected_bg()))
                         .when(!disabled, |d| {
                             d.hover(|d| d.bg(st.hover_bg()))
                                 .on_click(move |_, window, cx| {
@@ -307,13 +348,14 @@ pub fn panel(
                                     run(window, cx);
                                 })
                         })
-                        .child(
-                            div().size(px(16.0)).flex_none().children(
+                        .child(div().size(px(16.0)).flex_none().children(
+                            site_logo.map(|l| logo(l, 16.0, st)).or_else(|| {
                                 ic.map(|name| {
                                     svg()
                                         .path(icon(name))
                                         .size(px(16.0))
                                         .text_color(st.c(|c| c.muted))
+                                        .into_any_element()
                                 })
                                 .or_else(|| {
                                     checked.then(|| {
@@ -321,10 +363,11 @@ pub fn panel(
                                             .path(icon("check"))
                                             .size(px(16.0))
                                             .text_color(st.c(|c| c.accent))
+                                            .into_any_element()
                                     })
-                                }),
-                            ),
-                        )
+                                })
+                            }),
+                        ))
                         // A long label (a document title, a collection name)
                         // ends in "…" rather than pushing the key off the menu.
                         .child(div().flex_1().min_w_0().truncate().child(label.clone()))

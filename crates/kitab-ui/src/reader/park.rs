@@ -28,7 +28,11 @@ impl Reader {
             cx.background_spawn(async move { engine.release_extra(doc) })
                 .detach();
         }
+        // Deep zoom's tiles (up to 128 MB) go: the page's soft picture
+        // stays, and the tiles come back when the tab is seen again.
+        self.tiles.clear();
         if self.cache.is_empty() {
+            cx.emit(ReaderEvent::Released);
             return;
         }
         let keep = self.shown_keys();
@@ -50,13 +54,26 @@ impl Reader {
     /// Pages let go of since the last call: the caller frees their GPU
     /// memory (`Window::drop_image`), which a hidden tab can't do itself.
     pub fn take_released(&mut self) -> Vec<Arc<RenderImage>> {
-        self.cache.take_evicted()
+        let mut out = self.cache.take_evicted();
+        out.append(&mut self.tiles.take_evicted());
+        out.append(&mut self.preview_released);
+        out
     }
 
     /// Every rendered page, for a tab that is closing.
     pub fn release_all(&mut self) -> Vec<Arc<RenderImage>> {
         self.cache.clear();
-        self.cache.take_evicted()
+        self.tiles.clear();
+        if let Some(md) = self.md.as_mut() {
+            md.diagrams.release_into(&mut self.preview_released);
+        }
+        let mut out = self.cache.take_evicted();
+        out.append(&mut self.tiles.take_evicted());
+        if let Some(image) = self.link_preview.take().and_then(|p| p.image) {
+            out.push(image);
+        }
+        out.append(&mut self.preview_released);
+        out
     }
 
     /// The renderings on screen when the tab was last drawn: for each page in

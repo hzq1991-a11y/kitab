@@ -46,7 +46,7 @@ thread_local! {
 }
 
 /// kitab.exe in the same folder as this DLL.
-fn kitab_exe() -> Result<PathBuf, String> {
+pub(crate) fn kitab_exe() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Some(p) = KITAB_EXE.with(|k| k.borrow().clone()) {
         return Ok(p);
@@ -90,8 +90,55 @@ fn extension(stream: &IStream, head: &[u8]) -> String {
     };
     // Formats Kitab reads; any other name (a renamed file) is sniffed.
     const KNOWN: &[&str] = &[
-        "pdf", "md", "markdown", "mdown", "mkd", "txt", "epub", "mobi", "azw", "azw3", "fb2",
-        "cbz", "cbr", "cb7", "djvu", "djv", "xps", "oxps",
+        "pdf",
+        "md",
+        "markdown",
+        "mdown",
+        "mkd",
+        "mdx",
+        "adoc",
+        "asciidoc",
+        "txt",
+        "epub",
+        "mobi",
+        "azw",
+        "azw3",
+        "fb2",
+        "cbz",
+        "cbr",
+        "cb7",
+        "djvu",
+        "djv",
+        "xps",
+        "oxps",
+        // Data and text files: drawn as text (and `.env` refused, never
+        // drawn as Markdown with its secrets).
+        "json",
+        "jsonc",
+        "json5",
+        "geojson",
+        "webmanifest",
+        "har",
+        "jsonl",
+        "ndjson",
+        "ini",
+        "cfg",
+        "conf",
+        "toml",
+        "properties",
+        "desktop",
+        "service",
+        "timer",
+        "socket",
+        "mount",
+        "inf",
+        "reg",
+        "env",
+        "log",
+        "csv",
+        "tsv",
+        "srt",
+        "vtt",
     ];
     match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) {
         Some(ext) if KNOWN.contains(&ext.as_str()) => ext,
@@ -300,7 +347,8 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 }
 
-/// COM entry point: the class factory for [`CLSID_KITAB_THUMBNAIL`].
+/// COM entry point: the class factory for [`CLSID_KITAB_THUMBNAIL`] or
+/// [`crate::menu::CLSID_KITAB_MENU`].
 ///
 /// # Safety
 /// Called by COM with valid pointers (checked for null anyway).
@@ -317,10 +365,13 @@ pub unsafe extern "system" fn DllGetClassObject(
         // SAFETY: pointers checked non-null above; COM owns their memory.
         unsafe {
             *ppv = std::ptr::null_mut();
-            if *rclsid != CLSID_KITAB_THUMBNAIL {
+            let factory: IClassFactory = if *rclsid == CLSID_KITAB_THUMBNAIL {
+                Factory.into()
+            } else if *rclsid == crate::menu::CLSID_KITAB_MENU {
+                crate::menu::MenuFactory.into()
+            } else {
                 return CLASS_E_CLASSNOTAVAILABLE;
-            }
-            let factory: IClassFactory = Factory.into();
+            };
             factory.query(riid, ppv)
         }
     });

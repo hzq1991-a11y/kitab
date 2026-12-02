@@ -90,7 +90,9 @@ impl Tool {
 pub(super) struct Placed {
     pub local: u64,
     pub id: Option<i64>,
-    pub mark: Mark,
+    /// Shared: the overlay hands each frame's marks to its canvas without
+    /// copying them (a pen stroke's points included).
+    pub mark: std::sync::Arc<Mark>,
 }
 
 /// A note or text box being written, at a page point.
@@ -101,6 +103,8 @@ pub(super) struct Writing {
     pub field: Entity<crate::text_field::TextField>,
     /// The mark this replaces (editing an existing note or text).
     pub replaces: Option<u64>,
+    /// The annotation already in the PDF whose text this edits: (page, index).
+    pub file: Option<(u32, u32)>,
     pub colour: (u8, u8, u8),
     pub size: f32,
     /// Bold, italic and alignment, for a text box.
@@ -179,6 +183,11 @@ pub(super) struct MarkupState {
     /// Annotations already in the PDF, deleted here: (page, index), written
     /// out on save.
     pub deleted: Vec<(u32, u32)>,
+    /// Annotations already in the PDF given new text here: (page, index,
+    /// text), written into them on save.
+    pub retexted: Vec<(u32, u32, String)>,
+    /// Rows of the Marks panel showing all of their text.
+    pub expanded: std::collections::HashSet<super::MarkSource>,
     next_local: u64,
 }
 
@@ -315,7 +324,7 @@ impl Reader {
                     r.markup.marks.push(Placed {
                         local,
                         id: Some(id),
-                        mark,
+                        mark: std::sync::Arc::new(mark),
                     });
                 }
                 cx.notify();
@@ -335,7 +344,7 @@ impl Reader {
         self.markup.marks.push(Placed {
             local,
             id: None,
-            mark: mark.clone(),
+            mark: std::sync::Arc::new(mark.clone()),
         });
         let (library, path) = (self.library.clone(), self.path.clone());
         cx.spawn(async move |this, cx| {
@@ -371,7 +380,7 @@ impl Reader {
                 .detach();
         }
         cx.notify();
-        Some(placed.mark)
+        Some(std::sync::Arc::unwrap_or_clone(placed.mark))
     }
 
     /// Take a mark away (the Marks panel's delete).
@@ -391,7 +400,7 @@ impl Reader {
             .marks
             .iter()
             .rev()
-            .find(|p| p.mark == *mark)
+            .find(|p| *p.mark == *mark)
             .map(|p| p.local)
     }
 
@@ -512,7 +521,7 @@ impl Reader {
             .marks
             .iter()
             .find(|p| p.local == local)
-            .map(|p| p.mark.clone())
+            .map(|p| (*p.mark).clone())
         else {
             return;
         };
@@ -532,7 +541,7 @@ impl Reader {
             .marks
             .iter()
             .find(|p| p.local == local)
-            .map(|p| p.mark.clone())
+            .map(|p| (*p.mark).clone())
             .filter(|m| matches!(m.shape, MarkShape::Text { .. }))
     }
 
@@ -594,7 +603,7 @@ impl Reader {
                 .rounded(px(7.0))
                 .text_size(px(14.0))
                 .text_color(st.c(|c| c.text))
-                .when(on, |d| d.bg(st.c(|c| c.hover)))
+                .when(on, |d| d.bg(st.selected_bg()))
                 .hover(|d| d.bg(st.hover_bg()))
                 .tip(tip)
                 .child(label)
@@ -702,7 +711,7 @@ impl Reader {
             .marks
             .iter()
             .find(|p| p.local == local)
-            .map(|p| p.mark.clone())
+            .map(|p| (*p.mark).clone())
         else {
             return;
         };
@@ -748,6 +757,8 @@ impl Reader {
             self.unplace(l, cx);
         }
         self.markup.deleted.clear();
+        self.work_serial += 1;
+        self.markup.retexted.clear();
         self.markup.undo.clear();
         self.markup.redo.clear();
         self.markup.selected = None;
@@ -832,6 +843,28 @@ impl Reader {
         })
     }
 
+    /// The topmost annotation the PDF already has at `at` on `page` (a few
+    /// pixels of slack), as (page, index).
+    fn file_annot_at(&self, page: u32, at: PointPt, ix: usize) -> Option<(u32, u32)> {
+        if !self.is_pdf() {
+            return None;
+        }
+        let slack = 5.0 / self.px_per_pt(ix).max(0.01);
+        self.file_annots.as_ref().and_then(|v| {
+            v.iter()
+                .rev()
+                .find(|a| {
+                    let r = a.rect;
+                    a.page == page
+                        && at.x >= r.x - slack
+                        && at.x <= r.x + r.w + slack
+                        && at.y >= r.y - slack
+                        && at.y <= r.y + r.h + slack
+                })
+                .map(|a| (a.page, a.index))
+        })
+    }
+
     /// Left button down on page `ix` with a tool: start drawing, or erase.
     /// Returns false when no tool is active (the click selects text).
     pub(super) fn markup_down(
@@ -856,6 +889,10 @@ impl Reader {
         if tool == Tool::Select {
             if self.markup.selected.take().is_some() {
                 cx.notify();
+            } else if let Some((p, i)) = self.file_annot_at(page, at, ix) {
+                // One the PDF already has (made here or in another app):
+                // edit its text.
+                self.edit_file_annot(p, i, false, window, cx);
             }
             return true;
         }
@@ -872,25 +909,9 @@ impl Reader {
             if let Some(mark) = hit.and_then(|local| self.unplace(local, cx)) {
                 self.markup.undo.push(Edit::Removed(mark));
                 self.markup.redo.clear();
-            } else if self.is_pdf() {
+            } else if let Some((p, i)) = self.file_annot_at(page, at, ix) {
                 // Not one of Kitab's: an annotation the PDF already has.
-                let file_hit = self
-                    .file_annots
-                    .as_ref()
-                    .and_then(|v| {
-                        v.iter().rev().find(|a| {
-                            let r = a.rect;
-                            a.page == page
-                                && at.x >= r.x - slack
-                                && at.x <= r.x + r.w + slack
-                                && at.y >= r.y - slack
-                                && at.y <= r.y + r.h + slack
-                        })
-                    })
-                    .map(|a| (a.page, a.index));
-                if let Some((p, i)) = file_hit {
-                    self.delete_file_annot(p, i, cx);
-                }
+                self.delete_file_annot(p, i, cx);
             }
             return true;
         }
@@ -970,7 +991,7 @@ impl Reader {
             }
             let moved = orig.translated(dx, dy);
             if let Some(p) = self.markup.marks.iter_mut().find(|p| p.local == local) {
-                p.mark = moved;
+                p.mark = std::sync::Arc::new(moved);
             }
             cx.notify();
             return;
@@ -1016,11 +1037,11 @@ impl Reader {
                 .marks
                 .iter()
                 .find(|p| p.local == local)
-                .map(|p| p.mark.clone());
+                .map(|p| (*p.mark).clone());
             // Put it back as it was; a real move is then kept as a new place,
             // in the library and in undo.
             if let Some(p) = self.markup.marks.iter_mut().find(|p| p.local == local) {
-                p.mark = orig.clone();
+                p.mark = std::sync::Arc::new(orig.clone());
             }
             if let Some(now) = now.filter(|m| *m != orig && m.is_valid()) {
                 self.replace_mark(&orig, now.clone(), cx);
@@ -1030,9 +1051,20 @@ impl Reader {
             cx.notify();
             return;
         }
-        let Some((mark, _)) = self.markup.drawing.take() else {
+        let Some((mut mark, _)) = self.markup.drawing.take() else {
             return;
         };
+        // The pen's line is kept as it was seen: the curve through its
+        // points, every 2 px or so, so other readers (which join the points
+        // with straight lines) draw it as smooth as Kitab does.
+        let step = 2.0 / self.px_per_pt(mark.page as usize).max(0.01);
+        if let MarkShape::Ink { strokes } = &mut mark.shape {
+            let smooth: Vec<Vec<PointPt>> =
+                strokes.iter().map(|s| smooth_stroke(s, step)).collect();
+            if smooth.iter().map(Vec::len).sum::<usize>() <= kitab_core::MAX_POINTS {
+                *strokes = smooth;
+            }
+        }
         if worth_keeping(&mark) {
             self.place(mark.clone(), cx);
             self.markup.undo.push(Edit::Added(mark));
@@ -1086,6 +1118,7 @@ impl Reader {
             note,
             field,
             replaces,
+            file: None,
             colour: m.colour(false),
             size: TEXT_SIZES[m.size % 3],
             style,
@@ -1106,6 +1139,10 @@ impl Reader {
             return;
         };
         let text = w.field.read(cx).text().trim_end().to_string();
+        if let Some((page, index)) = w.file {
+            self.retext_file_annot(page, index, text, cx);
+            return;
+        }
         if let Some(old) = w.replaces.and_then(|l| self.unplace(l, cx)) {
             self.markup.undo.push(Edit::Removed(old));
         }
@@ -1270,7 +1307,12 @@ impl Reader {
         let (u, v) = point_to_view(w.at.x, w.at.y, self.raw_page_size(ix), self.rotation);
         let ppt = self.px_per_pt(ix);
         let at = gpui::point(b.origin.x + px(u * ppt), b.origin.y + px(v * ppt + 22.0));
-        let title = if w.note { "Note" } else { "Text" };
+        let title = match (w.file.is_some(), w.note) {
+            (true, true) => "Edit note",
+            (true, false) => "Edit text",
+            (false, true) => "Note",
+            (false, false) => "Text",
+        };
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
@@ -1348,7 +1390,7 @@ impl Reader {
     /// The marks on page `ix` (and the one being drawn), painted over the page.
     pub(super) fn markup_overlay(&self, ix: usize, ppt: f32) -> Option<AnyElement> {
         let page = ix as u32;
-        let mut marks: Vec<Mark> = self
+        let mut marks: Vec<std::sync::Arc<Mark>> = self
             .markup
             .marks
             .iter()
@@ -1356,7 +1398,7 @@ impl Reader {
             .map(|p| p.mark.clone())
             .collect();
         if let Some((m, _)) = self.markup.drawing.as_ref().filter(|(m, _)| m.page == page) {
-            marks.push(m.clone());
+            marks.push(std::sync::Arc::new(m.clone()));
         }
         if marks.is_empty() {
             return None;
@@ -1386,7 +1428,12 @@ impl Reader {
     /// A save is running.
     /// The marks, field edits and deletions not yet saved into the file.
     pub fn pending_marks(&self) -> (Vec<Mark>, Vec<kitab_core::AnnotEdit>) {
-        let marks = self.markup.marks.iter().map(|p| p.mark.clone()).collect();
+        let marks = self
+            .markup
+            .marks
+            .iter()
+            .map(|p| (*p.mark).clone())
+            .collect();
         let edits = kitab_core::latest_edits(&self.form.edits)
             .into_iter()
             .map(kitab_core::AnnotEdit::Field)
@@ -1396,6 +1443,13 @@ impl Reader {
                     .iter()
                     .map(|&(page, index)| kitab_core::AnnotEdit::Delete { page, index }),
             )
+            .chain(self.markup.retexted.iter().map(|(page, index, text)| {
+                kitab_core::AnnotEdit::Text {
+                    page: *page,
+                    index: *index,
+                    text: text.clone(),
+                }
+            }))
             .collect();
         (marks, edits)
     }
@@ -1408,7 +1462,10 @@ impl Reader {
     /// deletions of its own annotations and form fields filled in.
     pub fn unsaved_marks(&self) -> usize {
         if self.is_pdf() {
-            self.markup.marks.len() + self.markup.deleted.len() + self.unsaved_fields()
+            self.markup.marks.len()
+                + self.markup.deleted.len()
+                + self.markup.retexted.len()
+                + self.unsaved_fields()
         } else {
             0
         }
@@ -1419,6 +1476,7 @@ impl Reader {
     pub fn delete_file_annot(&mut self, page: u32, index: u32, cx: &mut Context<Self>) {
         if !self.markup.deleted.contains(&(page, index)) {
             self.markup.deleted.push((page, index));
+            self.work_serial += 1;
             cx.notify();
         }
     }
@@ -1426,11 +1484,106 @@ impl Reader {
     /// Keep an annotation after all (before saving).
     pub fn restore_file_annot(&mut self, page: u32, index: u32, cx: &mut Context<Self>) {
         self.markup.deleted.retain(|d| *d != (page, index));
+        self.work_serial += 1;
         cx.notify();
     }
 
     pub fn is_annot_deleted(&self, page: u32, index: u32) -> bool {
         self.markup.deleted.contains(&(page, index))
+    }
+
+    /// The new text given here to an annotation the PDF already has, if any.
+    pub fn file_annot_new_text(&self, page: u32, index: u32) -> Option<&str> {
+        self.markup
+            .retexted
+            .iter()
+            .find(|t| (t.0, t.1) == (page, index))
+            .map(|t| t.2.as_str())
+    }
+
+    /// Edit the text of an annotation the PDF already has (made here or in
+    /// another app): the writer opens over it, and Save (Ctrl+S) writes the
+    /// text into the annotation itself, keeping its author, date and replies.
+    pub fn edit_file_annot(
+        &mut self,
+        page: u32,
+        index: u32,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self
+            .file_annots
+            .as_ref()
+            .and_then(|v| v.iter().find(|a| (a.page, a.index) == (page, index)))
+            .cloned()
+        else {
+            return;
+        };
+        let text = self
+            .file_annot_new_text(page, index)
+            .map(str::to_string)
+            .or(a.text.clone())
+            .unwrap_or_default();
+        if reveal {
+            // From the Marks panel: bring the annotation into view, a third
+            // of the way down, so the writer opens beside it.
+            self.jump_to(page, cx);
+            let ix = page as usize;
+            let lead = self.row_lead(ix);
+            let view = super::geom::rect_to_view(
+                a.rect,
+                self.raw_page_size(ix),
+                self.rotation,
+                self.px_per_pt(ix),
+            );
+            let offset = (self.sheet_top_pad(lead) + view.y - self.viewport.1 * 0.33).max(0.0);
+            self.list.scroll_to(gpui::ListOffset {
+                item_ix: lead,
+                offset_in_item: px(offset),
+            });
+        }
+        let at = PointPt {
+            x: a.rect.x,
+            y: a.rect.y + a.rect.h,
+        };
+        self.start_writing(page, at, a.kind == "Text", None, text, window, cx);
+        if let Some(w) = self.markup.writing.as_mut() {
+            w.file = Some((page, index));
+        }
+    }
+
+    /// Keep new text for an annotation the PDF already has; its own text
+    /// again drops the change.
+    fn retext_file_annot(&mut self, page: u32, index: u32, text: String, cx: &mut Context<Self>) {
+        self.markup.retexted.retain(|t| (t.0, t.1) != (page, index));
+        let own = self
+            .file_annots
+            .as_ref()
+            .and_then(|v| v.iter().find(|a| (a.page, a.index) == (page, index)))
+            .map(|a| a.text.clone().unwrap_or_default());
+        if own.is_some_and(|own| own.trim() != text.trim()) {
+            self.markup.retexted.push((page, index, text));
+        }
+        cx.notify();
+    }
+
+    /// Drop the new text given to an annotation the PDF already has.
+    pub fn revert_file_annot_text(&mut self, page: u32, index: u32, cx: &mut Context<Self>) {
+        self.markup.retexted.retain(|t| (t.0, t.1) != (page, index));
+        cx.notify();
+    }
+
+    /// Show all of a Marks panel row's text, or only its first lines again.
+    pub fn toggle_mark_expanded(&mut self, source: super::MarkSource, cx: &mut Context<Self>) {
+        if !self.markup.expanded.remove(&source) {
+            self.markup.expanded.insert(source);
+        }
+        cx.notify();
+    }
+
+    pub fn is_mark_expanded(&self, source: super::MarkSource) -> bool {
+        self.markup.expanded.contains(&source)
     }
 
     /// Red outlines over the file's annotations deleted but not saved yet.
@@ -1470,6 +1623,7 @@ impl Reader {
             || self.markup.saving
             || (self.markup.marks.is_empty()
                 && self.markup.deleted.is_empty()
+                && self.markup.retexted.is_empty()
                 && self.form.edits.is_empty())
         {
             return;
@@ -1478,17 +1632,7 @@ impl Reader {
         self.markup.saving = true;
         self.markup.note = Some("Saving…".into());
         self.save_now(cx);
-        let marks: Vec<Mark> = self.markup.marks.iter().map(|p| p.mark.clone()).collect();
-        let edits: Vec<kitab_core::AnnotEdit> = kitab_core::latest_edits(&self.form.edits)
-            .into_iter()
-            .map(kitab_core::AnnotEdit::Field)
-            .chain(
-                self.markup
-                    .deleted
-                    .iter()
-                    .map(|&(page, index)| kitab_core::AnnotEdit::Delete { page, index }),
-            )
-            .collect();
+        let (marks, edits) = self.pending_marks();
         let (engine, library, path) =
             (self.engine.clone(), self.library.clone(), self.path.clone());
         let password = self.unlock.clone();
@@ -1523,7 +1667,9 @@ impl Reader {
                 // The file draws them now, and lists them.
                 self.markup.marks.clear();
                 self.markup.deleted.clear();
+                self.markup.retexted.clear();
                 self.form.edits.clear();
+                self.work_serial += 1;
                 self.file_annots = None;
                 self.markup.undo.clear();
                 self.markup.redo.clear();
@@ -1625,7 +1771,7 @@ impl Reader {
                             .items_center()
                             .justify_center()
                             .rounded(px(7.0))
-                            .when(m.size == i, |d| d.bg(st.c(|c| c.hover)))
+                            .when(m.size == i, |d| d.bg(st.selected_bg()))
                             .hover(|d| d.bg(st.hover_bg()))
                             .tip(["Thin", "Medium", "Thick"][i])
                             .child(div().size(px(dot)).rounded_full().bg(st.c(|c| c.text)))
@@ -2013,6 +2159,49 @@ impl Reader {
     }
 }
 
+/// The curve a pen line is drawn as (quadratic pieces through the midpoints
+/// between its points, as `paint_mark` draws them), sampled about every
+/// `step` points.
+fn smooth_stroke(points: &[PointPt], step: f32) -> Vec<PointPt> {
+    if points.len() < 3 || step <= 0.0 {
+        return points.to_vec();
+    }
+    let mid = |a: PointPt, b: PointPt| PointPt {
+        x: (a.x + b.x) / 2.0,
+        y: (a.y + b.y) / 2.0,
+    };
+    let dist = |a: PointPt, b: PointPt| (b.x - a.x).hypot(b.y - a.y);
+    let mut out = vec![points[0]];
+    let mut from = points[0];
+    for w in points[1..].windows(2) {
+        let (ctrl, to) = (w[0], mid(w[0], w[1]));
+        let n = ((dist(from, ctrl) + dist(ctrl, to)) / step)
+            .ceil()
+            .clamp(1.0, 32.0) as usize;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            out.push(PointPt {
+                x: u * u * from.x + 2.0 * u * t * ctrl.x + t * t * to.x,
+                y: u * u * from.y + 2.0 * u * t * ctrl.y + t * t * to.y,
+            });
+        }
+        from = to;
+    }
+    // From the last midpoint, straight to the end (as the screen draws it).
+    if let Some(&last) = points.last() {
+        let n = (dist(from, last) / step).ceil().clamp(1.0, 32.0) as usize;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            out.push(PointPt {
+                x: from.x + (last.x - from.x) * t,
+                y: from.y + (last.y - from.y) * t,
+            });
+        }
+    }
+    out
+}
+
 /// Paint one mark onto the page sheet whose bounds are `bounds`.
 #[allow(clippy::too_many_arguments)]
 fn paint_mark(
@@ -2036,55 +2225,71 @@ fn paint_mark(
         a: m.opacity,
     };
     let width = (m.width * ppt).max(1.0);
-    let stroke = |points: &[gpui::Point<Pixels>], closed: bool, window: &mut Window| {
-        // Built at the page's corner and cached: tessellating every stroke on
-        // every frame made scrolling a marked-up page much slower.
-        let origin = bounds.origin;
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (width.to_bits(), closed, points.len()).hash(&mut h);
-            for p in points {
-                (
-                    f32::from(p.x - origin.x).to_bits(),
-                    f32::from(p.y - origin.y).to_bits(),
-                )
-                    .hash(&mut h);
+    // `smooth`: a pen line, drawn as curves through the midpoints between its
+    // points, so a fast stroke (few, far-apart points) bends instead of
+    // turning sharp corners. Shapes keep their straight sides.
+    let stroke =
+        |points: &[gpui::Point<Pixels>], closed: bool, smooth: bool, window: &mut Window| {
+            // Built at the page's corner and cached: tessellating every stroke on
+            // every frame made scrolling a marked-up page much slower.
+            let origin = bounds.origin;
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (width.to_bits(), closed, smooth, points.len()).hash(&mut h);
+                for p in points {
+                    (
+                        f32::from(p.x - origin.x).to_bits(),
+                        f32::from(p.y - origin.y).to_bits(),
+                    )
+                        .hash(&mut h);
+                }
+                h.finish()
+            };
+            if let Some(path) = strokes.borrow().get(&key) {
+                window.paint_path(path.kitab_offset(origin), colour);
+                return;
             }
-            h.finish()
+            let points: Vec<gpui::Point<Pixels>> = points
+                .iter()
+                .map(|p| gpui::point(p.x - origin.x, p.y - origin.y))
+                .collect();
+            let [first, rest @ ..] = points.as_slice() else {
+                return;
+            };
+            let options = StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round);
+            let mut path = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
+            path.move_to(*first);
+            if rest.is_empty() {
+                // A dot: a stroke needs some length to have round caps.
+                path.line_to(gpui::point(first.x + px(0.01), first.y));
+            }
+            if smooth && rest.len() >= 2 {
+                let mid = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>| {
+                    gpui::point((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+                };
+                for w in rest.windows(2) {
+                    path.curve_to(mid(w[0], w[1]), w[0]);
+                }
+                if let Some(last) = rest.last() {
+                    path.line_to(*last);
+                }
+            } else {
+                for p in rest {
+                    path.line_to(*p);
+                }
+            }
+            if closed {
+                path.close();
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path.kitab_offset(origin), colour);
+                strokes.borrow_mut().insert(key, path);
+            }
         };
-        if let Some(path) = strokes.borrow().get(&key) {
-            window.paint_path(path.kitab_offset(origin), colour);
-            return;
-        }
-        let points: Vec<gpui::Point<Pixels>> = points
-            .iter()
-            .map(|p| gpui::point(p.x - origin.x, p.y - origin.y))
-            .collect();
-        let [first, rest @ ..] = points.as_slice() else {
-            return;
-        };
-        let options = StrokeOptions::default()
-            .with_line_width(width)
-            .with_line_cap(LineCap::Round)
-            .with_line_join(LineJoin::Round);
-        let mut path = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
-        path.move_to(*first);
-        if rest.is_empty() {
-            // A dot: a stroke needs some length to have round caps.
-            path.line_to(gpui::point(first.x + px(0.01), first.y));
-        }
-        for p in rest {
-            path.line_to(*p);
-        }
-        if closed {
-            path.close();
-        }
-        if let Ok(path) = path.build() {
-            window.paint_path(path.kitab_offset(origin), colour);
-            strokes.borrow_mut().insert(key, path);
-        }
-    };
     let quad = |r: RectPt, window: &mut Window| {
         let v = rect_to_view(r, page, rotation, ppt);
         window.paint_quad(gpui::fill(
@@ -2100,11 +2305,11 @@ fn paint_mark(
         MarkShape::Ink { strokes } => {
             for s in strokes {
                 let pts: Vec<_> = s.iter().map(|p| to_px(*p)).collect();
-                stroke(&pts, false, window);
+                stroke(&pts, false, true, window);
             }
         }
         MarkShape::Line { from, to, arrow } => {
-            stroke(&[to_px(*from), to_px(*to)], false, window);
+            stroke(&[to_px(*from), to_px(*to)], false, false, window);
             if *arrow {
                 let (dx, dy) = (to.x - from.x, to.y - from.y);
                 let len = dx.hypot(dy).max(0.001);
@@ -2116,7 +2321,7 @@ fn paint_mark(
                         x: to.x + head * a.cos(),
                         y: to.y + head * a.sin(),
                     };
-                    stroke(&[to_px(tip), to_px(*to)], false, window);
+                    stroke(&[to_px(tip), to_px(*to)], false, false, window);
                 }
             }
         }
@@ -2140,7 +2345,7 @@ fn paint_mark(
                 },
             ];
             let pts: Vec<_> = c.iter().map(|p| to_px(*p)).collect();
-            stroke(&pts, true, window);
+            stroke(&pts, true, false, window);
         }
         MarkShape::Ellipse { rect } => {
             let (rx, ry) = (rect.w / 2.0, rect.h / 2.0);
@@ -2154,7 +2359,7 @@ fn paint_mark(
                     })
                 })
                 .collect();
-            stroke(&pts, true, window);
+            stroke(&pts, true, false, window);
         }
         MarkShape::Highlight { rects } => rects.iter().for_each(|r| quad(*r, window)),
         MarkShape::Underline { rects } => rects.iter().for_each(|r| {
@@ -2164,6 +2369,7 @@ fn paint_mark(
                     to_px(PointPt { x: r.x, y }),
                     to_px(PointPt { x: r.x + r.w, y }),
                 ],
+                false,
                 false,
                 window,
             )
@@ -2175,6 +2381,7 @@ fn paint_mark(
                     to_px(PointPt { x: r.x, y }),
                     to_px(PointPt { x: r.x + r.w, y }),
                 ],
+                false,
                 false,
                 window,
             )
@@ -2252,6 +2459,24 @@ mod tests {
 
     fn pt(x: f32, y: f32) -> PointPt {
         PointPt { x, y }
+    }
+
+    #[test]
+    fn pen_lines_are_kept_as_their_curve() {
+        // A sharp corner from three far-apart points rounds off.
+        let corner = [pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 20.0)];
+        let s = smooth_stroke(&corner, 1.0);
+        assert!(s.len() > 10, "{}", s.len());
+        assert_eq!(s.first(), Some(&pt(0.0, 0.0)));
+        assert_eq!(s.last(), Some(&pt(20.0, 20.0)));
+        // Never further than `step` (and a bit) between points...
+        for w in s.windows(2) {
+            assert!((w[1].x - w[0].x).hypot(w[1].y - w[0].y) <= 1.5);
+        }
+        // ...and the corner itself is cut.
+        assert!(!s.contains(&pt(20.0, 0.0)));
+        // A dot and a straight two-point line stay as they are.
+        assert_eq!(smooth_stroke(&corner[..2], 1.0), corner[..2].to_vec());
     }
 
     #[test]

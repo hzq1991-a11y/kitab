@@ -44,15 +44,26 @@ impl Reader {
         }
         let generation = self.watch_gen;
         let path = self.path.clone();
+        let syntax = kitab_md::Syntax::from_path(&path);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(EVERY).await;
                 let known = this.update(cx, |r, _| {
                     let md = r.md.as_ref()?;
                     let live = r.watched && r.watch_gen == generation;
-                    live.then(|| (md.mtime, md.edit.is_some()))
+                    // A data file in its editor follows the file while nothing
+                    // in it is unsaved (a log being written to).
+                    let code = md
+                        .edit
+                        .as_ref()
+                        .and_then(|e| e.lang.filter(|_| !e.buf.dirty));
+                    let editing = md
+                        .edit
+                        .as_ref()
+                        .is_some_and(|e| e.lang.is_none() || e.buf.dirty);
+                    live.then_some((md.mtime, editing, code))
                 });
-                let Ok(Some((known, editing))) = known else {
+                let Ok(Some((known, editing, code))) = known else {
                     return;
                 };
                 if editing {
@@ -67,8 +78,14 @@ impl Reader {
                             return None;
                         }
                         let bytes = std::fs::read(&p).ok()?;
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        let doc = kitab_md::parse(&text);
+                        let text = match code {
+                            Some(_) => String::from_utf8_lossy(&bytes).replace("\r\n", "\n"),
+                            None => String::from_utf8_lossy(&bytes).into_owned(),
+                        };
+                        let doc = match code {
+                            Some(lang) => markdown::code_doc(lang, &text),
+                            None => syntax.parse(&text),
+                        };
                         let lines = markdown::block_lines(&text, &doc);
                         Some((mtime, text, doc, lines))
                     })
@@ -87,7 +104,15 @@ impl Reader {
                     // Touched but the same text (a save from Kitab itself).
                     if *md.source != *text {
                         r.file_size = Some(text.len() as u64);
-                        md.source = text.into();
+                        md.source = text.clone().into();
+                        // Not if a key went in while the file was read.
+                        if let Some(e) = md
+                            .edit
+                            .as_mut()
+                            .filter(|e| e.lang.is_some() && !e.buf.dirty)
+                        {
+                            e.reload(text);
+                        }
                         r.show_parsed(doc, lines, cx);
                     }
                     true

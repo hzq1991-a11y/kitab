@@ -15,19 +15,34 @@ use crate::style::Style;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, Pixels, Point, ScrollStrategy, SharedString,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ListOffset, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, TextRun, UTF16Selection, UniformListScrollHandle, Window,
     canvas, div, point, prelude::FluentBuilder, px, size, svg, uniform_list,
 };
-use std::cell::Cell;
+use kitab_md::code::{Fold, Lang};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+/// The Markdown editor's text size and line height; a text or data file's
+/// follow its own setting (`set_editor_type`).
 const FONT_SIZE: f32 = 14.0;
 const LINE_H: f32 = 22.0;
+/// Space kept between the caret's line and the bottom of the editor: the
+/// sideways scroll bar's height and a little air.
+const REVEAL_MARGIN: f32 = BAR + 6.0;
 const GUTTER: f32 = 52.0;
+/// A place in the text: line and column, both from 1.
+type LineCol = (usize, usize);
+/// JSON's fold ranges, shared between frames.
+type FoldList = Rc<Vec<Fold>>;
+/// The lines that show while something is folded.
+type RowList = Rc<Vec<usize>>;
+/// The fold arrows' column, left of the line numbers (JSON).
+const FOLD_W: f32 = 16.0;
 const PAD: f32 = 12.0;
 /// Pause after the last keystroke before the preview re-parses.
 const REPARSE_AFTER: Duration = Duration::from_millis(180);
@@ -42,6 +57,9 @@ pub(super) struct Editor {
     dragging: bool,
     /// "Saved" shows for a moment after Ctrl+S.
     pub saved_note: Option<SharedString>,
+    /// The note is a failed save's: it shows in the error colour and stays
+    /// until the next edit or save.
+    pub save_failed: bool,
     /// Where the caret was when the view last followed it sideways: it
     /// follows again only when the caret moves, not while you scroll.
     followed: Cell<usize>,
@@ -54,6 +72,61 @@ pub(super) struct Editor {
     widest: Cell<Option<(u64, usize)>>,
     /// A scroll bar thumb being dragged.
     bar_drag: Option<BarDrag>,
+    /// Where the source and the preview were after they were last put level
+    /// (`sync_panes`). None: note where they are next frame, without moving
+    /// either (the editor just opened, or the preview was re-parsed).
+    synced: Cell<Option<Synced>>,
+    /// A data or text file shown in the editor alone (no preview): its
+    /// language colours the lines, and JSON folds. `None` for Markdown.
+    pub lang: Option<Lang>,
+    /// The first lines of the folds the reader closed.
+    folded: BTreeSet<usize>,
+    /// JSON's fold ranges, worked out once per edit: (generation, ranges).
+    fold_cache: RefCell<Option<(u64, FoldList)>>,
+    /// The lines that show while something is folded: (generation, fold
+    /// version, lines). With nothing folded, row and line are the same.
+    rows_cache: RefCell<Option<(u64, u64, RowList)>>,
+    /// Bumped when a fold opens or closes.
+    fold_version: u64,
+    /// Where JSON stops being valid, worked out once per edit.
+    json_check: RefCell<Option<(u64, Option<LineCol>)>>,
+    /// Focus the editor when it next draws (it opened with the file).
+    pub want_focus: Cell<bool>,
+    /// Lines in the text at the last edit: when it changes, folds (kept
+    /// by line number) are opened.
+    line_total: usize,
+    /// The minimap's bars: (generation, fold version, bands, bars).
+    mini_cache: RefCell<Option<MiniCache>>,
+    /// The minimap is being dragged: the view follows the pointer.
+    mini_drag: bool,
+}
+
+/// The minimap's bars as last worked out (see `Editor::mini_bars`).
+type MiniCache = (u64, u64, usize, Rc<Vec<super::minimap::Bar>>);
+
+/// The two panes' places after a sync, to tell next frame which one moved.
+#[derive(Clone, Copy)]
+struct Synced {
+    /// The source's scroll, in pixels from the top.
+    editor: f32,
+    /// The preview's top block and how far into it, in pixels.
+    block: usize,
+    offset: f32,
+    /// What to do next frame when neither pane moved.
+    next: Next,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    /// Nothing: wait for a scroll.
+    Watch,
+    /// The preview went to a block it hadn't measured, so only to its
+    /// top: place it again now that it's drawn.
+    Again,
+    /// The preview was just moved: note where it settled (the list tidies
+    /// an offset past a block's end into the next block) without letting
+    /// that move the source back.
+    Settle,
 }
 
 /// Dragging one of the editor's scroll bars: which one, and where on the
@@ -77,12 +150,296 @@ impl Editor {
             generation: 0,
             dragging: false,
             saved_note: None,
+            save_failed: false,
             followed: Cell::new(usize::MAX),
             hscroll: Rc::new(Cell::new(0.0)),
             hmax: Rc::new(Cell::new(0.0)),
             widest: Cell::new(None),
             bar_drag: None,
+            synced: Cell::new(None),
+            lang: None,
+            folded: BTreeSet::new(),
+            fold_cache: RefCell::new(None),
+            rows_cache: RefCell::new(None),
+            fold_version: 0,
+            json_check: RefCell::new(None),
+            want_focus: Cell::new(false),
+            line_total: 0,
+            mini_cache: RefCell::new(None),
+            mini_drag: false,
         }
+    }
+
+    /// The minimap's width: text and data files have one, Markdown (with its
+    /// preview beside it) doesn't.
+    fn minimap_w(&self) -> f32 {
+        if self.lang.is_some() {
+            super::minimap::WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    /// The minimap's bands for a view `height` pixels tall.
+    fn mini_bands(height: f32) -> usize {
+        (height / super::minimap::ROW).max(1.0) as usize
+    }
+
+    /// The minimap's bars for `bands` bands, worked out again only after an
+    /// edit, a fold or a resize.
+    fn mini_bars(&self, bands: usize) -> Rc<Vec<super::minimap::Bar>> {
+        if let Some((generation, version, b, bars)) = self.mini_cache.borrow().as_ref()
+            && *generation == self.generation
+            && *version == self.fold_version
+            && *b == bands
+        {
+            return bars.clone();
+        }
+        let lang = self.lang.unwrap_or(Lang::Plain);
+        let rows = self.row_count();
+        let bars: Vec<super::minimap::Bar> = super::minimap::sample(rows, bands)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(band, row)| {
+                super::minimap::bars(lang, self.buf.line(self.line_at_row(row)), band)
+            })
+            .collect();
+        let bars = Rc::new(bars);
+        *self.mini_cache.borrow_mut() =
+            Some((self.generation, self.fold_version, bands, bars.clone()));
+        bars
+    }
+
+    /// Scroll so the row under minimap point `y` (pixels from its top) is in
+    /// the middle of the view.
+    fn mini_jump(&self, y: f32) {
+        let Some(area) = self.area.get() else { return };
+        let view = f32::from(area.size.height);
+        let bands = Self::mini_bands(view);
+        let row = super::minimap::row_at(self.row_count(), bands, y);
+        let lh = self.line_h();
+        let h = self.scroll.0.borrow().base_handle.clone();
+        let max = f32::from(h.max_offset().height);
+        let to = (row as f32 * lh - view / 2.0).clamp(0.0, max.max(0.0));
+        h.set_offset(point(h.offset().x, px(-to)));
+    }
+
+    /// An editor for a data or text file in `lang`, with nothing beside it.
+    pub fn for_code(text: String, lang: Lang, cx: &mut Context<Reader>) -> Self {
+        let mut e = Self::new(text, cx);
+        e.lang = Some(lang);
+        e.line_total = e.buf.line_count();
+        e.want_focus.set(true);
+        e
+    }
+
+    /// The line numbers' column, with room for the fold arrows in JSON.
+    fn gutter(&self) -> f32 {
+        if self.lang == Some(Lang::Json) {
+            GUTTER + FOLD_W
+        } else {
+            GUTTER
+        }
+    }
+
+    /// JSON's fold ranges for the text as it is now.
+    fn folds(&self) -> Rc<Vec<Fold>> {
+        if self.lang != Some(Lang::Json) {
+            return Rc::new(Vec::new());
+        }
+        if let Some((generation, folds)) = self.fold_cache.borrow().as_ref()
+            && *generation == self.generation
+        {
+            return folds.clone();
+        }
+        let folds = Rc::new(kitab_md::code::json_folds(self.buf.text()));
+        *self.fold_cache.borrow_mut() = Some((self.generation, folds.clone()));
+        folds
+    }
+
+    /// The lines that show, while something is folded.
+    fn rows(&self) -> Option<Rc<Vec<usize>>> {
+        if self.folded.is_empty() {
+            return None;
+        }
+        if let Some((generation, version, rows)) = self.rows_cache.borrow().as_ref()
+            && *generation == self.generation
+            && *version == self.fold_version
+        {
+            return Some(rows.clone());
+        }
+        let rows = Rc::new(super::folding::visible_lines(
+            self.buf.line_count(),
+            &self.folds(),
+            &self.folded,
+        ));
+        *self.rows_cache.borrow_mut() = Some((self.generation, self.fold_version, rows.clone()));
+        Some(rows)
+    }
+
+    /// How many rows the list draws.
+    fn row_count(&self) -> usize {
+        self.rows().map_or(self.buf.line_count(), |r| r.len())
+    }
+
+    /// The line drawn in `row`.
+    fn line_at_row(&self, row: usize) -> usize {
+        match self.rows() {
+            Some(r) => r
+                .get(row)
+                .copied()
+                .unwrap_or(self.buf.line_count().saturating_sub(1)),
+            None => row,
+        }
+    }
+
+    /// The row that shows `line` (or the fold hiding it).
+    fn row_of_line(&self, line: usize) -> usize {
+        match self.rows() {
+            Some(r) => super::folding::row_of(&r, line),
+            None => line,
+        }
+    }
+
+    /// Select `start..end` (a find hit), opening any fold over it, and
+    /// bring it into view.
+    pub(super) fn select_and_show(&mut self, start: usize, end: usize) {
+        self.buf.click(start, false);
+        self.buf.click(end, true);
+        let line = self.buf.line_of(start);
+        self.show_line(line);
+        self.reveal(line);
+    }
+
+    /// Scroll by (`dy`, `dx`) pixels, down and right positive, within the
+    /// text (middle-click scrolling).
+    pub(super) fn scroll_by(&self, dy: f32, dx: f32) {
+        if dy != 0.0 {
+            let h = self.scroll.0.borrow().base_handle.clone();
+            let max = f32::from(h.max_offset().height).max(0.0);
+            let to = (-f32::from(h.offset().y) + dy).clamp(0.0, max);
+            h.set_offset(point(h.offset().x, px(-to)));
+        }
+        if dx != 0.0 {
+            self.hscroll
+                .set((self.hscroll.get() + dx).clamp(0.0, self.hmax.get()));
+        }
+    }
+
+    /// Show `line` at the top (the editor just opened there).
+    pub(super) fn scroll_to_line(&self, line: usize) {
+        self.scroll
+            .scroll_to_item(self.row_of_line(line), ScrollStrategy::Top);
+    }
+
+    /// Open or close the fold starting on `line`.
+    pub(super) fn toggle_fold(&mut self, line: usize) {
+        if super::folding::starting_at(&self.folds(), line).is_none() {
+            return;
+        }
+        if !self.folded.remove(&line) {
+            self.folded.insert(line);
+            // The caret can't stay on a line that hides.
+            let caret = self.buf.line_of(self.buf.head);
+            if super::folding::hiding(&self.folds(), &self.folded, caret).is_some() {
+                let at = self.buf.line_range(line).end;
+                self.buf.click(at, false);
+            }
+        }
+        self.fold_version += 1;
+    }
+
+    /// Close every fold (JSON): only the outermost lines show.
+    pub(super) fn fold_all(&mut self) {
+        self.folded = self.folds().iter().map(|f| f.start).collect();
+        let caret = self.buf.line_of(self.buf.head);
+        if super::folding::hiding(&self.folds(), &self.folded, caret).is_some() {
+            self.buf.click(0, false);
+        }
+        self.fold_version += 1;
+    }
+
+    /// Open every fold.
+    pub(super) fn unfold_all(&mut self) {
+        self.folded.clear();
+        self.fold_version += 1;
+    }
+
+    /// Whether the text has anything to fold (JSON with nested lines).
+    pub(super) fn can_fold(&self) -> bool {
+        !self.folds().is_empty()
+    }
+
+    /// Open every fold that hides `line` (the caret went there).
+    fn show_line(&mut self, line: usize) {
+        let folds = self.folds();
+        let mut changed = false;
+        while let Some(f) = super::folding::hiding(&folds, &self.folded, line) {
+            self.folded.remove(&f.start);
+            changed = true;
+        }
+        if changed {
+            self.fold_version += 1;
+        }
+    }
+
+    /// Up and down step over folded lines: the caret moved `dir` onto a
+    /// hidden line goes on past its fold.
+    fn skip_folded(&mut self, dir: isize, select: bool) {
+        let folds = self.folds();
+        let line = self.buf.line_of(self.buf.head);
+        let Some(f) = super::folding::hiding(&folds, &self.folded, line) else {
+            return;
+        };
+        let last = self.buf.line_count().saturating_sub(1);
+        let to = if dir > 0 {
+            (f.end + 1).min(last)
+        } else {
+            f.start
+        };
+        let col = self.buf.head - self.buf.line_range(line).start;
+        let r = self.buf.line_range(to);
+        let mut at = (r.start + col).min(r.end);
+        while !self.buf.text().is_char_boundary(at) {
+            at -= 1;
+        }
+        self.buf.click(at, select);
+        // Still hidden (the fold ends the file): open it.
+        self.show_line(to);
+    }
+
+    /// Where JSON stops being valid (line, column), for the toolbar.
+    fn json_error(&self) -> Option<(usize, usize)> {
+        if self.lang != Some(Lang::Json) {
+            return None;
+        }
+        if let Some((generation, err)) = *self.json_check.borrow()
+            && generation == self.generation
+        {
+            return err;
+        }
+        let err = kitab_md::code::json_error(self.buf.text());
+        *self.json_check.borrow_mut() = Some((self.generation, err));
+        err
+    }
+
+    /// The file changed on disk and nothing here was edited (a log grew):
+    /// show the new text, keeping the caret's line.
+    pub(super) fn reload(&mut self, text: String) {
+        let line = self.buf.line_of(self.buf.head);
+        self.buf = EditBuffer::new(text);
+        let line = line.min(self.buf.line_count().saturating_sub(1));
+        let at = self.buf.line_range(line).start;
+        self.buf.click(at, false);
+        self.folded.clear();
+        self.generation += 1;
+        self.fold_version += 1;
+    }
+
+    /// The preview re-parsed: its blocks changed under it, which mustn't
+    /// scroll the source.
+    pub(super) fn preview_changed(&self) {
+        self.synced.set(None);
     }
 
     /// The text column's width on screen: the editor less the line numbers,
@@ -90,7 +447,9 @@ impl Editor {
     fn text_width(&self) -> f32 {
         self.area
             .get()
-            .map_or(0.0, |a| f32::from(a.size.width) - GUTTER - PAD - BAR)
+            .map_or(0.0, |a| {
+                f32::from(a.size.width) - self.gutter() - PAD - BAR - self.minimap_w()
+            })
             .max(0.0)
     }
 
@@ -98,15 +457,17 @@ impl Editor {
     /// [`LINE_H`] by a fraction of a pixel (rows snap to whole screen
     /// pixels), which adds up over hundreds of lines; clicks use this so
     /// they land on the line under the pointer all the way down the file.
+    /// The list's contents include its padding under the last line
+    /// ([`REVEAL_MARGIN`]): left in, every line read a little tall and a
+    /// click a few hundred lines down landed on the line above.
     fn line_h(&self) -> f32 {
-        let count = self.buf.line_count().max(1) as f32;
-        self.scroll
+        let contents = self
+            .scroll
             .0
             .borrow()
             .last_item_size
-            .map(|s| f32::from(s.contents.height) / count)
-            .filter(|h| *h > 1.0)
-            .unwrap_or(LINE_H)
+            .map(|s| f32::from(s.contents.height));
+        line_height(contents, self.row_count())
     }
 
     /// Up and down: (how far scrolled, the furthest it goes, the view's
@@ -132,8 +493,8 @@ impl Editor {
             (f32::from(a.top()), f32::from(a.size.height) - corner)
         } else {
             (
-                f32::from(a.left()) + GUTTER,
-                f32::from(a.size.width) - GUTTER - BAR,
+                f32::from(a.left()) + self.gutter(),
+                f32::from(a.size.width) - self.gutter() - BAR - self.minimap_w(),
             )
         }
     }
@@ -169,6 +530,42 @@ impl Editor {
         }
     }
 
+    /// Bring the caret's line into view by the least scrolling: a line below
+    /// the view comes up to its bottom edge, one above it down to its top
+    /// (always to the top, moving down past the last visible line jumped a
+    /// whole screen).
+    fn reveal(&self, line: usize) {
+        // Folded lines above count once: work in rows.
+        let line = self.row_of_line(line);
+        let h = self.scroll.0.borrow().base_handle.clone();
+        let lh = self.line_h();
+        let top = -f32::from(h.offset().y);
+        let line_top = line as f32 * lh;
+        if line_top < top {
+            self.scroll.scroll_to_item(line, ScrollStrategy::Top);
+            return;
+        }
+        let Some(view) = self.area.get().map(|b| f32::from(b.size.height)) else {
+            self.scroll.scroll_to_item(line, ScrollStrategy::Bottom);
+            return;
+        };
+        // Below the view: up to just above the sideways scroll bar, never
+        // under it (the list has room below its last line for that).
+        let room = view - REVEAL_MARGIN;
+        let bottom = line_top + lh;
+        if bottom > top + room {
+            // Not capped at the last frame's end: a line just added (Enter
+            // on the last line) is past it. The list keeps it in range.
+            let to = (bottom - room).max(0.0);
+            h.set_offset(gpui::point(h.offset().x, px(-to)));
+        }
+    }
+
+    /// Bumped by every edit.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The line with the most characters (the editor's font is monospaced),
     /// found again only after an edit.
     fn widest_line(&self) -> usize {
@@ -186,11 +583,171 @@ impl Editor {
     }
 }
 
+/// Where source line `line` (fractional: 2.5 is halfway down the third
+/// line) falls in the preview: the block it belongs to and how far through
+/// that block's lines, 0 to 1. `lines` holds each block's first source line,
+/// in order; `total` is the number of source lines.
+fn block_at_line(lines: &[usize], total: usize, line: f32) -> (usize, f32) {
+    let Some(&first) = lines.first() else {
+        return (0, 0.0);
+    };
+    if line <= first as f32 {
+        return (0, 0.0);
+    }
+    let ix = lines
+        .partition_point(|&l| l as f32 <= line)
+        .saturating_sub(1);
+    let start = lines[ix] as f32;
+    let end = lines
+        .get(ix + 1)
+        .copied()
+        .unwrap_or(total.max(lines[ix] + 1)) as f32;
+    let frac = if end > start {
+        ((line - start) / (end - start)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (ix, frac)
+}
+
+/// The other way: the source line `frac` (0 to 1) of the way through block
+/// `ix`'s lines.
+fn line_at_block(lines: &[usize], total: usize, ix: usize, frac: f32) -> f32 {
+    let Some(&start) = lines.get(ix) else {
+        return lines.last().copied().unwrap_or(0) as f32;
+    };
+    let end = lines.get(ix + 1).copied().unwrap_or(total.max(start + 1));
+    start as f32 + end.saturating_sub(start) as f32 * frac.clamp(0.0, 1.0)
+}
+
+/// The block the source line `line` belongs to.
+fn block_of_line(lines: &[usize], line: usize) -> usize {
+    lines.partition_point(|&l| l <= line).saturating_sub(1)
+}
+
+/// One line's height from the list's laid-out contents (`None` before the
+/// first layout): its lines plus the [`REVEAL_MARGIN`] padding under them.
+fn line_height(contents: Option<f32>, lines: usize) -> f32 {
+    let count = lines.max(1) as f32;
+    contents
+        .map(|h| (h - REVEAL_MARGIN) / count)
+        .filter(|h| *h > 1.0)
+        .unwrap_or(line_px())
+}
+
+#[cfg(test)]
+mod line_height_tests {
+    use super::*;
+
+    #[test]
+    fn the_padding_under_the_last_line_is_not_shared_out_to_the_lines() {
+        // 400 lines of 22.4 px (snapped rows) and the padding.
+        let h = line_height(Some(400.0 * 22.4 + REVEAL_MARGIN), 400);
+        assert!((h - 22.4).abs() < 1e-3, "{h}");
+        // A click on line 320's middle lands on line 320.
+        let y = 320.5 * 22.4;
+        assert_eq!((y / h).floor() as usize, 320);
+        // Before the first layout: the nominal height.
+        assert_eq!(line_height(None, 400), line_px());
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    // Blocks start on lines 0, 4 and 10 of a 20-line file.
+    const LINES: [usize; 3] = [0, 4, 10];
+
+    #[test]
+    fn a_source_line_finds_its_block() {
+        assert_eq!(block_at_line(&LINES, 20, 0.0), (0, 0.0));
+        assert_eq!(block_at_line(&LINES, 20, 2.0), (0, 0.5));
+        assert_eq!(block_at_line(&LINES, 20, 4.0), (1, 0.0));
+        assert_eq!(block_at_line(&LINES, 20, 7.0), (1, 0.5));
+        assert_eq!(block_at_line(&LINES, 20, 15.0), (2, 0.5));
+        assert_eq!(block_at_line(&LINES, 20, 99.0), (2, 1.0));
+        // Text before the first block (front matter) is the first block's top.
+        assert_eq!(block_at_line(&[3, 8], 10, 1.0), (0, 0.0));
+        assert_eq!(block_at_line(&[], 10, 5.0), (0, 0.0));
+    }
+
+    #[test]
+    fn a_block_finds_its_source_line() {
+        assert_eq!(line_at_block(&LINES, 20, 0, 0.5), 2.0);
+        assert_eq!(line_at_block(&LINES, 20, 1, 0.5), 7.0);
+        assert_eq!(line_at_block(&LINES, 20, 2, 1.0), 20.0);
+        assert_eq!(line_at_block(&LINES, 20, 9, 0.0), 10.0);
+        // There and back again.
+        let (ix, frac) = block_at_line(&LINES, 20, 12.5);
+        assert_eq!(line_at_block(&LINES, 20, ix, frac), 12.5);
+    }
+
+    #[test]
+    fn the_caret_line_finds_its_block() {
+        assert_eq!(block_of_line(&LINES, 0), 0);
+        assert_eq!(block_of_line(&LINES, 9), 1);
+        assert_eq!(block_of_line(&LINES, 10), 2);
+        assert_eq!(block_of_line(&LINES, 50), 2);
+    }
+}
+
 thread_local! {
-    /// The code font, noted each time the editor draws (Settings can change
-    /// it), for measuring lines between draws.
+    /// The editor's font, noted each time it draws (Settings can change it),
+    /// for measuring lines between draws.
     static EDITOR_FONT: std::cell::RefCell<gpui::SharedString> =
         std::cell::RefCell::new(crate::style::default_code_font().into());
+    /// The editor's text size, noted the same way.
+    static EDITOR_SIZE: Cell<f32> = const { Cell::new(FONT_SIZE) };
+}
+
+/// The editor's text size now, in pixels.
+fn font_size() -> f32 {
+    EDITOR_SIZE.with(Cell::get)
+}
+
+/// A line's height for that size: Markdown's 22 px at 14, in proportion.
+fn line_px() -> f32 {
+    (font_size() * LINE_H / FONT_SIZE).round()
+}
+
+/// Note the font and size the editor draws in: a text or data file's own
+/// (Settings › its typography panel), Markdown's the code font at 14.
+fn set_editor_type(st: &Style, code: bool) {
+    EDITOR_FONT.with(|f| *f.borrow_mut() = if code { st.text_font() } else { st.code_font() });
+    let size = if code {
+        st.text_size.clamp(
+            crate::settings::TEXT_SIZE_MIN,
+            crate::settings::TEXT_SIZE_MAX,
+        )
+    } else {
+        FONT_SIZE
+    };
+    EDITOR_SIZE.with(|c| c.set(size));
+}
+
+/// A data file's line in its colours: one run per token, plain between.
+fn colour_runs(lang: Lang, text: &str, st: &Style) -> Vec<TextRun> {
+    let plain = st.c(|c| c.text);
+    let mut out = Vec::new();
+    let mut at = 0;
+    for t in lang.tokens(text) {
+        if t.start < at || t.end > text.len() || t.start >= t.end {
+            continue;
+        }
+        if t.start > at {
+            out.push(run(t.start - at, plain));
+        }
+        out.push(run(
+            t.end - t.start,
+            super::markdown::token_color(st, t.kind),
+        ));
+        at = t.end;
+    }
+    if at < text.len() || out.is_empty() {
+        out.push(run(text.len() - at, plain));
+    }
+    out
 }
 
 fn run(len: usize, color: gpui::Hsla) -> TextRun {
@@ -226,6 +783,11 @@ impl Reader {
             || self.unsaved_fields() > 0
             || self.form.typing.is_some()
             || (self.is_pdf() && !self.markup.deleted.is_empty())
+            // Private reading keeps new marks only on screen: Save writes
+            // them into the PDF, so closing asks.
+            || (self.is_pdf()
+                && crate::library::private()
+                && self.markup.marks.iter().any(|p| p.id.is_none()))
     }
 
     /// Save what the close prompt asked about: the Markdown, or the PDF's
@@ -240,7 +802,17 @@ impl Reader {
 
     /// Ctrl+E: open the editor beside the preview, or close it.
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_text_book() {
+            self.start_text_edit(cx);
+            return;
+        }
         let Some(md) = self.md.as_mut() else { return };
+        if md.edit.as_ref().is_some_and(|e| e.lang.is_some()) {
+            if md.from_book {
+                self.done_editing(window, cx);
+            }
+            return;
+        }
         if md.edit.is_some() {
             self.done_editing(window, cx);
             return;
@@ -265,7 +837,7 @@ impl Reader {
             let answer = window.prompt(
                 gpui::PromptLevel::Warning,
                 "Save your changes?",
-                Some("Your edits to this Markdown file are not saved yet."),
+                Some("Your edits to this file are not saved yet."),
                 &["Save", "Don't save", "Keep editing"],
                 cx,
             );
@@ -290,6 +862,12 @@ impl Reader {
     }
 
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.md.as_ref().is_some_and(|m| m.from_book) {
+            // A text file opened as a book: back to the book.
+            self.back_to_book(cx);
+            window.focus(&self.focus);
+            return;
+        }
         if let Some(md) = self.md.as_mut() {
             md.edit = None;
         }
@@ -326,6 +904,7 @@ impl Reader {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if let Some(md) = r.md.as_mut() {
+                    let failed = result.is_err();
                     let note = match result {
                         Ok(()) => {
                             md.source = saved_text.into();
@@ -338,6 +917,7 @@ impl Reader {
                     };
                     if let Some(e) = md.edit.as_mut() {
                         e.saved_note = Some(note.into());
+                        e.save_failed = failed;
                     }
                 }
                 cx.emit(ReaderEvent::PageChanged);
@@ -347,7 +927,9 @@ impl Reader {
                 cx.spawn(async move |this, cx| {
                     timer.await;
                     let _ = this.update(cx, |r, cx| {
-                        if let Some(e) = r.md.as_mut().and_then(|m| m.edit.as_mut()) {
+                        if let Some(e) = r.md.as_mut().and_then(|m| m.edit.as_mut())
+                            && !e.save_failed
+                        {
                             e.saved_note = None;
                             cx.notify();
                         }
@@ -359,41 +941,174 @@ impl Reader {
         .detach();
     }
 
+    /// Select all: the editor's text when there is an editor (focusing it),
+    /// else the whole document's text as the view selects it.
+    pub fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) {
+            window.focus(&edit.focus);
+            edit.buf.select_all();
+            cx.notify();
+            return;
+        }
+        if self.md.is_some() {
+            self.md_select_all(cx);
+        } else {
+            self.pages_select_all(cx);
+        }
+    }
+
+    /// Whether the right click at `p` was in the editor: anywhere in a data
+    /// file's tab, or over the source while editing Markdown.
+    pub fn editor_menu_at(&self, p: Point<Pixels>) -> bool {
+        let Some(edit) = self.md.as_ref().and_then(|m| m.edit.as_ref()) else {
+            return false;
+        };
+        edit.lang.is_some() || edit.area.get().is_some_and(|a| a.contains(&p))
+    }
+
+    /// What the editor's menu needs to know: (has a selection, can fold,
+    /// a text file from a book).
+    pub fn editor_menu_state(&self) -> (bool, bool, bool) {
+        let md = self.md.as_ref();
+        let edit = md.and_then(|m| m.edit.as_ref());
+        (
+            edit.is_some_and(|e| e.buf.has_selection()),
+            edit.is_some_and(|e| e.can_fold()),
+            md.is_some_and(|m| m.from_book),
+        )
+    }
+
+    /// The editor's Copy (its menu): the selected text.
+    pub fn editor_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
+            return;
+        };
+        window.focus(&edit.focus);
+        if edit.buf.has_selection() {
+            let text = edit.buf.selected_text().to_string();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    /// The editor's Undo and Redo (its menu).
+    pub fn editor_undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
+            return;
+        };
+        window.focus(&edit.focus);
+        let changed = if redo {
+            edit.buf.redo()
+        } else {
+            edit.buf.undo()
+        };
+        if changed {
+            self.edited(cx);
+        }
+    }
+
+    /// Fold or unfold everything (JSON, from the editor's menu).
+    pub fn editor_fold_all(&mut self, fold: bool, cx: &mut Context<Self>) {
+        if let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) {
+            if fold {
+                edit.fold_all();
+            } else {
+                edit.unfold_all();
+            }
+            let line = edit.buf.line_of(edit.buf.head);
+            edit.reveal(line);
+            cx.notify();
+        }
+    }
+
+    /// Back to book, from the editor's menu.
+    pub fn editor_back_to_book(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.md.as_ref().is_some_and(|m| m.from_book) {
+            self.done_editing(window, cx);
+        }
+    }
+
+    /// Ctrl+X with the focus outside the editor: the editor's selection.
+    pub fn editor_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
+            return;
+        };
+        window.focus(&edit.focus);
+        if edit.buf.has_selection() {
+            let text = edit.buf.selected_text().to_string();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            edit.buf.replace(None, "", false);
+            self.edited(cx);
+        }
+    }
+
+    /// Ctrl+V with the focus outside the editor: into the editor at its caret.
+    pub fn editor_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
+            return;
+        };
+        window.focus(&edit.focus);
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            edit.buf.replace(None, &text.replace("\r\n", "\n"), false);
+            self.edited(cx);
+        }
+    }
+
     /// After an edit: keep the caret in view and re-parse the preview soon.
     pub(super) fn edited(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };
         let line = edit.buf.line_of(edit.buf.head);
-        edit.scroll.scroll_to_item(line, ScrollStrategy::Top);
+        if edit.buf.line_count() != edit.line_total {
+            edit.line_total = edit.buf.line_count();
+            if !edit.folded.is_empty() {
+                edit.folded.clear();
+                edit.fold_version += 1;
+            }
+        }
+        edit.show_line(line);
+        edit.reveal(line);
+        if edit.save_failed {
+            edit.save_failed = false;
+            edit.saved_note = None;
+        }
         edit.generation += 1;
-        let (generation, text) = (edit.generation, edit.buf.text().to_string());
+        let generation = edit.generation;
         cx.emit(ReaderEvent::PageChanged);
         cx.notify();
         let timer = cx.background_executor().timer(REPARSE_AFTER);
         cx.spawn(async move |this, cx| {
             timer.await;
-            let current = this
-                .update(cx, |r, _| {
+            // The text is copied once typing pauses, not on every key.
+            let _ = this.update(cx, |r, cx| {
+                let text =
                     r.md.as_ref()
                         .and_then(|m| m.edit.as_ref())
-                        .map(|e| e.generation)
-                })
-                .ok()
-                .flatten();
-            if current == Some(generation) {
-                let _ = this.update(cx, |r, cx| r.reparse(text, cx));
-            }
+                        .filter(|e| e.generation == generation)
+                        .map(|e| e.buf.text().to_string());
+                if let Some(text) = text {
+                    r.reparse(text, cx);
+                }
+            });
         })
         .detach();
     }
 
     /// Parse `text` off the UI thread and show it in the preview.
     fn reparse(&mut self, text: String, cx: &mut Context<Self>) {
+        let syntax = kitab_md::Syntax::from_path(&self.path);
+        let code = self
+            .md
+            .as_ref()
+            .and_then(|m| m.edit.as_ref())
+            .and_then(|e| e.lang);
         cx.spawn(async move |this, cx| {
             let parsed = cx
                 .background_spawn(async move {
-                    let doc = kitab_md::parse(&text);
+                    let doc = match code {
+                        Some(lang) => super::markdown::code_doc(lang, &text),
+                        None => syntax.parse(&text),
+                    };
                     let lines = super::markdown::block_lines(&text, &doc);
                     (doc, lines)
                 })
@@ -412,10 +1127,23 @@ impl Reader {
         let k = &e.keystroke;
         let m = &k.modifiers;
         let (shift, word) = (m.shift, m.control || m.alt);
+        // The command key: Cmd on a Mac, Ctrl elsewhere.
+        let cmd = if cfg!(target_os = "macos") {
+            m.platform
+        } else {
+            m.control
+        };
         let page = (f32::from(edit.area.get().map_or(px(600.0), |b| b.size.height)) / edit.line_h())
             as isize;
+        let code = edit.lang;
+        let from_book = self.md.as_ref().is_some_and(|m| m.from_book);
+        let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
+            return;
+        };
         let b = &mut edit.buf;
         let mut changed = false;
+        // Up and down step over folded lines.
+        let mut step: isize = 0;
         let handled = match k.key.as_str() {
             "left" => {
                 b.left(word, shift);
@@ -427,18 +1155,22 @@ impl Reader {
             }
             "up" => {
                 b.vertical(-1, shift);
+                step = -1;
                 true
             }
             "down" => {
                 b.vertical(1, shift);
+                step = 1;
                 true
             }
             "pageup" => {
                 b.vertical(-page, shift);
+                step = -1;
                 true
             }
             "pagedown" => {
                 b.vertical(page, shift);
+                step = 1;
                 true
             }
             "home" => {
@@ -467,12 +1199,20 @@ impl Reader {
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
                 let rest = line[indent.len()..].to_string();
+                // Markdown continues a list; a data file only its indent,
+                // one step deeper after an opening bracket (JSON).
                 let marker = ["- [ ] ", "- [x] ", "- ", "* ", "+ "]
                     .into_iter()
+                    .filter(|_| code.is_none())
                     .find(|p| rest.starts_with(p))
                     .map(|p| if p.starts_with("- [") { "- [ ] " } else { p });
+                let before_caret =
+                    &line[..(b.head - b.line_range(b.line_of(b.head)).start).min(line.len())];
+                let opens =
+                    code == Some(Lang::Json) && before_caret.trim_end().ends_with(['{', '[']);
                 let continued = match marker {
                     Some(p) if rest.trim() != p.trim() => format!("\n{indent}{p}"),
+                    _ if opens => format!("\n{indent}  "),
                     _ => format!("\n{indent}"),
                 };
                 b.replace(None, &continued, false);
@@ -480,15 +1220,20 @@ impl Reader {
                 true
             }
             "tab" => {
-                b.replace(None, "    ", false);
+                let unit = if code == Some(Lang::Json) {
+                    "  "
+                } else {
+                    "    "
+                };
+                b.replace(None, unit, false);
                 changed = true;
                 true
             }
-            "a" if m.control => {
+            "a" if cmd => {
                 b.select_all();
                 true
             }
-            "c" | "x" if m.control => {
+            "c" | "x" if cmd => {
                 if b.has_selection() {
                     let text = b.selected_text().to_string();
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -499,30 +1244,32 @@ impl Reader {
                 }
                 true
             }
-            "v" if m.control => {
+            "v" if cmd => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     b.replace(None, &text.replace("\r\n", "\n"), false);
                     changed = true;
                 }
                 true
             }
-            "z" if m.control && !shift => {
+            "z" if cmd && !shift => {
                 changed = b.undo();
                 true
             }
-            "y" if m.control => {
+            "y" if cmd => {
                 changed = b.redo();
                 true
             }
-            "z" if m.control && shift => {
+            "z" if cmd && shift => {
                 changed = b.redo();
                 true
             }
-            "s" if m.control => {
+            "s" if cmd => {
                 self.save_markdown(cx);
                 cx.stop_propagation();
                 return;
             }
+            // A data file stays open in its editor; a text book goes back.
+            "escape" if code.is_some() && !from_book => false,
             "escape" => {
                 self.done_editing(window, cx);
                 cx.stop_propagation();
@@ -535,8 +1282,12 @@ impl Reader {
             if changed {
                 self.edited(cx);
             } else if let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) {
+                if step != 0 {
+                    edit.skip_folded(step, shift);
+                }
                 let line = edit.buf.line_of(edit.buf.head);
-                edit.scroll.scroll_to_item(line, ScrollStrategy::Top);
+                edit.show_line(line);
+                edit.reveal(line);
                 cx.notify();
             }
         }
@@ -548,13 +1299,15 @@ impl Reader {
         let area = edit.area.get()?;
         let scroll_y = f32::from(edit.scroll.0.borrow().base_handle.offset().y);
         let y = f32::from(p.y - area.origin.y) - scroll_y;
-        let line = ((y / edit.line_h()).floor().max(0.0) as usize).min(edit.buf.line_count() - 1);
+        let row =
+            ((y / edit.line_h()).floor().max(0.0) as usize).min(edit.row_count().saturating_sub(1));
+        let line = edit.line_at_row(row).min(edit.buf.line_count() - 1);
         // Long lines scroll sideways: count the scroll in.
-        let x = f32::from(p.x - area.origin.x) - GUTTER - PAD + edit.hscroll.get();
+        let x = f32::from(p.x - area.origin.x) - edit.gutter() - PAD + edit.hscroll.get();
         let text = edit.buf.line(line);
         let shaped = window.text_system().shape_line(
             display(text),
-            px(FONT_SIZE),
+            px(font_size()),
             &[run(text.len(), gpui::black())],
             None,
         );
@@ -595,6 +1348,7 @@ impl Reader {
     pub(super) fn editor_mouse_up(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.md.as_mut().and_then(|m| m.edit.as_mut()) {
             e.dragging = false;
+            e.mini_drag = false;
             if e.bar_drag.take().is_some() {
                 cx.notify();
             }
@@ -613,12 +1367,20 @@ impl Reader {
         let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };
-        if !edit.dragging && edit.bar_drag.is_none() {
+        if !edit.dragging && edit.bar_drag.is_none() && !edit.mini_drag {
             return;
         }
         if e.pressed_button != Some(MouseButton::Left) {
             edit.dragging = false;
             edit.bar_drag = None;
+            edit.mini_drag = false;
+            cx.notify();
+            return;
+        }
+        if edit.mini_drag {
+            if let Some(area) = edit.area.get() {
+                edit.mini_jump(f32::from(e.position.y - area.origin.y));
+            }
             cx.notify();
             return;
         }
@@ -635,10 +1397,134 @@ impl Reader {
         }
     }
 
+    /// Keep the preview level with the source, and the source with the
+    /// preview: whichever scrolled since the last frame leads, and the other
+    /// shows the same place, matched by source line through the blocks'
+    /// first lines. At either end both are at that end. Runs as the tab
+    /// draws, before either list lays out, so both move in the same frame.
+    fn sync_panes(&self, edit: &Editor) {
+        let Some(md) = self.md.as_ref() else { return };
+        let lines = &md.block_lines;
+        let count = md.doc.blocks.len();
+        let (eo, emax, eview) = edit.v_extent();
+        if lines.is_empty() || count == 0 || eview < 1.0 {
+            return;
+        }
+        let total = edit.buf.line_count();
+        let line_h = edit.line_h();
+        let top = self.list.logical_scroll_top();
+        let now = Synced {
+            editor: eo,
+            block: top.item_ix,
+            offset: f32::from(top.offset_in_item),
+            next: Next::Watch,
+        };
+        let Some(last) = edit.synced.get() else {
+            edit.synced.set(Some(now));
+            return;
+        };
+        let editor_moved = (eo - last.editor).abs() > 0.5;
+        let preview_moved = now.block != last.block || (now.offset - last.offset).abs() > 0.5;
+        if editor_moved || last.next == Next::Again {
+            // The source leads.
+            let (block, offset, exact) = if emax > 0.0 && eo >= emax - 0.5 {
+                // At its end: the preview's end too.
+                (count, 0.0, true)
+            } else {
+                let (b, frac) = block_at_line(lines, total, eo / line_h);
+                match self.list.bounds_for_item(b) {
+                    Some(bounds) => (b, frac * f32::from(bounds.size.height), true),
+                    None => (b, 0.0, frac == 0.0),
+                }
+            };
+            self.list.scroll_to(ListOffset {
+                item_ix: block,
+                offset_in_item: px(offset),
+            });
+            edit.synced.set(Some(Synced {
+                editor: eo,
+                block,
+                offset,
+                next: if exact { Next::Settle } else { Next::Again },
+            }));
+        } else if preview_moved && last.next != Next::Settle {
+            // The preview leads.
+            let at_end = {
+                let max = f32::from(self.list.max_offset_for_scrollbar().height);
+                max > 0.0 && -f32::from(self.list.scroll_px_offset_for_scrollbar().y) >= max - 0.5
+            };
+            let to = if at_end {
+                emax
+            } else {
+                let frac = self
+                    .list
+                    .bounds_for_item(now.block)
+                    .map(|b| f32::from(b.size.height))
+                    .filter(|h| *h > 1.0)
+                    .map_or(0.0, |h| now.offset / h);
+                line_at_block(lines, total, now.block, frac) * line_h
+            }
+            .clamp(0.0, emax.max(0.0));
+            let h = edit.scroll.0.borrow().base_handle.clone();
+            h.set_offset(point(h.offset().x, px(-to)));
+            edit.synced.set(Some(Synced { editor: to, ..now }));
+        } else {
+            edit.synced.set(Some(now));
+        }
+    }
+
+    /// A click on block `ix` of the preview: the source's caret goes to the
+    /// block's first line, and the source scrolls it to the middle if it's
+    /// out of view. The preview stays where it was clicked.
+    pub(super) fn caret_to_block(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(md) = self.md.as_mut() else { return };
+        let Some(&line) = md.block_lines.get(ix) else {
+            return;
+        };
+        let Some(edit) = md.edit.as_mut() else { return };
+        let line = line.min(edit.buf.line_count().saturating_sub(1));
+        let at = edit.buf.offset_at(line, 0);
+        edit.buf.click(at, false);
+        let (top, max, view) = edit.v_extent();
+        let h = edit.line_h();
+        let y = line as f32 * h;
+        if y < top || y + h > top + view {
+            let to = (y - (view - h) / 2.0).clamp(0.0, max.max(0.0));
+            let handle = edit.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(handle.offset().x, px(-to)));
+        }
+        // The source moved because of the preview: note where both are,
+        // without the preview following it back.
+        edit.preview_changed();
+        cx.notify();
+    }
+
+    /// The preview block holding the caret's line, while editing: the
+    /// preview shades it as the editor shades the line.
+    pub(super) fn caret_block(&self) -> Option<usize> {
+        let md = self.md.as_ref()?;
+        let edit = md.edit.as_ref()?;
+        let line = edit.buf.line_of(edit.buf.head);
+        Some(block_of_line(&md.block_lines, line))
+    }
+
     /// Lines `range` of the editor, with the selection and the caret.
-    fn editor_rows(&self, range: Range<usize>, window: &mut Window, cx: &App) -> Vec<AnyElement> {
+    /// The rows `range` of the editor (rows, not lines: folded lines don't
+    /// draw). A data file's lines are coloured, and JSON's folds get arrows.
+    fn editor_rows(
+        &self,
+        range: Range<usize>,
+        this: gpui::Entity<Reader>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Vec<AnyElement> {
         let st = Style::get(cx);
-        EDITOR_FONT.with(|f| *f.borrow_mut() = st.code_font());
+        let code = self
+            .md
+            .as_ref()
+            .and_then(|m| m.edit.as_ref())
+            .is_some_and(|e| e.lang.is_some());
+        set_editor_type(st, code);
         let Some(edit) = self.md.as_ref().and_then(|m| m.edit.as_ref()) else {
             return Vec::new();
         };
@@ -646,21 +1532,36 @@ impl Reader {
         let sel = edit.buf.selection();
         let caret_line = edit.buf.line_of(edit.buf.head);
         let text_color = st.c(|c| c.text);
+        let folds = edit.folds();
+        let gutter = edit.gutter();
+        let json = edit.lang == Some(Lang::Json);
         range
-            .map(|ix| {
+            .map(|row| {
+                let ix = edit.line_at_row(row);
                 let r = edit.buf.line_range(ix);
                 let text = edit.buf.line(ix);
+                let runs = match edit.lang {
+                    Some(lang) if lang != Lang::Plain => colour_runs(lang, text, st),
+                    _ => vec![run(text.len(), text_color)],
+                };
                 let shaped = window.text_system().shape_line(
                     display(text),
-                    px(FONT_SIZE),
+                    px(font_size()),
                     &[run(text.len(), text_color)],
                     None,
                 );
                 // Text positions, less the sideways scroll.
                 let hs = edit.hscroll.get();
                 let x_of = |byte: usize| f32::from(shaped.x_for_index(byte.min(text.len()))) - hs;
-                // Selection on this line.
-                let sel_box = (sel.start < r.end + 1 && sel.end > r.start && sel.start != sel.end)
+                let folded = edit.folded.contains(&ix);
+                // Selection on this line (and on the lines a fold hides).
+                let last = if folded {
+                    super::folding::starting_at(&folds, ix)
+                        .map_or(r.end, |f| edit.buf.line_range(f.end).end)
+                } else {
+                    r.end
+                };
+                let sel_box = (sel.start < last + 1 && sel.end > r.start && sel.start != sel.end)
                     .then(|| {
                         let a = sel.start.max(r.start) - r.start;
                         let b = sel.end.min(r.end) - r.start;
@@ -673,7 +1574,7 @@ impl Reader {
                             .top_0()
                             .left(px(PAD + x0))
                             .w(px((x1 - x0).max(2.0)))
-                            .h(px(LINE_H))
+                            .h(px(line_px()))
                             .bg(st.c(|c| c.accent).opacity(0.28))
                     });
                 let caret = (ix == caret_line && focused).then(|| {
@@ -683,7 +1584,7 @@ impl Reader {
                         .top(px(3.0))
                         .left(px(PAD + x))
                         .w(px(2.0))
-                        .h(px(LINE_H - 6.0))
+                        .h(px(line_px() - 6.0))
                         .bg(st.c(|c| c.accent))
                 });
                 let marked = edit
@@ -701,30 +1602,91 @@ impl Reader {
                             .h(px(1.0))
                             .bg(st.c(|c| c.accent))
                     });
+                // A closed fold: "…" after its first line; a click opens it.
+                let ellipsis = folded.then(|| {
+                    let this = this.clone();
+                    div()
+                        .id(("fold-more", ix))
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(PAD + x_of(text.len()) + 6.0))
+                        .h(px(line_px() - 8.0))
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.0))
+                        .bg(st.c(|c| c.raised))
+                        .text_size(px(11.0))
+                        .text_color(st.c(|c| c.muted))
+                        .cursor_pointer()
+                        .child("\u{2026}")
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            this.update(cx, |r, cx| r.toggle_fold_at(ix, cx));
+                        })
+                });
+                // The arrow beside a line that opens a fold.
+                let arrow =
+                    (json && super::folding::starting_at(&folds, ix).is_some()).then(|| {
+                        let this = this.clone();
+                        div()
+                            .id(("fold", ix))
+                            .size(px(FOLD_W))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(st.c(|c| c.hover)))
+                            .tip(if folded { "Expand" } else { "Collapse" })
+                            .child(
+                                svg()
+                                    .path(icon(if folded {
+                                        "chevron-right"
+                                    } else {
+                                        "chevron-down"
+                                    }))
+                                    .size(px(12.0))
+                                    .text_color(st.c(|c| c.muted)),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                this.update(cx, |r, cx| r.toggle_fold_at(ix, cx));
+                            })
+                    });
                 div()
-                    .h(px(LINE_H))
+                    .h(px(line_px()))
                     .w_full()
                     .flex()
+                    // Room for the minimap on the right (text and data files).
+                    .pr(px(edit.minimap_w()))
                     .when(ix == caret_line && focused, |d| {
                         d.bg(st.c(|c| c.hover).opacity(0.6))
                     })
                     // The line number stays put while the text scrolls sideways.
                     .child(
                         div()
-                            .w(px(GUTTER))
+                            .w(px(gutter))
                             .h_full()
                             .flex_none()
                             .flex()
                             .items_center()
-                            .justify_end()
-                            .pr(px(10.0))
-                            .text_size(px(12.0))
-                            .text_color(if ix == caret_line {
-                                st.c(|c| c.muted)
-                            } else {
-                                st.c(|c| c.ring)
-                            })
-                            .child(format!("{}", ix + 1)),
+                            .child(
+                                div()
+                                    .w(px(GUTTER))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_end()
+                                    .pr(px(if json { 4.0 } else { 10.0 }))
+                                    .text_size(px(12.0))
+                                    .text_color(if ix == caret_line {
+                                        st.c(|c| c.muted)
+                                    } else {
+                                        st.c(|c| c.ring)
+                                    })
+                                    .child(format!("{}", ix + 1)),
+                            )
+                            .children(arrow),
                     )
                     // The text, clipped to its column and moved by the scroll.
                     .child(
@@ -740,15 +1702,16 @@ impl Reader {
                                     .absolute()
                                     .top_0()
                                     .left(px(PAD - hs))
-                                    .h(px(LINE_H))
+                                    .h(px(line_px()))
                                     .flex()
                                     .items_center()
                                     .whitespace_nowrap()
-                                    .font_family(st.code_font())
-                                    .text_size(px(FONT_SIZE))
+                                    .font_family(EDITOR_FONT.with(|f| f.borrow().clone()))
+                                    .text_size(px(font_size()))
                                     .text_color(text_color)
-                                    .child(display(text)),
+                                    .child(gpui::StyledText::new(display(text)).with_runs(runs)),
                             )
+                            .children(ellipsis)
                             .children(marked)
                             .children(caret),
                     )
@@ -841,14 +1804,31 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let edit = self.md.as_ref()?.edit.as_ref()?;
-        let count = edit.buf.line_count();
+        let md = self.md.as_ref()?;
+        let edit = md.edit.as_ref()?;
+        let from_book = md.from_book;
+        let code = edit.lang;
+        // A data file has no preview to keep level with.
+        if code.is_none() {
+            self.sync_panes(edit);
+        }
+        if edit.want_focus.take() {
+            window.focus(&edit.focus);
+        }
+        set_editor_type(st, code.is_some());
+        let count = edit.row_count();
+        let json_error = edit.json_error();
+        let kind_label = match code {
+            Some(lang) => super::kinds::file_kind(&self.path).map_or(lang.label(), |k| k.label),
+            None => "",
+        };
         let this = cx.entity();
         let list_this = this.clone();
         let area = edit.area.clone();
         let focus = edit.focus.clone();
         let dirty = edit.buf.dirty;
         let note = edit.saved_note.clone();
+        let failed = edit.save_failed;
         let (line, col) = {
             let l = edit.buf.line_of(edit.buf.head);
             (
@@ -891,7 +1871,7 @@ impl Reader {
             .bg(st.c(|c| c.panel))
             .child(
                 svg()
-                    .path(icon("edit"))
+                    .path(icon(if code.is_some() { "code" } else { "edit" }))
                     .size(px(15.0))
                     .text_color(st.c(|c| c.accent)),
             )
@@ -899,16 +1879,35 @@ impl Reader {
                 div()
                     .text_size(px(12.5))
                     .text_color(st.c(|c| c.muted))
-                    .child(if dirty {
-                        "Editing · unsaved"
-                    } else {
-                        "Editing"
+                    .child(match (code, dirty) {
+                        (Some(_), true) => format!("{kind_label} · unsaved"),
+                        (Some(_), false) => kind_label.to_string(),
+                        (None, true) => "Editing · unsaved".to_string(),
+                        (None, false) => "Editing".to_string(),
                     }),
             )
+            // JSON that won't parse: where, so it can be put right (saving
+            // still works).
+            .children(json_error.map(|(l, c)| {
+                div()
+                    .id("editor-json-error")
+                    .text_size(px(12.5))
+                    .text_color(st.c(|c| c.warn))
+                    .tip("Kitab still saves it as written")
+                    .child(format!("Not valid JSON at Ln {l}, Col {c}"))
+            }))
             .children(note.map(|n| {
                 div()
+                    .id("editor-save-note")
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(12.5))
-                    .text_color(st.c(|c| c.ok))
+                    .text_color(if failed {
+                        st.c(|c| c.bad)
+                    } else {
+                        st.c(|c| c.ok)
+                    })
+                    .when(failed, |d| d.tip(n.clone()))
                     .child(n)
             }))
             .child(div().flex_1())
@@ -923,11 +1922,19 @@ impl Reader {
                     .tip("Save  Ctrl+S")
                     .on_click(cx.listener(|r, _, _, cx| r.save_markdown(cx))),
             )
-            .child(
-                button("md-done", "Done", true)
+            // Markdown goes back to its preview; a text file opened as a book
+            // back to the book. A data file has nothing to go back to.
+            .when(code.is_none() || from_book, |t| {
+                t.child(
+                    button(
+                        "md-done",
+                        if from_book { "Back to book" } else { "Done" },
+                        true,
+                    )
                     .tip("Back to reading  Ctrl+E")
                     .on_click(cx.listener(|r, _, window, cx| r.done_editing(window, cx))),
-            );
+                )
+            });
         // Long lines scroll sideways, up to where the widest one just fits.
         let text_w = edit.text_width();
         let widest = edit.widest_line();
@@ -938,7 +1945,7 @@ impl Reader {
                     .text_system()
                     .shape_line(
                         display(text),
-                        px(FONT_SIZE),
+                        px(font_size()),
                         &[run(text.len(), gpui::black())],
                         None,
                     )
@@ -963,7 +1970,7 @@ impl Reader {
                     .text_system()
                     .shape_line(
                         display(text),
-                        px(FONT_SIZE),
+                        px(font_size()),
                         &[run(text.len(), gpui::black())],
                         None,
                     )
@@ -977,10 +1984,15 @@ impl Reader {
             }
         }
         edit.hscroll.set(edit.hscroll.get().clamp(0.0, hmax));
+        let rows_this = list_this.clone();
         let lines = uniform_list("md-editor-lines", count, move |range, window, cx| {
-            list_this.read(cx).editor_rows(range, window, cx)
+            rows_this
+                .read(cx)
+                .editor_rows(range, list_this.clone(), window, cx)
         })
         .track_scroll(edit.scroll.clone())
+        // Room under the last line, so it can sit above the sideways bar.
+        .pb(px(REVEAL_MARGIN))
         // Sideways wheel turns (Shift+wheel) scroll the text sideways (below),
         // never the lines up and down.
         .map(|mut el| {
@@ -991,6 +2003,7 @@ impl Reader {
         let input_this = this.clone();
         let (hscroll, hmax_cell) = (edit.hscroll.clone(), edit.hmax.clone());
         let bars = self.editor_bars(edit, st, cx);
+        let minimap = code.map(|lang| self.minimap_view(edit, lang, st, cx));
         Some(
             div()
                 .flex()
@@ -1013,7 +2026,7 @@ impl Reader {
                         .on_key_down(cx.listener(Self::on_editor_key))
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::editor_mouse_down))
                         .on_scroll_wheel(move |e: &gpui::ScrollWheelEvent, window, cx| {
-                            let d = e.delta.pixel_delta(px(LINE_H));
+                            let d = e.delta.pixel_delta(px(line_px()));
                             let dx = if d.x != px(0.0) {
                                 d.x
                             } else if e.modifiers.shift {
@@ -1054,10 +2067,108 @@ impl Reader {
                             .left_0()
                             .size_full(),
                         )
+                        .children(minimap)
                         .children(bars),
                 )
                 .into_any_element(),
         )
+    }
+}
+
+impl Reader {
+    /// The minimap down the editor's right edge (left of its scroll bar):
+    /// the file's lines as bars in their colours and a box around what's in
+    /// view. A press or drag there brings that part of the file into view.
+    fn minimap_view(
+        &self,
+        edit: &Editor,
+        lang: Lang,
+        st: &Style,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::minimap::{self, Bar};
+        let view = edit.area.get().map_or(600.0, |a| f32::from(a.size.height));
+        let bands = Editor::mini_bands(view);
+        let bars: Rc<Vec<Bar>> = edit.mini_bars(bands);
+        let rows = edit.row_count();
+        let lh = edit.line_h().max(1.0);
+        let (scrolled, _, shown) = edit.v_extent();
+        let (box_top, box_h) = minimap::view_box(rows, bands, scrolled / lh, shown / lh);
+        // Colours now (the theme may change between edits).
+        let plain = st.c(|c| c.muted).opacity(0.55);
+        let colour = {
+            let st = st.clone();
+            move |kind: Option<kitab_md::TokenKind>| match kind {
+                Some(k) if lang != Lang::Plain => {
+                    super::markdown::token_color(&st, k).opacity(0.75)
+                }
+                _ => plain,
+            }
+        };
+        let colours: Vec<gpui::Hsla> = bars.iter().map(|b| colour(b.kind)).collect();
+        let view_fill = st.c(|c| c.text).opacity(0.08);
+        let view_edge = st.c(|c| c.line);
+        let hbar = if edit.hmax.get() > 0.0 { BAR } else { 0.0 };
+        div()
+            .id("editor-minimap")
+            .absolute()
+            .top_0()
+            .right(px(BAR))
+            .bottom(px(hbar))
+            .w(px(minimap::WIDTH))
+            .border_l_1()
+            .border_color(st.c(|c| c.line))
+            .bg(st.c(|c| c.bg))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|r, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(edit) = r.md.as_mut().and_then(|m| m.edit.as_mut())
+                        && let Some(area) = edit.area.get()
+                    {
+                        edit.mini_drag = true;
+                        edit.mini_jump(f32::from(e.position.y - area.origin.y));
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let o = bounds.origin;
+                        let w = f32::from(bounds.size.width);
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(point(o.x, o.y + px(box_top)), size(px(w), px(box_h))),
+                            view_fill,
+                        ));
+                        for (b, c) in bars.iter().zip(colours.iter()) {
+                            let x = 6.0 + b.col as f32 * minimap::CHAR;
+                            if x >= w {
+                                continue;
+                            }
+                            let len = (b.len as f32 * minimap::CHAR).min(w - x);
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(o.x + px(x), o.y + px(b.band as f32 * minimap::ROW)),
+                                    size(px(len), px(minimap::ROW - 1.0)),
+                                ),
+                                *c,
+                            ));
+                        }
+                        // The box's top and bottom edges.
+                        for y in [box_top, box_top + box_h - 1.0] {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(point(o.x, o.y + px(y)), size(px(w), px(1.0))),
+                                view_edge,
+                            ));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
     }
 }
 
@@ -1166,7 +2277,7 @@ impl EntityInputHandler for Reader {
         let text = b.line(line);
         let shaped = window.text_system().shape_line(
             display(text),
-            px(FONT_SIZE),
+            px(font_size()),
             &[run(text.len(), gpui::black())],
             None,
         );
@@ -1177,7 +2288,7 @@ impl EntityInputHandler for Reader {
                 element_bounds.origin.x + px(GUTTER + PAD + x),
                 element_bounds.origin.y + px(line as f32 * e.line_h() + scroll_y),
             ),
-            size(px(2.0), px(LINE_H)),
+            size(px(2.0), px(line_px())),
         ))
     }
 

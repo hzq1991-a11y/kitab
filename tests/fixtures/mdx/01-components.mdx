@@ -1,0 +1,39 @@
+---
+title: MDX fixture
+author: Kitab test suite
+---
+
+import { Tabs, TabItem } from '@theme/Tabs';
+import Chart from './chart';
+export const meta = {
+  draft: false,
+};
+
+# MDX Fixture
+
+{/* An MDX comment: never shown. kitab-mdx-hidden */}
+
+Text with a <Badge color="green">kitab-mdx-needle-badge</Badge> inline.
+
+<Callout type="tip" icon={<Star />}>
+
+**Inside a component:** kitab-mdx-needle-callout, with a [link](https://example.invalid).
+
+</Callout>
+
+<Chart data={[1, 2, 3]} />
+
+<Tabs>
+  <TabItem value="a" label="A">
+
+## Tab Heading
+
+  </TabItem>
+</Tabs>
+
+```jsx
+import X from 'x'
+<Tabs />
+```
+
+<details><summary>Plain HTML</summary>kitab-mdx-needle-details</details>

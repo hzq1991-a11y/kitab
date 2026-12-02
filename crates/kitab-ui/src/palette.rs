@@ -48,6 +48,22 @@ pub const COMMANDS: &[Command] = &[
         ImagesToPdf
     ),
     cmd!("File", "Close tab", "close", true, CloseTab),
+    #[cfg(windows)]
+    cmd!(
+        "File",
+        "Move to Recycle Bin…",
+        "delete remove trash bin recycle file",
+        true,
+        MoveToTrashAsk
+    ),
+    #[cfg(not(windows))]
+    cmd!(
+        "File",
+        "Move to Trash…",
+        "delete remove trash bin recycle file",
+        true,
+        MoveToTrashAsk
+    ),
     cmd!(
         "File",
         "Reopen closed tab",
@@ -58,6 +74,13 @@ pub const COMMANDS: &[Command] = &[
     cmd!("File", "Next tab", "switch", false, NextTab),
     cmd!("File", "Previous tab", "switch", false, PrevTab),
     cmd!("File", "Move tab left", "reorder order", false, MoveTabLeft),
+    cmd!(
+        "File",
+        "Pin or unpin tab",
+        "pin keep front always",
+        false,
+        PinTab
+    ),
     cmd!(
         "File",
         "Move tab right",
@@ -79,6 +102,13 @@ pub const COMMANDS: &[Command] = &[
         "export convert markdown md save as llm ai agent pdf epub to markdown",
         true,
         ExportMarkdown
+    ),
+    cmd!(
+        "File",
+        "Save as PDF…",
+        "convert markdown md to pdf export save as print",
+        true,
+        SaveAsPdf
     ),
     cmd!(
         "File",
@@ -136,6 +166,13 @@ pub const COMMANDS: &[Command] = &[
     cmd!("Find", "Next result", "search", true, FindNext),
     cmd!("Find", "Previous result", "search", true, FindPrev),
     // View
+    cmd!(
+        "View",
+        "Private reading on or off",
+        "incognito history remember forget clean slate",
+        false,
+        TogglePrivate
+    ),
     cmd!("View", "Zoom in", "bigger larger magnify", true, ZoomIn),
     cmd!("View", "Zoom out", "smaller", true, ZoomOut),
     cmd!("View", "Fit page", "whole", true, FitPage),

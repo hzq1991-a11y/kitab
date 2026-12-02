@@ -41,8 +41,12 @@ enum Needs {
     Nothing,
     /// A document in the active tab.
     Doc,
+    /// Fixed pages that can go side by side (not a flowing book).
+    Pages,
     Pdf,
     Markdown,
+    /// Markdown, AsciiDoc or a text file shown as a book (Ctrl+E).
+    Editable,
 }
 
 struct Entry {
@@ -97,10 +101,15 @@ const MENUS: &[BarMenu] = &[
             row!("Make a smaller copy…", "", Pdf, CompressPdf),
             row!("Export as Markdown…", "", Doc, ExportMarkdown),
             row!("Export as text…", "", Doc, ExportText),
+            row!("Save as PDF…", "", Markdown, SaveAsPdf),
             row!("Print…", "Ctrl+P", Doc, Print),
             row!("Make a PDF from pictures…", "", Nothing, ImagesToPdf),
             None,
             row!("Close tab", "Ctrl+W", Doc, CloseTab),
+            #[cfg(windows)]
+            row!("Move to Recycle Bin…", "Del", Doc, MoveToTrashAsk),
+            #[cfg(not(windows))]
+            row!("Move to Trash…", "Del", Doc, MoveToTrashAsk),
             None,
             row!("Settings…", "Ctrl+,", Nothing, OpenSettings),
         ],
@@ -112,6 +121,7 @@ const MENUS: &[BarMenu] = &[
             row!("Undo a mark", "Ctrl+Z", Pdf, MarkupUndo),
             row!("Redo a mark", "Ctrl+Y", Pdf, MarkupRedo),
             None,
+            row!("Select all", "Ctrl+A", Doc, SelectAll),
             row!("Copy", "Ctrl+C", Doc, Copy),
             None,
             row!("Find in document", "Ctrl+F", Doc, Find),
@@ -121,7 +131,7 @@ const MENUS: &[BarMenu] = &[
             row!("Highlight the selected text", "H", Pdf, HighlightSelection),
             row!("Bookmark this page", "Ctrl+D", Doc, ToggleBookmark),
             None,
-            row!("Edit Markdown", "Ctrl+E", Markdown, ToggleEdit),
+            row!("Edit text", "Ctrl+E", Editable, ToggleEdit),
         ],
     },
     BarMenu {
@@ -134,9 +144,9 @@ const MENUS: &[BarMenu] = &[
             row!("Fit page", "Ctrl+0", Doc, FitPage),
             row!("Actual size", "Ctrl+1", Doc, ActualSize),
             None,
-            row!("Single page", "Ctrl+6", Doc, SinglePage),
-            row!("Two pages side by side", "Ctrl+7", Doc, TwoPages),
-            row!("Book view", "Ctrl+8", Doc, BookView),
+            row!("Single page", "Ctrl+6", Pages, SinglePage),
+            row!("Two pages side by side", "Ctrl+7", Pages, TwoPages),
+            row!("Book view", "Ctrl+8", Pages, BookView),
             None,
             row!("Rotate clockwise", "Ctrl+Shift+=", Doc, RotateRight),
             row!("Rotate counter-clockwise", "Ctrl+Shift+-", Doc, RotateLeft),
@@ -370,7 +380,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .rounded(px(6.0))
-                    .when(on, |d| d.bg(st.c(|c| c.hover)).text_color(st.c(|c| c.text)))
+                    .when(on, |d| d.bg(st.selected_bg()).text_color(st.c(|c| c.text)))
                     .when(!on, |d| {
                         d.hover(|d| d.bg(st.hover_bg()).text_color(st.c(|c| c.text)))
                     })
@@ -417,12 +427,18 @@ impl Workspace {
     ) {
         let Some(menu) = MENUS.get(ix) else { return };
         let reader = self.active_reader().cloned();
-        let (doc, pdf, markdown) = match &reader {
+        let (doc, pages, pdf, markdown, editable) = match &reader {
             Some(r) => {
                 let r = r.read(cx);
-                (true, r.is_pdf(), r.is_markdown())
+                (
+                    true,
+                    r.can_spread(),
+                    r.is_pdf(),
+                    r.is_markdown(),
+                    r.can_edit(),
+                )
             }
-            None => (false, false, false),
+            None => (false, false, false, false, false),
         };
         let items: Vec<MenuItem> = menu
             .rows
@@ -434,8 +450,10 @@ impl Workspace {
                     let off = match e.needs {
                         Needs::Nothing => false,
                         Needs::Doc => !doc,
+                        Needs::Pages => !pages,
                         Needs::Pdf => !pdf,
                         Needs::Markdown => !markdown,
+                        Needs::Editable => !editable,
                     };
                     // Once the menu has closed and the page has its focus
                     // back, so the action reaches it.

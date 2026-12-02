@@ -21,9 +21,21 @@ impl Workspace {
     pub(super) fn start_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = cx.entity_id().as_u64();
         cx.spawn(async move |this, cx| {
+            // Each tab's unsaved_version when last looked at: unchanged, the
+            // work isn't built again (nor an edited file's text copied).
+            let mut seen: Vec<(gpui::EntityId, u64)> = Vec::new();
             loop {
                 cx.background_executor().timer(EVERY).await;
                 let Ok(changed) = this.update(cx, |ws, cx| {
+                    let now: Vec<(gpui::EntityId, u64)> = ws
+                        .tabs
+                        .iter()
+                        .map(|t| (t.entity_id(), t.read(cx).unsaved_version()))
+                        .collect();
+                    if now == seen {
+                        return false;
+                    }
+                    seen = now;
                     let work: Vec<Unsaved> = ws
                         .tabs
                         .iter()

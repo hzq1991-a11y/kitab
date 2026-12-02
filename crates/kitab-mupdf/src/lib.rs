@@ -44,7 +44,7 @@ mod djvu;
 mod doc;
 pub mod export;
 mod source;
-pub use source::{open_first_page, reads_itself, register as register_handlers};
+pub use source::{open_first_page, reads_itself, register as register_handlers, zip_reads_itself};
 mod abort;
 pub mod epub;
 mod ffi;
@@ -58,6 +58,7 @@ pub mod rar;
 mod script_ap;
 pub mod sigs;
 pub mod tools;
+mod zip;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -71,6 +72,19 @@ use kitab_core::{
 };
 
 pub use doc::{MAX_PAGES, MAX_PIXELS, MAX_SIDE_PX, REFLOW_EM, REFLOW_H, REFLOW_W, ink_ratio};
+
+/// Every entry of the ZIP at `path`, unpacked, each at most `max` bytes;
+/// `None` if it isn't a ZIP this reader understands or an entry is too big.
+/// Kitab's own backups (GitHub #40) are read with it.
+pub fn zip_entries(path: &Path, max: u64) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut zip = zip::Zip::open_path(path)?;
+    let names: Vec<String> = zip.entries.iter().map(|e| e.name.clone()).collect();
+    let mut out = Vec::with_capacity(names.len());
+    for (ix, name) in names.into_iter().enumerate() {
+        out.push((name, zip.read_at(ix, max)?));
+    }
+    Some(out)
+}
 
 /// MuPDF's resource store limit (`FZ_STORE_DEFAULT`), shared by all workers.
 pub const STORE_LIMIT_BYTES: usize = 256 << 20;
@@ -138,9 +152,12 @@ struct DocEntry {
 /// start on first use. `Send + Sync`, so share it behind an `Arc`.
 pub struct Engine {
     workers: Mutex<Vec<Option<Sender<Job>>>>,
-    /// Render jobs queued or running per worker, to send the next one to the
+    /// Jobs queued or running per worker, to send the next render to the
     /// least busy worker of a document.
     inflight: Vec<AtomicU64>,
+    /// Page renders queued or running, on every worker: background work
+    /// (library search's text) waits while there are any.
+    rendering: AtomicU64,
     docs: Mutex<HashMap<DocId, DocEntry>>,
     next_id: AtomicU64,
 }
@@ -184,6 +201,7 @@ impl Engine {
         Engine {
             workers: Mutex::new(vec![None; threads]),
             inflight: (0..threads).map(|_| AtomicU64::new(0)).collect(),
+            rendering: AtomicU64::new(0),
             docs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
@@ -276,13 +294,24 @@ impl Engine {
         f: impl FnOnce(&doc::OpenDoc) -> Result<R, String> + Send + 'static,
     ) -> Result<R, String> {
         let (worker, _, _) = self.entry(doc)?;
-        self.call(worker, Some(doc), move |state| {
+        // Counted with the renders, so a render goes to a free helper
+        // rather than queueing behind text, links or a search here.
+        let counter = &self.inflight[worker];
+        counter.fetch_add(1, Ordering::Relaxed);
+        let result = self.call(worker, Some(doc), move |state| {
             let slot = state
                 .docs
                 .get(&doc)
                 .ok_or_else(|| "the document was closed".to_string())?;
             f(&slot.doc)
-        })?
+        });
+        counter.fetch_sub(1, Ordering::Relaxed);
+        result?
+    }
+
+    /// Whether any page render is queued or running.
+    pub fn rendering(&self) -> bool {
+        self.rendering.load(Ordering::Relaxed) > 0
     }
 
     /// Open a document and describe it: format, metadata, every page's own
@@ -424,6 +453,7 @@ impl Engine {
         let stale_on_worker = stale.clone();
         let counter = &self.inflight[worker];
         counter.fetch_add(1, Ordering::Relaxed);
+        self.rendering.fetch_add(1, Ordering::Relaxed);
         let result = self.call(worker, Some(doc), move |state| {
             if stale_on_worker() {
                 return Ok::<_, String>(None);
@@ -470,6 +500,7 @@ impl Engine {
             Ok((!stale_on_worker()).then_some(bitmap))
         });
         counter.fetch_sub(1, Ordering::Relaxed);
+        self.rendering.fetch_sub(1, Ordering::Relaxed);
         let bitmap = result??;
         Ok(bitmap.filter(|_| !stale()))
     }

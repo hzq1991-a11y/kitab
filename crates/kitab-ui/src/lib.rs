@@ -14,6 +14,7 @@ pub mod icons;
 pub mod kbd;
 pub mod keymap;
 pub mod library;
+pub mod lookup;
 pub mod menu;
 pub mod motion;
 pub mod palette;
@@ -25,6 +26,7 @@ pub mod shell;
 pub mod shortcuts;
 pub mod style;
 pub mod text_field;
+pub mod toolbar;
 pub mod tooltip;
 
 use gpui::{
@@ -86,6 +88,29 @@ pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) {
         .unwrap_or_default();
     if !open_window(cx, engine, library, &settings, paths) {
         log::warn!("could not open the window again");
+    }
+}
+
+/// A launch's request: open its files, or (the file manager's right-click
+/// menu) open a tool on them in the main window, which comes to the front.
+pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) {
+    let Some(tool) = req.tool else {
+        open_paths(cx, req.paths);
+        return;
+    };
+    // The window first (macOS keeps running without one), then the tool.
+    if cx
+        .try_global::<MainWindow>()
+        .map(|w| w.0)
+        .is_none_or(|h| h.update(cx, |_, _, _| ()).is_err())
+    {
+        open_paths(cx, Vec::new());
+    }
+    if let Some(handle) = cx.try_global::<MainWindow>().map(|w| w.0) {
+        let _ = handle.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.run_tool(tool, req.paths, window, cx);
+        });
     }
 }
 
@@ -162,7 +187,8 @@ pub(crate) fn fire_first_paint(window: &mut gpui::Window, cx: &mut gpui::App) {
 }
 pub use icons::Assets;
 pub use library::{
-    CollectionInfo, Library, LibraryHit, NoLibrary, RecentItem, SessionTab, ShelfKind, StatsView,
+    CollectionInfo, Library, LibraryHit, NoLibrary, RecentItem, RestoreInfo, SessionTab, ShelfKind,
+    ShelfSort, StatsView, SyncReport,
 };
 pub use settings::Settings;
 pub use style::Style;
@@ -236,6 +262,10 @@ pub fn open_main_window(
     gpui::kitab_set_ui_scale(f32::from(settings.ui_scale) / 100.0);
     // The interface's language, before anything is drawn.
     i18n::set_language(&settings.language);
+    // Private reading (Settings › Reading): the window's library writes no
+    // history while it's on.
+    library::set_private(settings.private);
+    let library: Arc<dyn Library> = Arc::new(library::Private(library));
     cx.set_global(Style::from_settings(theme, &settings));
     cx.set_global(shell::SettingsSink(save_settings));
     actions::bind_default_keys(cx);

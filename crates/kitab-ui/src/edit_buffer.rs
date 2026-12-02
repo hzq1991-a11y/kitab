@@ -5,16 +5,40 @@
 //! offsets on character boundaries; the IME speaks UTF-16, so conversions live
 //! here too.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
-/// Undo steps kept (each is a full snapshot; Markdown files are small).
+/// Undo steps kept.
 const UNDO_MAX: usize = 200;
+/// Bytes the undo history may hold before the oldest steps are dropped.
+const UNDO_BYTES_MAX: usize = 32 * 1024 * 1024;
 
-#[derive(Clone)]
-struct Snapshot {
-    text: String,
-    anchor: usize,
-    head: usize,
+/// One replace: at byte `at`, `removed` gave way to `inserted`.
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+}
+
+/// One undo step: its edits in the order they were made, and the
+/// selection (anchor, head) on either side of them.
+struct Step {
+    edits: Vec<Edit>,
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
+impl Step {
+    /// Roughly what the step holds in memory.
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.edits.capacity() * size_of::<Edit>()
+            + self
+                .edits
+                .iter()
+                .map(|e| e.removed.capacity() + e.inserted.capacity())
+                .sum::<usize>()
+    }
 }
 
 pub struct EditBuffer {
@@ -25,8 +49,11 @@ pub struct EditBuffer {
     pub head: usize,
     /// Byte offset of each line's start.
     lines: Vec<usize>,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    undo: VecDeque<Step>,
+    /// What `undo` holds, by `Step::bytes`.
+    undo_bytes: usize,
+    undo_bytes_max: usize,
+    redo: Vec<Step>,
     /// Typing into the same run merges into one undo step.
     typing: bool,
     /// The column up/down movement tries to keep, in characters.
@@ -51,7 +78,9 @@ impl EditBuffer {
             anchor: 0,
             head: 0,
             lines,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
+            undo_bytes: 0,
+            undo_bytes_max: UNDO_BYTES_MAX,
             redo: Vec::new(),
             typing: false,
             goal_col: None,
@@ -104,20 +133,65 @@ impl EditBuffer {
         &self.text[self.selection()]
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            text: self.text.clone(),
-            anchor: self.anchor,
-            head: self.head,
+    /// Replace `start..end` with `with` in the text and keep `lines` in step
+    /// without rescanning: drop the line starts inside the replaced range,
+    /// shift the ones after it, and add the ones `with` brings.
+    fn splice(&mut self, start: usize, end: usize, with: &str) {
+        self.text.replace_range(start..end, with);
+        // A start `s` follows a newline at `s - 1`; those in `start..end` are gone.
+        let lo = self.lines.partition_point(|&s| s <= start);
+        let hi = self.lines.partition_point(|&s| s <= end);
+        let (grow, shrink) = (with.len(), end - start);
+        for s in &mut self.lines[hi..] {
+            *s = *s + grow - shrink;
+        }
+        self.lines
+            .splice(lo..hi, with.match_indices('\n').map(|(i, _)| start + i + 1));
+    }
+
+    fn push_undo(&mut self, step: Step) {
+        self.undo_bytes += step.bytes();
+        self.undo.push_back(step);
+        self.trim_undo();
+    }
+
+    /// Drop the oldest steps past the count or byte cap; the newest stays.
+    fn trim_undo(&mut self) {
+        while self.undo.len() > 1
+            && (self.undo.len() > UNDO_MAX || self.undo_bytes > self.undo_bytes_max)
+        {
+            if let Some(old) = self.undo.pop_front() {
+                self.undo_bytes -= old.bytes();
+            }
         }
     }
 
-    fn remember(&mut self, typing: bool) {
-        if !(typing && self.typing) {
-            self.undo.push(self.snapshot());
-            if self.undo.len() > UNDO_MAX {
-                self.undo.remove(0);
+    /// Record an edit just made. A typed character continuing a typing run
+    /// joins the last step; anything else starts a new one.
+    fn record(&mut self, typing: bool, before: (usize, usize), edit: Edit) {
+        let after = (self.anchor, self.head);
+        if let (true, Some(step)) = (typing && self.typing, self.undo.back_mut()) {
+            let old = step.bytes();
+            match step.edits.last_mut() {
+                Some(last)
+                    if last.removed.is_empty()
+                        && edit.removed.is_empty()
+                        && edit.at == last.at + last.inserted.len() =>
+                {
+                    last.inserted.push_str(&edit.inserted);
+                }
+                _ => step.edits.push(edit),
             }
+            step.after = after;
+            let new = step.bytes();
+            self.undo_bytes = self.undo_bytes - old + new;
+            self.trim_undo();
+        } else {
+            self.push_undo(Step {
+                edits: vec![edit],
+                before,
+                after,
+            });
         }
         self.typing = typing;
         self.redo.clear();
@@ -140,11 +214,20 @@ impl EditBuffer {
         );
         // A single typed character continues a typing run; anything else is its own step.
         let one_char = typing && with.chars().count() == 1 && start == end && !with.contains('\n');
-        self.remember(one_char);
-        self.text.replace_range(start..end, with);
-        self.lines = line_starts(&self.text);
+        let before = (self.anchor, self.head);
+        let removed = self.text[start..end].to_string();
+        self.splice(start, end, with);
         self.head = start + with.len();
         self.anchor = self.head;
+        self.record(
+            one_char,
+            before,
+            Edit {
+                at: start,
+                removed,
+                inserted: with.to_string(),
+            },
+        );
         self.goal_col = None;
         self.dirty = true;
     }
@@ -338,28 +421,38 @@ impl EditBuffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(s) = self.undo.pop() else {
+        let Some(mut step) = self.undo.pop_back() else {
             return false;
         };
-        self.redo.push(self.snapshot());
-        self.restore(s);
+        self.undo_bytes -= step.bytes();
+        // Redo comes back to the selection as it is now, as a snapshot would.
+        step.after = (self.anchor, self.head);
+        for e in step.edits.iter().rev() {
+            self.splice(e.at, e.at + e.inserted.len(), &e.removed);
+        }
+        let (anchor, head) = step.before;
+        self.redo.push(step);
+        self.restore(anchor, head);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(s) = self.redo.pop() else {
+        let Some(mut step) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(self.snapshot());
-        self.restore(s);
+        step.before = (self.anchor, self.head);
+        for e in &step.edits {
+            self.splice(e.at, e.at + e.removed.len(), &e.inserted);
+        }
+        let (anchor, head) = step.after;
+        self.push_undo(step);
+        self.restore(anchor, head);
         true
     }
 
-    fn restore(&mut self, s: Snapshot) {
-        self.text = s.text;
-        self.lines = line_starts(&self.text);
-        self.anchor = s.anchor.min(self.text.len());
-        self.head = s.head.min(self.text.len());
+    fn restore(&mut self, anchor: usize, head: usize) {
+        self.anchor = anchor.min(self.text.len());
+        self.head = head.min(self.text.len());
         self.typing = false;
         self.dirty = true;
     }
@@ -432,6 +525,268 @@ mod tests {
         let b = EditBuffer::new("a😀b".into());
         assert_eq!(b.to_utf16(5), 3);
         assert_eq!(b.from_utf16(3), 5);
+    }
+
+    /// Line starts kept incrementally match a full rescan, and the byte count is right.
+    fn check(b: &EditBuffer) {
+        assert_eq!(
+            b.lines,
+            line_starts(&b.text),
+            "line starts for {:?}",
+            b.text
+        );
+        assert_eq!(
+            b.undo_bytes,
+            b.undo.iter().map(Step::bytes).sum::<usize>(),
+            "undo byte count"
+        );
+    }
+
+    fn sel(b: &EditBuffer) -> (usize, usize) {
+        (b.anchor, b.head)
+    }
+
+    #[test]
+    fn undo_redo_mixed_typing_backspace_and_enter() {
+        let mut b = EditBuffer::new(String::new());
+        b.insert("a");
+        b.insert("b");
+        b.replace(None, "\n", false); // Enter
+        b.insert("c");
+        b.backspace(false);
+        check(&b);
+        assert_eq!(b.text(), "ab\n");
+        assert_eq!(b.undo.len(), 4);
+
+        let back = [
+            ("ab\nc", (3, 4)), // Backspace's selection comes back, as before
+            ("ab\n", (3, 3)),
+            ("ab", (2, 2)),
+            ("", (0, 0)),
+        ];
+        for (text, s) in back {
+            assert!(b.undo());
+            check(&b);
+            assert_eq!((b.text(), sel(&b)), (text, s));
+        }
+        assert!(!b.undo());
+        let forward = [
+            ("ab", (2, 2)),
+            ("ab\n", (3, 3)),
+            // Redo lands on the selection as it was when undo was pressed
+            // (the Backspace's, restored by undoing it), as snapshots did.
+            ("ab\nc", (3, 4)),
+            ("ab\n", (3, 3)),
+        ];
+        for (text, s) in forward {
+            assert!(b.redo());
+            check(&b);
+            assert_eq!((b.text(), sel(&b)), (text, s));
+        }
+        assert!(!b.redo());
+    }
+
+    #[test]
+    fn paste_over_a_selection_undoes_to_the_selection() {
+        let mut b = EditBuffer::new("hello world\nnext".into());
+        b.anchor = 6;
+        b.head = 11;
+        b.replace(None, "Rust 🦀\nকিতাব", false);
+        check(&b);
+        assert_eq!(b.text(), "hello Rust 🦀\nকিতাব\nnext");
+        assert_eq!(b.line_count(), 3);
+        let end = 6 + "Rust 🦀\nকিতাব".len();
+        assert_eq!(sel(&b), (end, end));
+        assert!(b.undo());
+        check(&b);
+        assert_eq!((b.text(), sel(&b)), ("hello world\nnext", (6, 11)));
+        assert!(b.redo());
+        check(&b);
+        assert_eq!(
+            (b.text(), sel(&b)),
+            ("hello Rust 🦀\nকিতাব\nnext", (end, end))
+        );
+    }
+
+    #[test]
+    fn multi_byte_typing_and_backspace() {
+        let mut b = EditBuffer::new(String::new());
+        for c in ["é", "😀", "ক", "ি", "ত"] {
+            b.insert(c);
+        }
+        check(&b);
+        assert_eq!(b.text(), "é😀কিত");
+        assert_eq!(b.undo.len(), 1, "one typing run");
+        b.backspace(false);
+        b.backspace(false);
+        check(&b);
+        assert_eq!(b.text(), "é😀ক");
+        b.left(false, false);
+        b.left(false, false);
+        b.delete(false); // the emoji
+        check(&b);
+        assert_eq!(b.text(), "éক");
+        assert!(b.undo());
+        assert_eq!(b.text(), "é😀ক");
+        assert_eq!(sel(&b), (2, 6));
+        assert!(b.undo());
+        assert_eq!(b.text(), "é😀কি");
+        assert!(b.undo());
+        assert_eq!(b.text(), "é😀কিত");
+        assert!(b.undo());
+        assert_eq!((b.text(), sel(&b)), ("", (0, 0)));
+        while b.redo() {}
+        check(&b);
+        assert_eq!(b.text(), "éক");
+    }
+
+    #[test]
+    fn typing_runs_merge_and_break_where_they_did() {
+        let mut b = EditBuffer::new("xy".into());
+        b.click(1, false);
+        for c in ["a", "b", "c"] {
+            b.insert(c);
+        }
+        assert_eq!(b.undo.len(), 1);
+        assert_eq!(b.undo[0].edits.len(), 1, "contiguous run is one edit");
+        assert_eq!(b.undo[0].edits[0].inserted, "abc");
+        // Moving the caret ends the run.
+        b.click(0, false);
+        b.insert("z");
+        assert_eq!(b.undo.len(), 2);
+        // Several characters at once (a paste) are their own step.
+        b.insert("pq");
+        assert_eq!(b.undo.len(), 3);
+        b.insert("r");
+        assert_eq!(b.undo.len(), 4);
+        // Setting the caret directly keeps the run, as before: one step, two edits.
+        b.head = b.text().len();
+        b.anchor = b.head;
+        b.insert("!");
+        assert_eq!(b.undo.len(), 4);
+        assert_eq!(b.undo[3].edits.len(), 2);
+        check(&b);
+        assert_eq!(b.text(), "zpqrxabcy!");
+        assert!(b.undo());
+        assert_eq!(b.text(), "zpqxabcy");
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.text(), "xabcy");
+        assert!(b.undo());
+        assert_eq!((b.text(), sel(&b)), ("xy", (1, 1)));
+        check(&b);
+    }
+
+    #[test]
+    fn a_new_edit_clears_redo() {
+        let mut b = EditBuffer::new("one".into());
+        b.end(true, false);
+        b.replace(None, " two", false);
+        assert!(b.undo());
+        assert_eq!(b.redo.len(), 1);
+        b.insert("!");
+        assert!(b.redo.is_empty());
+        assert!(!b.redo());
+        assert_eq!(b.text(), "one!");
+    }
+
+    #[test]
+    fn caps_drop_the_oldest_steps() {
+        // Count cap.
+        let mut b = EditBuffer::new(String::new());
+        for _ in 0..UNDO_MAX + 50 {
+            b.replace(None, "\n", false);
+        }
+        assert_eq!(b.undo.len(), UNDO_MAX);
+        check(&b);
+
+        // Byte cap: 1 KB pastes against a 10 KB budget.
+        let mut b = EditBuffer::new(String::new());
+        b.undo_bytes_max = 10 * 1024;
+        let chunk = "x".repeat(1024);
+        for i in 0..40 {
+            b.end(true, false);
+            b.replace(None, &format!("{i:02}{chunk}"), false);
+            assert!(b.undo_bytes <= b.undo_bytes_max);
+            check(&b);
+        }
+        let kept = b.undo.len();
+        assert!((5..10).contains(&kept), "kept {kept}");
+        for _ in 0..kept {
+            assert!(b.undo());
+        }
+        assert!(!b.undo());
+        // The newest `kept` pastes undone; the older ones stay.
+        let left = 40 - kept;
+        assert_eq!(b.text().len(), left * (1024 + 2));
+        assert!(b.text().starts_with("00x"));
+        check(&b);
+
+        // A single step bigger than the budget is still kept.
+        b.replace(None, &"y".repeat(20 * 1024), false);
+        assert_eq!(b.undo.len(), 1);
+    }
+
+    #[test]
+    fn a_backspace_step_is_small_in_a_large_file() {
+        let big = "lorem ipsum dolor sit amet\n".repeat(40_000); // ~1.1 MB
+        let mut b = EditBuffer::new(big);
+        b.end(true, false);
+        for _ in 0..200 {
+            b.backspace(false);
+        }
+        assert_eq!(b.undo.len(), 200);
+        let per_step = b.undo_bytes / 200;
+        assert!(per_step < 256, "{per_step} bytes per Backspace");
+        check(&b);
+    }
+
+    #[test]
+    fn incremental_line_starts_match_a_rescan_under_random_edits() {
+        let pieces = ["", "a", "\n", "é", "😀", "কি", "\n\n", "ab\ncd", "x\n😀\n"];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        let start = "first\nsecond line\n\nকিতাব\n".to_string();
+        let mut b = EditBuffer::new(start.clone());
+        let mut history = vec![start.clone()];
+        for _ in 0..3000 {
+            let len = b.text().len();
+            match next(10) {
+                0..=4 => {
+                    let a = b.clamp(next(len + 1));
+                    let h = b.clamp(next(len + 1));
+                    let (a, h) = if next(3) == 0 { (a, h) } else { (h, h) };
+                    b.anchor = a;
+                    b.head = h;
+                    let piece = pieces[next(pieces.len())];
+                    b.replace(None, piece, next(2) == 0);
+                }
+                5 => b.backspace(next(2) == 0),
+                6 => b.delete(next(2) == 0),
+                7 => {
+                    b.undo();
+                }
+                8 => {
+                    b.redo();
+                }
+                _ => b.click(next(len + 1), false),
+            }
+            check(&b);
+            history.push(b.text().to_string());
+        }
+        // Everything still undoes cleanly to some earlier state.
+        while b.undo() {
+            check(&b);
+        }
+        assert!(history.contains(&b.text().to_string()));
+        while b.redo() {
+            check(&b);
+        }
     }
 
     #[test]

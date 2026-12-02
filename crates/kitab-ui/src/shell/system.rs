@@ -260,6 +260,41 @@ impl Workspace {
         .detach();
     }
 
+    /// File types › Right-click tools: add Kitab's tools to the file
+    /// manager's menu, or take them off (off the UI thread).
+    pub(crate) fn set_right_click_tools(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_style(&|s: &mut crate::style::Style| s.context_menu = Some(on), cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { kitab_os::context_menu::sync(on) })
+                .await;
+            let _ = this.update(cx, |ws, cx| match result {
+                Ok(()) if on => ws.toast(
+                    crate::i18n::tr("Kitab's tools are in the right-click menu."),
+                    false,
+                    None,
+                    cx,
+                ),
+                Ok(()) => ws.toast(
+                    crate::i18n::tr("Kitab's tools are off the right-click menu."),
+                    false,
+                    None,
+                    cx,
+                ),
+                Err(e) => {
+                    log::warn!("right-click tools: {e}");
+                    ws.toast(
+                        crate::i18n::tr("Couldn't change the right-click menu."),
+                        true,
+                        None,
+                        cx,
+                    )
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Advanced › Command line: put the `kitab` command on the user's PATH
     /// or take it off, then show where it stands now.
     pub(crate) fn set_cli_on_path(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -454,6 +489,52 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Settings › Reading › Private reading. Turning it on says what it
+    /// does first, and only goes ahead on the user's yes; turning it off is
+    /// immediate.
+    pub(crate) fn toggle_private(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Style::get(cx).private {
+            self.change_style(&|s: &mut Style| s.private = false, cx);
+            self.toast(
+                "Private reading is off. Kitab remembers what you read again.",
+                false,
+                None,
+                cx,
+            );
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            "Turn on Private reading?",
+            Some(
+                "While it's on, Kitab doesn't remember what you open:\n\n\
+                 • Your tabs aren't reopened: Kitab starts on Home every time.\n\
+                 • Files you open don't appear in Recent, Continue reading or the library.\n\
+                 • No reading position, reading time or search index is saved for them.\n\
+                 • Bookmarks and highlights you add last until you close the file. In a PDF, \
+                 Save writes highlights into the file itself, and Kitab asks before closing one with unsaved highlights.\n\n\
+                 What Kitab remembered before stays; to remove it, use Settings › Advanced › Clear history. \
+                 Kitab changes your files only when you save them.",
+            ),
+            &["Turn on Private reading", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() == Some(0) {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.change_style(&|s: &mut Style| s.private = true, cx);
+                    ws.toast(
+                        "Private reading is on. Nothing you open is remembered.",
+                        false,
+                        None,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn ask_clear_history(&mut self, ask: bool, cx: &mut Context<Self>) {
         self.system.confirm_clear = ask;
         cx.notify();
@@ -482,6 +563,124 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Advanced › Back up (GitHub #40): pick where, then write the backup.
+    pub(crate) fn back_up(&mut self, cx: &mut Context<Self>) {
+        if self.system.backup_busy {
+            return;
+        }
+        let dir = dirs_documents();
+        let name = format!("Kitab backup {}.zip", kitab_os::local_today());
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        let library = self.library.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await;
+            if matches!(picked, Ok(Err(_)) | Err(_)) {
+                let _ = this.update(cx, |ws, cx| ws.picker_failed(cx));
+            }
+            let Ok(Ok(Some(mut out))) = picked else {
+                return;
+            };
+            if out.extension().is_none() {
+                out.set_extension("zip");
+            }
+            let _ = this.update(cx, |ws, cx| {
+                ws.system.backup_busy = true;
+                cx.notify();
+            });
+            let target = out.clone();
+            let done = cx
+                .background_spawn(async move { library.back_up(&target) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.system.backup_busy = false;
+                match done {
+                    Ok(()) => {
+                        let name = out
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        ws.toast(format!("Backed up to {name}."), false, None, cx);
+                    }
+                    Err(e) => ws.toast(e, true, None, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Advanced › Restore: pick a backup, check it and get it ready for the
+    /// next start.
+    pub(crate) fn restore_backup(&mut self, cx: &mut Context<Self>) {
+        if self.system.backup_busy {
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Restore".into()),
+        });
+        let library = self.library.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await;
+            if matches!(picked, Ok(Err(_)) | Err(_)) {
+                let _ = this.update(cx, |ws, cx| ws.picker_failed(cx));
+            }
+            let Ok(Ok(Some(mut picked))) = picked else {
+                return;
+            };
+            let Some(from) = picked.pop() else { return };
+            let _ = this.update(cx, |ws, cx| {
+                ws.system.backup_busy = true;
+                cx.notify();
+            });
+            let staged = cx
+                .background_spawn(async move { library.stage_restore(&from) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.system.backup_busy = false;
+                match staged {
+                    Ok(info) => {
+                        ws.system.restore_ready = Some(info);
+                        ws.toast(
+                            "The backup is ready. Quit Kitab and open it again to finish restoring.",
+                            false,
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(e) => ws.toast(e, true, None, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Advanced › Restore is ready › Cancel.
+    pub(crate) fn cancel_restore(&mut self, cx: &mut Context<Self>) {
+        self.system.restore_ready = None;
+        let library = self.library.clone();
+        cx.background_spawn(async move { library.cancel_restore() })
+            .detach();
+        cx.notify();
+    }
+
+    /// Advanced › Restore is ready › Quit now: as Quit does (asking about
+    /// unsaved changes first). The restore happens at the next start.
+    pub(crate) fn quit_for_restore(&mut self, cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            if let Some(w) = cx
+                .active_window()
+                .or_else(|| cx.windows().into_iter().next())
+            {
+                let _ = w.update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(super::menu_bar::Quit), cx);
+                });
+            }
+        });
     }
 
     /// Advanced › Data folder: show it in the file manager.
@@ -582,4 +781,14 @@ impl Workspace {
         })
         .detach();
     }
+}
+
+/// Where a new backup is offered: Documents, else the home folder.
+fn dirs_documents() -> std::path::PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let docs = home.join("Documents");
+    if docs.is_dir() { docs } else { home }
 }

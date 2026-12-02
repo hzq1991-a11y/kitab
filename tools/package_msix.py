@@ -33,7 +33,11 @@ WIN = ROOT / "packaging" / "windows"
 BRAND = ROOT / "assets" / "brand" / "kitab-1024.png"
 
 # File types that Explorer can print without opening a window (assoc.rs).
-NO_PRINT = {"Kitab.Text", "Kitab.Markdown"}
+# File types an MSIX may not associate (the Store's blocked list).
+MSIX_RESERVED = {"url", "reg", "inf", "lnk", "exe", "bat", "cmd", "js", "vbs", "msi", "scr", "hta"}
+NO_PRINT = {"Kitab.Text", "Kitab.Markdown", "Kitab.AsciiDoc"} | {
+    t for t in ["Kitab.JSON", "Kitab.Log", "Kitab.INI", "Kitab.Env", "Kitab.MDX", "Kitab.CSV", "Kitab.TSV", "Kitab.JSONLines", "Kitab.GeoJSON", "Kitab.TOML", "Kitab.Properties", "Kitab.Systemd", "Kitab.Desktop", "Kitab.INF", "Kitab.URL", "Kitab.REG", "Kitab.Ignore", "Kitab.Subtitles"]
+}
 
 
 def sdk_tool(name: str) -> pathlib.Path:
@@ -69,14 +73,18 @@ def file_types() -> list[dict]:
     types = []
     for block in re.findall(r"FileType \{(.*?)\}", table, re.S):
         types.append({
-            "extensions": re.findall(r'"([^"]+)"', re.search(r"extensions: &\[(.*?)\]", block).group(1)),
+            "extensions": re.findall(r'"([^"]+)"', re.search(r"extensions: &\[(.*?)\]", block, re.S).group(1)),
             "prog_id": re.search(r'prog_id: "([^"]+)"', block).group(1),
             "description": re.search(r'description: "([^"]+)"', block).group(1),
             "icon_id": int(re.search(r"icon_id: (\d+)", block).group(1)),
         })
     if not types:
         sys.exit("no FILE_TYPES found in assoc.rs")
-    return types
+    # Windows reserves these for itself: an MSIX that declares them fails
+    # validation. The installer (assoc.rs) still lists Kitab under Open with.
+    for t in types:
+        t["extensions"] = [e for e in t["extensions"] if e not in MSIX_RESERVED]
+    return [t for t in types if t["extensions"]]
 
 
 def type_icons() -> dict[int, pathlib.Path]:
@@ -168,9 +176,28 @@ def associations(types: list[dict]) -> str:
     return "\n".join(parts)
 
 
+# The right-click tools' file types (kitab-os context_menu::all_exts): the
+# handler in kitab_shell.dll shows only the tools that fit the selection.
+CONTEXT_MENU_EXTS = [
+    "azw", "azw3", "bmp", "epub", "fb2", "gif", "jfif", "jpeg", "jpg", "mobi",
+    "oxps", "pdf", "png", "tif", "tiff", "webp", "xps",
+]
+MENU_CLSID = "5B2C9E41-7D3A-4F6E-9A1B-C8E2F0D4A713"
+
+
+def context_menu_types() -> str:
+    return "\n".join(
+        f'            <desktop5:ItemType Type=".{ext}">\n'
+        f'              <desktop5:Verb Id="KitabTools" Clsid="{MENU_CLSID}" />\n'
+        f"            </desktop5:ItemType>"
+        for ext in CONTEXT_MENU_EXTS
+    )
+
+
 def manifest(version: str, types: list[dict]) -> str:
     text = (WIN / "msix" / "AppxManifest.xml").read_text(encoding="utf8")
     text = text.replace("@VERSION@", msix_version(version)).replace("@ARCH@", arch())
+    text = text.replace("@CONTEXT_MENU_TYPES@", context_menu_types())
     return text.replace("@FILE_TYPES@", associations(types))
 
 

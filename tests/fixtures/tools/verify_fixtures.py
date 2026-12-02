@@ -57,6 +57,53 @@ def md_headings(text: str) -> int:
         prev = line
     return n
 
+def adoc_headings(text: str) -> int:
+    """Outline entries as Kitab's AsciiDoc reader makes them: the document
+    title and sections (`== x`, `## x`), outside delimited blocks, not
+    `[discrete]`, and not in `ifdef`/`ifndef` branches (the fixtures keep
+    headings out of those)."""
+    n, block, prev = 0, None, ""
+    for line in text.splitlines():
+        s = line.rstrip()
+        if block is not None:
+            if s == block:
+                block = None
+            continue
+        if s == "--" or re.fullmatch(r"(-{4,}|\.{4,}|={4,}|\*{4,}|_{4,}|\+{4,}|/{4,})", s) \
+                or re.fullmatch(r"[|,:!]={3,}", s) or s.startswith("```"):
+            block = "```" if s.startswith("```") else s
+            prev = ""
+            continue
+        if re.match(r"(={1,6}|#{1,6})[ \t]+\S", s) and prev not in ("[discrete]", "[float]"):
+            n += 1
+        if s:
+            prev = s
+    return n
+
+
+# What each AsciiDoc fixture must show (needles) and must not (absent).
+ADOC_TEXT = {
+    "01-kitchen-sink.adoc": (["kitab-adoc-needle-1", "kitab-adoc-needle-2", "kitab-adoc-needle-3"],
+                             ["line comment", ":toc:"]),
+    "02-attributes-conditionals.adoc": (["kitab-adoc-needle-shown", "kitab-adoc-needle-shown-inline",
+                                         "kitab-adoc-needle-eval-true"],
+                                        ["kitab-adoc-needle-hidden", "kitab-adoc-needle-eval-false"]),
+    "03-hostile.adoc": (["Allowed bold", "kept text"], ["kitab-adoc-needle-in-comment", "alert(3)"]),
+    "04-diagrams-math.adoc": ([], []),
+}
+
+
+def adoc_expected() -> dict:
+    out = {}
+    for p in sorted((ROOT / "adoc").glob("*.adoc")):
+        text = p.read_text(encoding="utf-8")
+        needles, absent = ADOC_TEXT.get(p.name, ([], []))
+        out[p.name] = {"bytes": p.stat().st_size, "lines": text.count("\n") + 1, "headings": adoc_headings(text),
+                       "mermaid_blocks": len(re.findall(r"^\[(?:source,\s*)?mermaid\]", text, re.M)),
+                       "needles": needles, "absent": absent}
+    return out
+
+
 def count(doc, needle: str, case: bool = False) -> int:
     n = 0
     for page in doc:
@@ -204,6 +251,8 @@ def main() -> int:
         text = p.read_text(encoding="utf-8")
         exp["md"][p.name] = {"bytes": p.stat().st_size, "lines": text.count("\n") + 1,
                              "mermaid_blocks": sum(1 for l in text.splitlines() if l.lstrip().startswith("```mermaid")), "headings": md_headings(text)}
+
+    exp["adoc"] = adoc_expected()
 
     # Assertions the fixtures are built to satisfy. A failure means the generator is broken.
     P, E = exp["pdf"], exp["epub"]

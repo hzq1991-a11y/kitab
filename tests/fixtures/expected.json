@@ -1165,5 +1165,59 @@
       "opens": false,
       "error": "password-protected RAR"
     }
+  },
+  "adoc": {
+    "01-kitchen-sink.adoc": {
+      "bytes": 3021,
+      "lines": 198,
+      "headings": 9,
+      "mermaid_blocks": 0,
+      "needles": [
+        "kitab-adoc-needle-1",
+        "kitab-adoc-needle-2",
+        "kitab-adoc-needle-3"
+      ],
+      "absent": [
+        "line comment",
+        ":toc:"
+      ]
+    },
+    "02-attributes-conditionals.adoc": {
+      "bytes": 877,
+      "lines": 51,
+      "headings": 5,
+      "mermaid_blocks": 0,
+      "needles": [
+        "kitab-adoc-needle-shown",
+        "kitab-adoc-needle-shown-inline",
+        "kitab-adoc-needle-eval-true"
+      ],
+      "absent": [
+        "kitab-adoc-needle-hidden",
+        "kitab-adoc-needle-eval-false"
+      ]
+    },
+    "03-hostile.adoc": {
+      "bytes": 888,
+      "lines": 43,
+      "headings": 1,
+      "mermaid_blocks": 0,
+      "needles": [
+        "Allowed bold",
+        "kept text"
+      ],
+      "absent": [
+        "kitab-adoc-needle-in-comment",
+        "alert(3)"
+      ]
+    },
+    "04-diagrams-math.adoc": {
+      "bytes": 484,
+      "lines": 40,
+      "headings": 1,
+      "mermaid_blocks": 2,
+      "needles": [],
+      "absent": []
+    }
   }
 }

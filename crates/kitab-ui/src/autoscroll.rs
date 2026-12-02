@@ -12,8 +12,14 @@ use gpui::{
 };
 use std::time::Duration;
 
-/// How often the view moves while scrolling (about a frame).
+/// How often Home's list moves while scrolling (about a frame). The
+/// reader moves at every frame instead, by [`STEP_TIME`].
 pub const TICK: Duration = Duration::from_millis(16);
+/// The time [`AutoScroll::step`]'s pixels are for, in seconds. The reader
+/// scrolls at every frame, by the share of a step its frame time is: the
+/// speeds it had on its old 16 ms timer, which Windows fired every 28 ms
+/// or so (36 steps a second, measured on a screen recording).
+pub const STEP_TIME: f32 = 0.028;
 /// Pointer travel that doesn't scroll (and that tells a click from a drag).
 const DEAD: f32 = 10.0;
 
@@ -22,6 +28,8 @@ pub struct AutoScroll {
     pub pointer: Point<Pixels>,
     /// The pointer moved away with the wheel held: letting go ends it.
     pub dragged: bool,
+    /// When the reader last moved for it (`None`: not moving).
+    pub last: Option<std::time::Instant>,
 }
 
 impl AutoScroll {
@@ -30,6 +38,7 @@ impl AutoScroll {
             anchor: at,
             pointer: at,
             dragged: false,
+            last: None,
         }
     }
 
@@ -94,4 +103,35 @@ pub fn mark(at: Point<Pixels>, st: &Style) -> AnyElement {
     )
     .with_priority(2)
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_of_frames_scrolls_as_far_as_the_old_timer_did() {
+        let mut a = AutoScroll::new(point(px(500.0), px(500.0)));
+        a.moved(point(px(500.0), px(700.0)), false);
+        let step = a.step();
+        assert!(step > 0.0);
+        // 160 frames at 160 Hz: each the same share, adding up to the
+        // 36 steps a second the timer managed.
+        let per_frame = step * (1.0 / 160.0) / STEP_TIME;
+        let second = per_frame * 160.0;
+        assert!(
+            (second - step * 36.0).abs() / (step * 36.0) < 0.01,
+            "{second}"
+        );
+        // And at 60 Hz the same distance in a second.
+        let second_60 = step * (1.0 / 60.0) / STEP_TIME * 60.0;
+        assert!((second_60 - second).abs() < 0.5);
+    }
+
+    #[test]
+    fn inside_the_dead_zone_it_stays_still() {
+        let mut a = AutoScroll::new(point(px(500.0), px(500.0)));
+        a.moved(point(px(505.0), px(508.0)), false);
+        assert_eq!((a.step(), a.step_x()), (0.0, 0.0));
+    }
 }

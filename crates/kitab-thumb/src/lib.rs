@@ -95,13 +95,34 @@ pub fn render(source: Source<'_>, ext: &str, size: u32) -> Result<Thumb, String>
     kitab_mupdf::fonts::install();
     let size = size.clamp(MIN_SIZE, MAX_SIZE);
     match Format::from_extension(ext) {
-        Some(Format::Markdown) => markdown::render(&text_head(&source)?, false, size),
-        Some(Format::Txt) => markdown::render(&text_head(&source)?, true, size),
+        Some(Format::Markdown) => {
+            let syntax = if ext.eq_ignore_ascii_case("mdx") {
+                kitab_md::Syntax::Mdx
+            } else {
+                kitab_md::Syntax::Markdown
+            };
+            markdown::render(&text_head(&source)?, Some(syntax), size)
+        }
+        Some(Format::AsciiDoc) => {
+            markdown::render(&text_head(&source)?, Some(kitab_md::Syntax::AsciiDoc), size)
+        }
+        // .env files hold secrets: never drawn where a file manager shows them.
+        Some(Format::Code) if ext.eq_ignore_ascii_case("env") => {
+            Err("Kitab doesn't preview .env files".into())
+        }
+        Some(Format::Txt | Format::Code) => markdown::render(&text_head(&source)?, None, size),
         // Kitab doesn't view image files (the user's decision): no thumbnails.
         Some(Format::Image) => Err("Kitab doesn't open image files".into()),
         Some(_) => first_page(&source, ext, size),
         None => Err(format!("Kitab doesn't read .{ext} files")),
     }
+}
+
+/// A picture file drawn small, for Kitab's own lists of pictures (Make a PDF
+/// from pictures). Not for the file manager: `render` still refuses them.
+pub fn picture(path: &Path, size: u32) -> Result<Thumb, String> {
+    let pixmap = kitab_mupdf::tools::picture_thumbnail(path, size.clamp(MIN_SIZE, MAX_SIZE))?;
+    Ok(Thumb { pixmap })
 }
 
 /// The start of a text file, cut at a line end so no block is half read.
@@ -139,7 +160,15 @@ fn first_page(source: &Source<'_>, ext: &str, size: u32) -> Result<Thumb, String
             head
         }
     };
-    let doc = if kitab_mupdf::reads_itself(ext, &head) {
+    // A ZIP comic with WebP pages too (MuPDF's reader skips them): only its
+    // table of contents is read to tell.
+    let zip_own = match source {
+        Source::Bytes(b) => kitab_mupdf::zip_reads_itself(ext, &head, std::io::Cursor::new(*b)),
+        Source::Path(p) => {
+            std::fs::File::open(p).is_ok_and(|f| kitab_mupdf::zip_reads_itself(ext, &head, f))
+        }
+    };
+    let doc = if zip_own || kitab_mupdf::reads_itself(ext, &head) {
         let bytes = match source {
             Source::Bytes(b) => std::borrow::Cow::Borrowed(*b),
             Source::Path(p) => {

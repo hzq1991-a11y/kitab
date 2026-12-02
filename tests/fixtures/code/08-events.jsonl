@@ -1,0 +1,3 @@
+{"at": "2026-12-01T10:00:00Z", "kind": "open", "file": "a.pdf"}
+{"at": "2026-12-01T10:00:05Z", "kind": "close", "ok": true}
+{"at": "2026-12-01T10:00:09Z", "kind": "kitab-code-needle-jsonl", "n": 3}

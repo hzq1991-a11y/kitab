@@ -1,0 +1,9 @@
+// JSONC: comments and a trailing comma, as editors write them
+{
+  /* block
+     comment ] } */
+  "a": [1, 2,],
+  "b": {
+    "c": "d",
+  },
+}

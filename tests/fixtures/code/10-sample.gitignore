@@ -1,0 +1,5 @@
+# Build output
+/target
+node_modules/
+*.log
+!keep.log

@@ -42,6 +42,7 @@ const FROZEN: &[&str] = &[
     include_str!("schema/v3.sql"),
     include_str!("schema/v4.sql"),
     include_str!("schema/v5.sql"),
+    include_str!("schema/v6.sql"),
 ];
 
 /// The live migrations, read straight from the source tree.
@@ -51,6 +52,7 @@ const LIVE: &[&str] = &[
     include_str!("../src/migrations/0003_search_stats.sql"),
     include_str!("../src/migrations/0004_collections.sql"),
     include_str!("../src/migrations/0005_page_text_rowids.sql"),
+    include_str!("../src/migrations/0006_collection_folders.sql"),
 ];
 
 /// One fixture builder per released schema version.
@@ -61,6 +63,7 @@ const FIXTURES: &[(u32, Builder)] = &[
     (3, build_v3),
     (4, build_v4),
     (5, build_v5),
+    (6, build_v6),
 ];
 
 fn normalise(s: &str) -> String {
@@ -147,6 +150,17 @@ fn build_v5(conn: &Connection) {
     conn.execute_batch("PRAGMA user_version = 5;").unwrap();
 }
 
+/// Schema 6: version 5's seed plus the collection following a folder.
+fn build_v6(conn: &Connection) {
+    build_v5(conn);
+    conn.execute_batch(FROZEN[5]).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version = 6;
+         INSERT INTO collection_folders (collection_id, path, added_at) VALUES (2, '/books', 2400);",
+    )
+    .unwrap();
+}
+
 /// What every fixture's seed data must look like after migrating.
 fn check_seed(store: &mut Store) {
     let id = DocumentId(7);
@@ -220,6 +234,13 @@ fn check_seed(store: &mut Store) {
         let shelf = store.shelf(kitab_store::Shelf::Collection(c.id)).unwrap();
         assert_eq!(shelf[0].id, id);
         assert_eq!(store.watched_folders().unwrap(), [Path::new("/books")]);
+        // Schema 6: the folder it follows, when the version had one.
+        let folders = store.collection_folders(c.id).unwrap();
+        assert!(folders.len() <= 1);
+        assert_eq!(c.synced, !folders.is_empty());
+        if let Some(f) = folders.first() {
+            assert_eq!(f, Path::new("/books"));
+        }
     }
 }
 

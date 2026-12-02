@@ -33,6 +33,20 @@ pub(super) enum Diagram {
 #[derive(Default)]
 pub(super) struct Diagrams {
     pub map: HashMap<u64, Diagram>,
+    /// The look and zoom the kept diagrams were drawn at: when it changes,
+    /// they are let go of (each zoom step would otherwise keep its own).
+    look: u64,
+}
+
+impl Diagrams {
+    /// Let go of every diagram; their pictures go into `out`, for
+    /// `Window::drop_image` to free their GPU memory.
+    pub(super) fn release_into(&mut self, out: &mut Vec<Arc<RenderImage>>) {
+        out.extend(self.map.drain().filter_map(|(_, d)| match d {
+            Diagram::Ready { image, .. } => Some(image),
+            _ => None,
+        }));
+    }
 }
 
 /// The colours a diagram is drawn in, from the theme's tokens.
@@ -139,12 +153,14 @@ impl Reader {
     pub(super) fn diagram(&mut self, src: &str, st: &Style, cx: &mut Context<Self>) {
         let scale = self.md_scale();
         let k = key(src, st, scale);
+        let look = key("", st, scale);
         let Some(md) = self.md.as_mut() else { return };
         if md.diagrams.map.contains_key(&k) {
             return;
         }
-        if md.diagrams.map.len() >= MAX_KEPT {
-            md.diagrams.map.clear();
+        if md.diagrams.look != look || md.diagrams.map.len() >= MAX_KEPT {
+            md.diagrams.look = look;
+            md.diagrams.release_into(&mut self.preview_released);
         }
         md.diagrams.map.insert(k, Diagram::Pending);
         let theme = theme_for(st);
@@ -166,7 +182,9 @@ impl Reader {
                     },
                     Err(e) => Diagram::Failed(e),
                 };
-                md.diagrams.map.insert(k, entry);
+                if let Some(Diagram::Ready { image, .. }) = md.diagrams.map.insert(k, entry) {
+                    r.preview_released.push(image);
+                }
                 cx.notify();
             });
         })

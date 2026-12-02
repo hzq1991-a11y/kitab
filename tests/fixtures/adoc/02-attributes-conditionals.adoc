@@ -1,0 +1,50 @@
+= Attributes and Conditionals
+:sectnums:
+:idprefix:
+:idseparator: -
+:edition: second
+:feature-x:
+:level: 3
+
+The {edition} edition. An unknown {missing-attr} stays as written, and
+\{edition} is escaped. Built-ins: a{sp}b, {plus}, {amp}, {cpp}.
+
+ifdef::feature-x[]
+kitab-adoc-needle-shown
+endif::[]
+
+ifndef::feature-x[]
+kitab-adoc-needle-hidden
+endif::[]
+
+ifdef::nothing-here[kitab-adoc-needle-hidden-inline]
+ifdef::feature-x[kitab-adoc-needle-shown-inline]
+
+ifdef::nothing-here,feature-x[]
+Any of two: shown.
+endif::[]
+
+ifdef::nothing-here+feature-x[]
+kitab-adoc-needle-hidden-all
+endif::[]
+
+ifeval::["{edition}" == "second"]
+kitab-adoc-needle-eval-true
+endif::[]
+
+ifeval::[{level} > 99]
+kitab-adoc-needle-eval-false
+endif::[]
+
+:edition!:
+Unset: {edition}.
+
+== First Section
+
+=== Nested
+
+== Second Section
+
+== Second Section
+
+Link to <<first-section>> and <<second-section-2>>.

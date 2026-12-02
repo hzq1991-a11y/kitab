@@ -1,0 +1,7 @@
+# Kitab fixture: a systemd unit
+[Unit]
+Description=kitab-code-needle-service
+
+[Service]
+ExecStart=/usr/bin/backup --quiet
+Restart=on-failure

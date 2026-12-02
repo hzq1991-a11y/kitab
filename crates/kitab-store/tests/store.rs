@@ -858,3 +858,192 @@ fn books_are_found_by_title_author_or_file_name() {
     assert!(store.search_names("%", 10).unwrap().is_empty());
     assert!(store.search_names("   ", 10).unwrap().is_empty());
 }
+
+/// GitHub #39: a shelf in each order.
+#[test]
+fn shelves_sort_by_title_file_name_and_dates() {
+    use kitab_store::{Shelf, ShelfOrder};
+    let mut store = Store::open_in_memory().unwrap();
+    let mut add = |n: u64, path: &str, title: Option<&str>| {
+        let mut meta = DocMeta::new(Format::Pdf);
+        meta.title = title.map(str::to_string);
+        let mut ident = fake_ident(n);
+        ident.mtime_ms = Some(n as i64 * 1000);
+        store
+            .upsert_document(&ident, std::path::Path::new(path), &meta)
+            .unwrap()
+    };
+    // Added in this order; the titles sort another way, the file names a third.
+    let a = add(31, "/x/Part 10.pdf", Some("Banana"));
+    let b = add(32, "/y/part 2.pdf", None);
+    let c = add(33, "/a/zeta.pdf", Some("apple"));
+    let ids = |order| -> Vec<_> {
+        store
+            .shelf_sorted(Shelf::All, order)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    };
+    // No title: the file name stands in ("part 2.pdf").
+    assert_eq!(ids(ShelfOrder::Title), [c, a, b]);
+    // Numbers as numbers: 2 before 10, whatever the case.
+    assert_eq!(ids(ShelfOrder::FileName), [b, a, c]);
+    assert_eq!(ids(ShelfOrder::Modified), [c, b, a]);
+    assert_eq!(ids(ShelfOrder::Added).len(), 3);
+}
+
+#[test]
+fn natural_order() {
+    use kitab_store::natural_cmp;
+    use std::cmp::Ordering::*;
+    assert_eq!(natural_cmp("Part 2", "part 10"), Less);
+    assert_eq!(natural_cmp("a01", "a1"), Equal);
+    assert_eq!(natural_cmp("b", "A"), Greater);
+    assert_eq!(natural_cmp("", "a"), Less);
+}
+
+/// GitHub #38: a collection that follows a folder.
+#[test]
+fn collections_follow_folders() {
+    use std::path::{Path, PathBuf};
+    let mut store = Store::open_in_memory().unwrap();
+    let a = store
+        .upsert_document(
+            &fake_ident(41),
+            Path::new("/books/a.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    let b = store
+        .upsert_document(
+            &fake_ident(42),
+            Path::new("/other/b.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    let c = store.create_collection("Books").unwrap();
+    assert!(!store.collections().unwrap()[0].synced);
+    store.follow_folder(c, Path::new("/books")).unwrap();
+    store.follow_folder(c, Path::new("/books")).unwrap();
+    assert!(store.collections().unwrap()[0].synced);
+    assert_eq!(store.collection_folders(c).unwrap(), [Path::new("/books")]);
+    assert_eq!(
+        store.synced_collections().unwrap(),
+        [(c, vec![PathBuf::from("/books")])]
+    );
+    store.set_in_collection(c, a, true).unwrap();
+    store.set_in_collection(c, b, true).unwrap();
+    let mut paths = store.collection_paths(c).unwrap();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [Path::new("/books/a.pdf"), Path::new("/other/b.pdf")]
+    );
+    assert_eq!(
+        store
+            .remove_from_collection(c, &[PathBuf::from("/books/a.pdf")])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store.collection_paths(c).unwrap(),
+        [Path::new("/other/b.pdf")]
+    );
+    assert_eq!(
+        store.shelf(kitab_store::Shelf::All).unwrap().len(),
+        2,
+        "still in the library"
+    );
+    store.unfollow_folders(c).unwrap();
+    assert!(!store.collections().unwrap()[0].synced);
+    // Deleting the collection takes its folders with it.
+    store.follow_folder(c, Path::new("/books")).unwrap();
+    store.delete_collection(c).unwrap();
+    assert!(store.synced_collections().unwrap().is_empty());
+}
+
+/// GitHub #40: a folder moved (a restored backup, a new drive letter).
+#[test]
+fn a_moved_folder_takes_its_documents() {
+    // Paths as this system writes them (joined with its own separator).
+    let p = |s: &str| PathBuf::from(s.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let mut store = Store::open_in_memory().unwrap();
+    let a = store
+        .upsert_document(
+            &fake_ident(51),
+            &p("/home/old/books/a.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    store
+        .upsert_document(
+            &fake_ident(52),
+            &p("/home/oldish/b.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    // Already at the new place: the one under the old folder stays put.
+    store
+        .upsert_document(
+            &fake_ident(53),
+            &p("/home/new/books/c.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    store
+        .upsert_document(
+            &fake_ident(54),
+            &p("/home/old/books/c.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    store.watch_folder(&p("/home/old/books")).unwrap();
+    let c = store.create_collection("Books").unwrap();
+    store.follow_folder(c, &p("/home/old")).unwrap();
+
+    let moved = store.move_folder(&p("/home/old"), &p("/home/new")).unwrap();
+    assert_eq!(moved, 1);
+    assert_eq!(
+        store.document(a).unwrap().unwrap().path,
+        p("/home/new/books/a.pdf")
+    );
+    // A folder that only starts with the same letters isn't under it.
+    assert!(
+        store
+            .document_by_path(&p("/home/oldish/b.pdf"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .document_by_path(&p("/home/old/books/c.pdf"))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.watched_folders().unwrap(), [p("/home/new/books")]);
+    assert_eq!(store.collection_folders(c).unwrap(), [p("/home/new")]);
+}
+
+#[test]
+fn a_backup_copy_opens_with_everything() {
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("live.db")).unwrap();
+    store
+        .upsert_document(
+            &fake_ident(61),
+            Path::new("/b/a.pdf"),
+            &DocMeta::new(Format::Pdf),
+        )
+        .unwrap();
+    let copy = dir.path().join("copy.db");
+    store.backup_into(&copy).unwrap();
+    assert!(
+        store.backup_into(&copy).is_err(),
+        "never over an existing file"
+    );
+    drop(store);
+    let copy = Store::open(&copy).unwrap();
+    assert_eq!(copy.document_count().unwrap(), 1);
+}

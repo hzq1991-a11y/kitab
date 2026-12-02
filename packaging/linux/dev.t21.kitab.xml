@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-<!-- shared-mime-info: Markdown is missing on some distributions; Kitab's
+<!-- shared-mime-info: Markdown and AsciiDoc are missing on some distributions; Kitab's
      document icons for its types. Installed to /usr/share/mime/packages/. -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="text/markdown">
@@ -11,6 +11,38 @@
     <glob pattern="*.markdown"/>
     <glob pattern="*.mdown"/>
     <glob pattern="*.mkd"/>
+  </mime-type>
+  <mime-type type="text/x-asciidoc">
+    <comment>AsciiDoc document</comment>
+    <sub-class-of type="text/plain"/>
+    <icon name="dev.t21.kitab-adoc"/>
+    <glob pattern="*.adoc"/>
+    <glob pattern="*.asciidoc"/>
+  </mime-type>
+  <mime-type type="application/json">
+    <icon name="dev.t21.kitab-json"/>
+  </mime-type>
+  <mime-type type="text/x-log">
+    <comment>Log file</comment>
+    <sub-class-of type="text/plain"/>
+    <icon name="dev.t21.kitab-log"/>
+    <glob pattern="*.log"/>
+  </mime-type>
+  <mime-type type="text/x-ini">
+    <comment>Settings file</comment>
+    <sub-class-of type="text/plain"/>
+    <icon name="dev.t21.kitab-ini"/>
+    <glob pattern="*.ini"/>
+    <glob pattern="*.cfg"/>
+    <glob pattern="*.conf"/>
+  </mime-type>
+  <mime-type type="text/x-dotenv">
+    <comment>Environment file</comment>
+    <sub-class-of type="text/plain"/>
+    <icon name="dev.t21.kitab-env"/>
+    <glob pattern=".env"/>
+    <glob pattern=".env.*"/>
+    <glob pattern="*.env"/>
   </mime-type>
   <mime-type type="application/pdf">
     <icon name="dev.t21.kitab-pdf"/>

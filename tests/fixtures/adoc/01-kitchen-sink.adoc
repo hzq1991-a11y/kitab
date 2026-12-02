@@ -1,0 +1,197 @@
+= AsciiDoc Kitchen Sink
+Ada Lovelace <ada@example.invalid>; Charles Babbage
+v1.2, 2026-12-01: First fixture
+:description: Every common AsciiDoc element in one file.
+:toc:
+:imagesdir: ../md/assets
+:product: Kitab
+:url-docs: https://kitab.example.invalid/docs
+
+// A line comment: never shown.
+
+Welcome to *{product}*, a reader that now opens _AsciiDoc_ too.
+This paragraph has `monospace`, **un**constrained bold, __it__alics,
+#highlighted# text, H~2~O and E=mc^2^, plus a hard break +
+on the line after. Typography: (C) (TM) -- and ... and it's done.
+
+kitab-adoc-needle-1
+
+== Inline Formatting
+
+Links: https://kitab.example.invalid/docs, {url-docs}[the docs^],
+link:other.adoc[another file], mailto:hello@example.invalid[write to us]
+and <https://kitab.example.invalid/angle>.
+
+Cross references: <<_lists>>, <<tables-section,the tables>> and
+xref:_admonitions[admonitions].
+
+Keys kbd:[Ctrl+Shift+N], a btn:[Save] button and menu:File[Export > PDF].
+[.line-through]#Struck out# text and +*not bold*+ passthrough.
+An escaped \*asterisk* stays plain.
+
+Footnotes: one.footnote:[The first note.] Two.footnote:shared[A named note.]
+Again.footnote:shared[]
+
+=== A Subsection
+
+Inline image image:sample.png[Sample,48] in a line.
+
+== Lists
+
+* First bullet
+* Second bullet with *bold*
+** Nested bullet
+*** Deeper bullet
+* Third bullet
+
+//-
+
+. Step one
+. Step two
+.. Sub-step
+. Step three
+
+//-
+
+* [x] Done task
+* [ ] Open task
+* [*] Also done
+
+//-
+
+3. Starts at three
+4. Then four
+
+//-
+
+CPU:: The brain of the computer.
+RAM::
+  Memory that forgets when the power goes.
+Disk:: Keeps things.
+SSD;; A nested term (a deeper level).
+
+//-
+
+* Item with a continuation
++
+A second paragraph in the same item.
++
+----
+code in the item
+----
+* Next item
+
+== Admonitions
+
+NOTE: A note paragraph with *bold* inside.
+
+TIP: Tips help.
+
+[WARNING]
+.Mind the gap
+====
+A warning block with a title.
+
+Two paragraphs.
+====
+
+[CAUTION]
+Caution paragraph by style.
+
+[[tables-section]]
+== Tables
+
+.Fruit
+[cols="<2,^1,>1",options="header"]
+|===
+|Name |Colour |Count
+
+|Apple
+|Red
+|3
+
+|Banana |Yellow |12
+|===
+
+[%header,format=csv]
+|===
+Language,Year
+Rust,2015
+"Go, the language",2009
+|===
+
+== Code and Blocks
+
+[source,rust]
+----
+fn main() {
+    println!("hello"); // <1>
+}
+----
+<1> Prints a greeting.
+
+[source]
+----
+no language here
+----
+
+```python
+print("fenced")
+```
+
+....
+literal block
+  keeps   spacing
+....
+
+ An indented literal paragraph.
+
+[quote, Ada Lovelace, Notes]
+____
+The Analytical Engine weaves algebraic patterns.
+____
+
+[verse, Poet]
+____
+Line one
+Line two
+____
+
+.Sidebar title
+****
+A sidebar.
+****
+
+.Click to open
+[%collapsible]
+====
+Hidden until opened.
+====
+
+--
+An open block's paragraph.
+--
+
+image::sample.png[A sample picture,320,180,align=center]
+
+'''
+
+> A Markdown-style quote
+> on two lines.
+
+include::chapter.adoc[]
+
+== Unicode
+
+বাংলা লেখা, العربية, עברית, 中文, emoji 👩‍💻.
+
+kitab-adoc-needle-2
+
+[discrete]
+== A Discrete Heading
+
+Not in the outline.
+
+## Markdown Style Heading
+
+kitab-adoc-needle-3

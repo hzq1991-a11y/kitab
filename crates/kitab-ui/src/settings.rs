@@ -146,10 +146,11 @@ impl Startup {
 }
 
 impl PageColour {
-    pub const ALL: [PageColour; 3] = [Self::Original, Self::Dark, Self::Theme];
+    pub const ALL: [PageColour; 4] = [Self::Original, Self::Grey, Self::Dark, Self::Theme];
     pub fn label(self) -> &'static str {
         match self {
             Self::Original => "As the file has them",
+            Self::Grey => "Soft grey",
             Self::Dark => "Dark",
             Self::Theme => "Theme colours",
         }
@@ -164,6 +165,8 @@ pub enum PageColour {
     /// As the file draws them.
     #[default]
     Original,
+    /// White paper softened to a light grey, ink kept (less glare).
+    Grey,
     /// Light and dark swapped, colours kept (night reading).
     Dark,
     /// White paper takes the theme's page colour, black ink its text colour.
@@ -542,6 +545,8 @@ pub struct TitleItems {
     pub minimal: bool,
     pub print: bool,
     pub password: bool,
+    /// Read aloud: opens its panel (GitHub #24). Stop joins it while reading.
+    pub read_aloud: bool,
     pub more: bool,
     /// Open file… (the title bar only; on Home too).
     pub open: bool,
@@ -560,6 +565,7 @@ impl TitleItems {
         minimal: false,
         print: false,
         password: false,
+        read_aloud: false,
         more: false,
         open: false,
     };
@@ -765,14 +771,20 @@ pub struct Settings {
     pub dock_hidden: bool,
     /// The file info chip is folded to an "i" button (Ctrl+I).
     pub file_info_folded: bool,
-    /// The quick dock's buttons.
-    pub dock_items: DockItems,
+    /// The title bar's and the dock's buttons, in order (GitHub #25).
+    pub toolbar: crate::toolbar::Toolbar,
+    /// The Toolbar settings' tip (drag to move, + to add) was put away.
+    pub toolbar_tip_seen: bool,
+    /// Kitab's tools in the file manager's right-click menu (Settings ›
+    /// File types). None: as Kitab sees fit (on, but off for a portable copy).
+    pub context_menu: Option<bool>,
     /// The status bar's items.
     pub status_items: StatusItems,
-    /// Buttons in the title bar rather than the dock.
-    pub title_items: TitleItems,
     /// The scroll bar along the right of the pages (Settings › Reading).
     pub scroll_bar: bool,
+    /// The scroll bar shows only while the pages move (or the pointer is on
+    /// it), and fades out once they stop (GitHub #22).
+    pub scroll_bar_fade: bool,
     /// The mouse wheel and the keys glide to where they scroll, instead of
     /// jumping there (Settings › Reading).
     pub smooth_scroll: bool,
@@ -782,6 +794,10 @@ pub struct Settings {
     pub scroll_60hz: bool,
     /// How many tabs are open, as a small number in the title bar.
     pub tab_count: bool,
+    /// Arrows either side of the tab strip once it overflows, that page
+    /// the hidden tabs into view (Settings › Appearance › Tabs). On by
+    /// default.
+    pub tab_arrows: bool,
     /// File, Edit, View, Go, Tools and Help under the title bar
     /// (Settings › Appearance). Off unless asked for.
     pub menu_bar: bool,
@@ -794,12 +810,41 @@ pub struct Settings {
     pub home_continue: bool,
     /// The reading progress bar under each book on Home (covers and list).
     pub home_progress: bool,
+    /// Cards on Home show the file name instead of the document's title
+    /// (GitHub #39).
+    pub home_file_names: bool,
+    /// Each shelf's order (GitHub #39): a `ShelfKind::sort_key` to a
+    /// `ShelfSort::id`. Shelves not in it are most recently opened first.
+    pub shelf_sort: std::collections::BTreeMap<String, String>,
     /// Interface size, in percent of the system's scaling (100 = as is).
     pub ui_scale: u16,
     /// Where messages appear.
     pub toast_at: ToastAt,
     /// Markdown's typeface.
     pub md_face: MdFace,
+    /// A font of the user's own for Markdown (Settings › Reading ›
+    /// Markdown typeface › Other font). Kept when a preset is picked again,
+    /// so the dock's Aa button can come back to it.
+    pub md_font: String,
+    /// Markdown is read in `md_font` instead of `md_face`.
+    pub md_custom: bool,
+    /// Settings › Reading › Private reading: nothing read is remembered
+    /// (`library::Private`), and start-up shows Home. Off until turned on.
+    pub private: bool,
+    /// Right-click a link to another place in a PDF: a card shows where it
+    /// goes (Settings › Reading › Link previews). On by default.
+    pub link_preview: bool,
+    /// Look up the selection on the web from the page menu (Settings ›
+    /// Reading › Look up).
+    pub lookup: bool,
+    /// The sites listed (`lookup::Site` ids), in any order.
+    pub lookup_sites: Vec<String>,
+    /// Wikipedia and Wiktionary show in a card inside Kitab (Kitab asks the
+    /// wiki itself) instead of the browser. Off until turned on.
+    pub lookup_in_kitab: bool,
+    /// Wikipedia and Wiktionary in this language, translations into it: a
+    /// code from `lookup::LANGUAGES`, or "" for the computer's own.
+    pub lookup_lang: String,
     /// Markdown's text size in percent (one of `MD_TEXT_SIZES`).
     pub md_text: u16,
     /// How a document is sized the first time it is opened.
@@ -813,6 +858,11 @@ pub struct Settings {
     pub dark_theme: String,
     /// The font for code and the Markdown editor; empty for the system's own.
     pub code_font: String,
+    /// The font for text, JSON, log and other files in the editor; empty
+    /// for the code font.
+    pub text_font: String,
+    /// Their text size, in points.
+    pub text_size: f32,
     /// The interface's language: a code from `i18n::languages()`, or "system".
     pub language: String,
     /// Comics read right to left (manga): the first page on the right.
@@ -899,13 +949,16 @@ impl Default for Settings {
             file_info: true,
             dock_hidden: false,
             file_info_folded: false,
-            dock_items: DockItems::default(),
+            toolbar: crate::toolbar::Toolbar::default(),
+            toolbar_tip_seen: false,
+            context_menu: None,
             status_items: StatusItems::default(),
-            title_items: TitleItems::default(),
             scroll_bar: true,
+            scroll_bar_fade: false,
             smooth_scroll: true,
             scroll_60hz: false,
             tab_count: false,
+            tab_arrows: true,
             menu_bar: false,
             read_aloud: ReadAloud::default(),
             home_layout: HomeLayout::Covers,
@@ -913,9 +966,19 @@ impl Default for Settings {
             home_stats: true,
             home_continue: true,
             home_progress: true,
+            home_file_names: false,
+            shelf_sort: Default::default(),
             ui_scale: 100,
             toast_at: ToastAt::TopCenter,
             md_face: MdFace::System,
+            md_font: String::new(),
+            md_custom: false,
+            private: false,
+            link_preview: true,
+            lookup: true,
+            lookup_sites: crate::lookup::default_sites(),
+            lookup_in_kitab: false,
+            lookup_lang: String::new(),
             md_text: 100,
             open_zoom: OpenZoom::FitWidth,
             new_tab: NewTab::Home,
@@ -924,6 +987,8 @@ impl Default for Settings {
             light_theme: "light".into(),
             dark_theme: "dark".into(),
             code_font: String::new(),
+            text_font: String::new(),
+            text_size: TEXT_SIZE,
             language: crate::i18n::SYSTEM.into(),
             comic_rtl: false,
             next_book: true,
@@ -971,13 +1036,24 @@ struct File {
     file_info_chip: bool,
     dock_hidden: bool,
     file_info_folded: bool,
+    /// The buttons, in order. A file from before 1.3 has none: the old
+    /// switches below stand for it. Missing means None here, not the
+    /// struct default's Some (which would skip the old switches).
+    #[serde(default)]
+    toolbar: Option<crate::toolbar::Toolbar>,
+    toolbar_tip_seen: bool,
+    #[serde(default)]
+    context_menu: Option<bool>,
+    /// Still written (from `toolbar`) so an older Kitab shows the same buttons.
     dock_items: DockItems,
     status_items: StatusItems,
     title_items: TitleItems,
     scroll_bar: bool,
+    scroll_bar_fade: bool,
     smooth_scroll: bool,
     scroll_60hz: bool,
     tab_count: bool,
+    tab_arrows: bool,
     menu_bar: bool,
     read_aloud: ReadAloud,
     home_layout: HomeLayout,
@@ -985,9 +1061,24 @@ struct File {
     home_stats: bool,
     home_continue: bool,
     home_progress: bool,
+    /// Newer than 1.9.0, like `md_font`: an older Kitab ignores them.
+    home_file_names: bool,
+    /// Strings, not an enum: a sort a newer Kitab adds can't fail the file.
+    shelf_sort: std::collections::BTreeMap<String, String>,
     ui_scale: u16,
     toast_at: ToastAt,
     md_face: MdFace,
+    /// Newer than 1.7.0: an older Kitab ignores them (a new `md_face` variant
+    /// would make it reset every setting).
+    md_font: String,
+    md_custom: bool,
+    /// Newer than 1.7.1, like `md_font`: an older Kitab ignores them.
+    private: bool,
+    link_preview: bool,
+    lookup: bool,
+    lookup_sites: Vec<String>,
+    lookup_in_kitab: bool,
+    lookup_lang: String,
     /// Percent.
     md_text_size: u16,
     open_zoom: OpenZoom,
@@ -997,6 +1088,9 @@ struct File {
     light_theme: String,
     dark_theme: String,
     code_font: String,
+    /// Newer than 1.8.3: an older Kitab ignores them.
+    text_font: String,
+    text_size: f32,
     /// "system" or a language code ("zh-CN").
     language: String,
     comic_rtl: bool,
@@ -1046,6 +1140,11 @@ fn book_style_from(face: &str, line: Option<f32>, margin: Option<f32>) -> kitab_
     }
 }
 
+/// Text and data files' size in the editor, in points, and its range.
+pub const TEXT_SIZE: f32 = 14.0;
+pub const TEXT_SIZE_MIN: f32 = 9.0;
+pub const TEXT_SIZE_MAX: f32 = 32.0;
+
 /// Books open at this text size (12 pt reads as 16 px at 100 %).
 pub const BOOK_TEXT_DEFAULT: f32 = 12.0;
 
@@ -1093,13 +1192,18 @@ impl From<Settings> for File {
             file_info_chip: s.file_info,
             dock_hidden: s.dock_hidden,
             file_info_folded: s.file_info_folded,
-            dock_items: s.dock_items,
+            toolbar: Some(s.toolbar.clone()),
+            toolbar_tip_seen: s.toolbar_tip_seen,
+            context_menu: s.context_menu,
+            dock_items: s.toolbar.to_items().0,
             status_items: s.status_items,
-            title_items: s.title_items,
+            title_items: s.toolbar.to_items().1,
             scroll_bar: s.scroll_bar,
+            scroll_bar_fade: s.scroll_bar_fade,
             smooth_scroll: s.smooth_scroll,
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
+            tab_arrows: s.tab_arrows,
             menu_bar: s.menu_bar,
             read_aloud: s.read_aloud,
             home_layout: s.home_layout,
@@ -1107,9 +1211,19 @@ impl From<Settings> for File {
             home_stats: s.home_stats,
             home_continue: s.home_continue,
             home_progress: s.home_progress,
+            home_file_names: s.home_file_names,
+            shelf_sort: s.shelf_sort,
             ui_scale: s.ui_scale,
             toast_at: s.toast_at,
             md_face: s.md_face,
+            md_font: s.md_font,
+            md_custom: s.md_custom,
+            private: s.private,
+            link_preview: s.link_preview,
+            lookup: s.lookup,
+            lookup_sites: s.lookup_sites,
+            lookup_in_kitab: s.lookup_in_kitab,
+            lookup_lang: s.lookup_lang,
             md_text_size: s.md_text,
             open_zoom: s.open_zoom,
             new_tab: s.new_tab,
@@ -1118,6 +1232,8 @@ impl From<Settings> for File {
             light_theme: s.light_theme,
             dark_theme: s.dark_theme,
             code_font: s.code_font,
+            text_font: s.text_font,
+            text_size: s.text_size,
             language: s.language,
             comic_rtl: s.comic_rtl,
             next_book: s.next_book,
@@ -1164,13 +1280,19 @@ impl Settings {
             file_info: f.file_info_chip,
             dock_hidden: f.dock_hidden,
             file_info_folded: f.file_info_folded,
-            dock_items: f.dock_items,
+            toolbar: f
+                .toolbar
+                .unwrap_or_else(|| crate::toolbar::Toolbar::from_items(f.dock_items, f.title_items))
+                .normalized(),
+            toolbar_tip_seen: f.toolbar_tip_seen,
+            context_menu: f.context_menu,
             status_items: f.status_items,
-            title_items: f.title_items,
             scroll_bar: f.scroll_bar,
+            scroll_bar_fade: f.scroll_bar_fade,
             smooth_scroll: f.smooth_scroll,
             scroll_60hz: f.scroll_60hz,
             tab_count: f.tab_count,
+            tab_arrows: f.tab_arrows,
             menu_bar: f.menu_bar,
             read_aloud: f.read_aloud.clamped(),
             home_layout: f.home_layout,
@@ -1178,6 +1300,8 @@ impl Settings {
             home_stats: f.home_stats,
             home_continue: f.home_continue,
             home_progress: f.home_progress,
+            home_file_names: f.home_file_names,
+            shelf_sort: f.shelf_sort,
             ui_scale: if UI_SCALES.contains(&f.ui_scale) {
                 f.ui_scale
             } else {
@@ -1185,6 +1309,25 @@ impl Settings {
             },
             toast_at: f.toast_at,
             md_face: f.md_face,
+            md_font: f.md_font.chars().take(200).collect(),
+            md_custom: f.md_custom,
+            private: f.private,
+            link_preview: f.link_preview,
+            lookup: f.lookup,
+            lookup_sites: f
+                .lookup_sites
+                .into_iter()
+                .filter(|id| crate::lookup::Site::from_id(id).is_some())
+                .collect(),
+            lookup_in_kitab: f.lookup_in_kitab,
+            lookup_lang: if crate::lookup::LANGUAGES
+                .iter()
+                .any(|(c, _)| *c == f.lookup_lang)
+            {
+                f.lookup_lang
+            } else {
+                String::new()
+            },
             // A size Kitab doesn't offer (hand-edited, older file) is 100 %.
             md_text: if MD_TEXT_SIZES.contains(&f.md_text_size) {
                 f.md_text_size
@@ -1198,6 +1341,12 @@ impl Settings {
             light_theme: theme_id(f.light_theme, "light"),
             dark_theme: theme_id(f.dark_theme, "dark"),
             code_font: f.code_font.chars().take(200).collect(),
+            text_font: f.text_font.chars().take(200).collect(),
+            text_size: if f.text_size.is_finite() {
+                f.text_size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX)
+            } else {
+                TEXT_SIZE
+            },
             // A language Kitab doesn't have (hand-edited, a newer file)
             // follows the system.
             language: if crate::i18n::languages()
@@ -1224,6 +1373,28 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings file from 1.2 (no `toolbar`, the old switches) keeps its
+    /// buttons where they were: Read aloud up top stays up top.
+    #[test]
+    fn old_button_switches_become_the_toolbar() {
+        use crate::toolbar::Tool;
+        let s = Settings::from_json(
+            r#"{"title_items":{"sidebar":false,"history":false,"zoom":false,"fit":false,"find":true,
+                               "markup":false,"rotate":false,"bookmark":false,"minimal":false,
+                               "print":false,"password":false,"read_aloud":true,"more":true,"open":false},
+                "dock_items":{"sidebar":false,"history":true,"zoom":true,"fit":false,"find":true,
+                              "markup":false,"rotate":false,"bookmark":false,"read_aloud":true,
+                              "minimal":false,"print":false,"password":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.toolbar.title, [Tool::Find, Tool::ReadAloud, Tool::More]);
+        assert_eq!(s.toolbar.dock, [Tool::History, Tool::Zoom]);
+        // A file with a toolbar uses it as it is.
+        let t = Settings::from_json(r#"{"toolbar":{"title":["more"],"dock":["find"]}}"#).unwrap();
+        assert_eq!(t.toolbar.title, [Tool::More]);
+        assert_eq!(t.toolbar.dock, [Tool::Find]);
+    }
 
     #[test]
     fn round_trips() {
@@ -1258,25 +1429,24 @@ mod tests {
             file_info: false,
             dock_hidden: true,
             file_info_folded: true,
-            dock_items: DockItems {
-                rotate: false,
-                bookmark: true,
-                ..DockItems::default()
+            toolbar: crate::toolbar::Toolbar {
+                title: vec![crate::toolbar::Tool::Zoom, crate::toolbar::Tool::TwoPages],
+                dock: vec![crate::toolbar::Tool::Bookmark, crate::toolbar::Tool::More],
+                dock_align: crate::toolbar::DockAlign::End,
             },
+            toolbar_tip_seen: true,
+            context_menu: Some(false),
             status_items: StatusItems {
                 zoom: true,
                 words: false,
                 ..StatusItems::default()
             },
-            title_items: TitleItems {
-                zoom: true,
-                more: false,
-                ..TitleItems::default()
-            },
             scroll_bar: false,
+            scroll_bar_fade: true,
             smooth_scroll: false,
             scroll_60hz: true,
             tab_count: true,
+            tab_arrows: false,
             menu_bar: true,
             read_aloud: ReadAloud {
                 voice: "MSTTS_V110_enUS_ZiraM".into(),
@@ -1290,9 +1460,19 @@ mod tests {
             home_stats: false,
             home_continue: false,
             home_progress: false,
+            home_file_names: true,
+            shelf_sort: [("all".to_string(), "title".to_string())].into(),
             ui_scale: 125,
             toast_at: ToastAt::BottomRight,
             md_face: MdFace::Mono,
+            md_font: "Literata".into(),
+            md_custom: true,
+            private: true,
+            link_preview: false,
+            lookup: false,
+            lookup_sites: vec!["bing".into(), "deepl".into()],
+            lookup_in_kitab: true,
+            lookup_lang: "ja".into(),
             md_text: 175,
             open_zoom: OpenZoom::FitPage,
             new_tab: NewTab::OpenFile,
@@ -1301,6 +1481,8 @@ mod tests {
             light_theme: "paper".into(),
             dark_theme: "nord".into(),
             code_font: "Cascadia Code".into(),
+            text_font: "Consolas".into(),
+            text_size: 17.0,
             language: "zh-TW".into(),
             comic_rtl: true,
             next_book: false,
@@ -1343,11 +1525,80 @@ mod tests {
     }
 
     #[test]
+    fn shelf_sorts_from_a_newer_kitab_fall_back() {
+        use crate::library::{ShelfKind, ShelfSort};
+        let s = Settings::from_json(
+            r#"{"shelf_sort": {"all": "title", "collection-3": "by-colour"}, "home_file_names": true}"#,
+        )
+        .expect("an unknown sort doesn't fail the file");
+        assert!(s.home_file_names);
+        assert_eq!(s.shelf_sort.get("all").map(String::as_str), Some("title"));
+        assert_eq!(ShelfSort::from_id("title"), ShelfSort::Title);
+        assert_eq!(ShelfSort::from_id("by-colour"), ShelfSort::Opened);
+        assert_eq!(ShelfKind::Recent.sort_key(), None);
+        assert_eq!(
+            ShelfKind::Collection(3).sort_key().as_deref(),
+            Some("collection-3")
+        );
+        assert!(!Settings::default().home_file_names);
+    }
+
+    #[test]
     fn home_progress_is_on_unless_turned_off() {
         // Settings saved before this field existed keep showing the bars.
         assert!(Settings::from_json("{}").expect("parses").home_progress);
         let s = Settings::from_json(r#"{"home_progress": false}"#).expect("parses");
         assert!(!s.home_progress);
+    }
+
+    #[test]
+    fn look_up_is_in_the_menu_but_the_card_waits_to_be_turned_on() {
+        // A new install, and a file from before Look up existed.
+        for s in [
+            Settings::default(),
+            Settings::from_json(r#"{"md_face": "serif"}"#).expect("parses"),
+        ] {
+            assert!(!s.private, "Private reading starts off");
+            assert!(s.link_preview, "Link previews start on");
+            assert!(s.lookup);
+            assert!(!s.lookup_in_kitab);
+            assert_eq!(s.lookup_sites, crate::lookup::default_sites());
+            assert_eq!(s.lookup_lang, "");
+        }
+        // Unknown sites and languages in the file are dropped.
+        let s = Settings::from_json(
+            r#"{"lookup_sites": ["google", "evil"], "lookup_lang": "xx", "lookup_in_kitab": true}"#,
+        )
+        .expect("parses");
+        assert_eq!(s.lookup_sites, ["google"]);
+        assert_eq!(s.lookup_lang, "");
+        assert!(s.lookup_in_kitab);
+    }
+
+    #[test]
+    fn markdown_font_is_kept_and_older_files_have_none() {
+        // A file from 1.7.0 or older reads Markdown in its preset.
+        let s = Settings::from_json(r#"{"md_face": "serif"}"#).expect("parses");
+        assert_eq!(
+            (s.md_face, s.md_custom, s.md_font.as_str()),
+            (MdFace::Serif, false, "")
+        );
+        let s =
+            Settings::from_json(r#"{"md_face": "mono", "md_font": "Literata", "md_custom": true}"#)
+                .expect("parses");
+        assert!(s.md_custom);
+        assert_eq!(s.md_font, "Literata");
+        // md_face stays a preset an older Kitab knows, so it can still read
+        // the whole file (an unknown variant would reset every setting).
+        let saved: serde_json::Value = serde_json::from_str(&s.to_json()).expect("json");
+        assert_eq!(saved["md_face"], "mono");
+        assert_eq!(saved["md_font"], "Literata");
+        // A hand-edited name past 200 characters is cut.
+        let long = format!(r#"{{"md_font": "{}"}}"#, "x".repeat(500));
+        assert_eq!(
+            Settings::from_json(&long).expect("parses").md_font.len(),
+            200
+        );
     }
 
     #[test]

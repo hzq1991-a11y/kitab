@@ -173,11 +173,14 @@ SumatraPDF starts sooner and is lighter: it draws with GDI, while Kitab first se
 | --- | --- |
 | PDF | Password-protected files too. Links, contents, text selection, annotations already in the file |
 | EPUB | Flowing and fixed-layout, right-to-left books, every script your system has fonts for |
-| MOBI, FB2, TXT | Flow like EPUB, in your typeface and text size |
+| MOBI, FB2, TXT | Flow like EPUB, in your typeface and text size. Type into a TXT to edit it |
 | CBZ, CBR, CB7 | Comics, page by page, whatever archive they're really in (WebP pages too). A plain ZIP, RAR or 7z of pictures opens the same way from inside Kitab |
 | DjVu | Scanned books at their own page size; search, select and read aloud when the scan has a text layer; contents from its bookmarks |
 | XPS | Pages at their own size |
 | Markdown | Tables, task lists, footnotes, code with syntax colours, math, Mermaid diagrams, frontmatter |
+| JSON, logs, INI, `.env` | Open in an editor with line numbers, syntax colours, find and Ctrl+S; JSON folds. Never added to Home |
+| MDX | Read as its Markdown: imports and comments hidden, components' Markdown shown, nothing run |
+| AsciiDoc | `.adoc` and `.asciidoc`, read like Markdown: sections and outline, admonitions, tables, lists, listings with syntax colours, footnotes, cross references, attributes and `ifdef`, STEM math and Mermaid. `include::` shows as a link to the file |
 
 Kitab is a document reader, so it leaves image files to your image viewer.
 
@@ -213,6 +216,7 @@ Kitab is a document reader, so it leaves image files to your image viewer.
 - Edit beside a live preview (Ctrl+E), and it reloads when another editor saves the file
 - Choose the typeface for code
 - READMEs look as they do on GitHub: HTML images keep their width and height, and `align="center"` and `<center>` are followed
+- AsciiDoc files open the same way, with the same outline, editor and live reload
 
 **Marks and notes**
 - Highlight, underline or strike through text, add notes and text boxes
@@ -223,7 +227,9 @@ Kitab is a document reader, so it leaves image files to your image viewer.
 
 **Library**
 - Home shows your books as covers or a list, on shelves: Recent, All, Favourites, In progress, Finished and your own collections
-- Watched folders bring in every document they hold; + From folder makes a collection of one folder's documents
+- Watched folders bring in every document they hold; + From folder makes a collection of one folder's documents that keeps in step with it
+- Sort each shelf by when you opened, added or changed a book, by title or by file name; show file names instead of titles
+- Back up your settings and library to one file, and restore it after a reinstall or on a new computer
 - At the end of a book, go on to the next file in its folder
 - Library search finds words inside every document you've opened, and books by title, author or file name
 - Reading stats: time read today and this week, your streak, and a bar per day
@@ -290,7 +296,7 @@ cargo deny check
 
 Release packages: `python tools/build_release.py`, then `python tools/package.py <version>` (an installer, portable zip, dmg, or on Linux the .tar.gz, .deb, .rpm and .AppImage). The Flatpak builds offline from `packaging/flatpak/dev.t21.kitab.yml`; its header lists the steps.
 
-The tests read a corpus of PDF, EPUB and Markdown fixtures with an `expected.json` oracle. To rebuild it:
+The tests read a corpus of PDF, EPUB, Markdown and AsciiDoc fixtures with an `expected.json` oracle. To rebuild it:
 
 ```powershell
 python -m venv tests\fixtures\tools\.venv
@@ -306,7 +312,7 @@ crates/
   kitab          the app: start-up, first frame, adapters
   kitab-ui       GPUI views: shell, tabs, reader, sidebar, settings
   kitab-mupdf    MuPDF on a pool of worker threads
-  kitab-md       Markdown parsing, sanitising, highlighting, math
+  kitab-md       Markdown and AsciiDoc parsing, sanitising, highlighting, math
   kitab-store    the library database (SQLite), forward-only migrations
   kitab-theme    colour tokens and the themes
   kitab-os       Windows, macOS and Linux glue: data folder, file types, single instance

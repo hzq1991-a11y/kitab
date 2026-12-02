@@ -24,10 +24,13 @@ finish-args:
   - --socket=fallback-x11
   - --share=ipc
   - --device=dri
+  # Network, only for what the user asks for: Look up's Wikipedia and
+  # Wiktionary card, remote images they allow in a file, and signature
+  # revocation checks. Flatpak brings the updates, so Kitab doesn't check.
+  - --share=network
   # Your documents, read and written in place: marks, form fields and
   # signatures are saved into the file, and watched folders are scanned.
-  # External drives too. Nothing else, and no network: Flatpak brings the
-  # updates, so Kitab doesn't check for them.
+  # External drives too.
   - --filesystem=home
   - --filesystem=/media
   - --filesystem=/run/media

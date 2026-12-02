@@ -146,6 +146,28 @@ fn hostile_markdown_draws_only_text() {
 }
 
 #[test]
+fn data_files_draw_but_env_files_never_do() {
+    for name in ["01-nested.json", "04-settings.ini", "06-server.log"] {
+        let path = fixtures().join("code").join(name);
+        let t = thumb_of(&path, 128).expect(name);
+        assert!(t.has_content(), "{name}");
+    }
+    // An .env file's secrets never reach a file manager's previews.
+    let path = fixtures().join("code").join("05-sample.env");
+    assert!(thumb_of(&path, 128).is_err());
+    assert!(render(Source::Bytes(b"KEY=secret"), "ENV", 128).is_err());
+}
+
+#[test]
+fn asciidoc_fixtures_draw() {
+    for name in ["01-kitchen-sink.adoc", "03-hostile.adoc"] {
+        let path = fixtures().join("adoc").join(name);
+        let t = thumb_of(&path, 128).expect(name);
+        assert!(t.has_content(), "{name}");
+    }
+}
+
+#[test]
 fn text_in_scripts_the_fonts_lack_still_draws() {
     let t = render(
         Source::Bytes("# শিরোনাম\n\nবাংলা লেখা 中文 العربية".as_bytes()),
@@ -155,6 +177,14 @@ fn text_in_scripts_the_fonts_lack_still_draws() {
     .expect("unicode md");
     assert!(t.has_content());
     let t = render(Source::Bytes(b"plain text\nsecond line"), "txt", 128).expect("txt");
+    assert!(t.has_content());
+    // AsciiDoc, with a table that has no header row.
+    let t = render(
+        Source::Bytes("= শিরোনাম\n\n|===\n|a |b\n|===\n\nবাংলা *লেখা*".as_bytes()),
+        "adoc",
+        128,
+    )
+    .expect("adoc");
     assert!(t.has_content());
     let t = render(Source::Bytes(b""), "md", 64).expect("empty md is a blank page");
     assert!(!t.has_content(), "an empty file is a plain sheet");
@@ -234,4 +264,14 @@ fn comics_in_rar_and_7z_and_djvu_have_thumbnails() {
         checked += 1;
     }
     assert!(checked >= 7, "{checked} comic and DjVu fixtures");
+}
+
+/// Make a PDF from pictures shows each picture small, by MuPDF; the file
+/// manager's thumbnails still leave pictures alone.
+#[test]
+fn pictures_draw_for_kitabs_own_lists_only() {
+    let png = fixtures().join("md/assets/sample.png");
+    let t = picture(&png, 96).expect("a picture draws");
+    assert!(t.width() > 0 && t.height() > 0 && t.width().max(t.height()) <= 96);
+    assert!(thumb_of(&png, 96).is_err());
 }

@@ -48,6 +48,7 @@ pub(super) struct ToolsState {
     pub toast_closing: Option<Toast>,
     pub toast_serial: u64,
     pub extract: Option<ExtractDialog>,
+    pub combine: Option<super::combine::CombineDialog>,
     pub save: Option<super::save_page::SavePageDialog>,
     pub dialog_focus: FocusHandle,
     /// The tab shown beside the active one.
@@ -61,6 +62,7 @@ impl ToolsState {
             toast_closing: None,
             toast_serial: 0,
             extract: None,
+            combine: None,
             save: None,
             dialog_focus: cx.focus_handle(),
             split: None,
@@ -79,7 +81,7 @@ fn dir_of(p: &Path) -> PathBuf {
 }
 
 /// A picture Images to PDF takes, by its extension.
-fn is_picture(p: &Path) -> bool {
+pub(super) fn is_picture(p: &Path) -> bool {
     const EXT: &[&str] = &[
         "jpg", "jpeg", "jfif", "png", "webp", "tif", "tiff", "bmp", "gif", "jp2", "jpx", "pnm",
         "pbm", "pgm", "ppm", "pam",
@@ -91,7 +93,7 @@ fn is_picture(p: &Path) -> bool {
 
 /// A file name to sort by as people expect: case aside, and runs of digits
 /// by their value ("scan 2" before "scan 10").
-fn natural_key(p: &Path) -> Vec<(u8, u64, String)> {
+pub(super) fn natural_key(p: &Path) -> Vec<(u8, u64, String)> {
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -820,7 +822,13 @@ impl Workspace {
                 cx.listener(move |ws, _, window, cx| {
                     let typed = matches!(
                         id,
-                        "password" | "sign" | "page-tools" | "name" | "print" | "extract"
+                        "password"
+                            | "sign"
+                            | "page-tools"
+                            | "name"
+                            | "print"
+                            | "extract"
+                            | "combine"
                     );
                     if !typed {
                         close(ws, window, cx)
@@ -834,29 +842,56 @@ impl Workspace {
 
     // ── merge ──
 
-    /// Pick more PDFs and write `reader`'s document followed by them to a new PDF.
-    pub(super) fn merge_with(&mut self, reader: Entity<Reader>, cx: &mut Context<Self>) {
+    /// Pick more PDFs, then set the order in the Combine sheet, `reader`'s
+    /// document first.
+    pub(super) fn merge_with(
+        &mut self,
+        reader: Entity<Reader>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let r = reader.read(cx);
         let (first, unlock) = (r.path.clone(), r.unlock());
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Add to merge".into()),
+            prompt: Some("Add to combine".into()),
         });
-        let engine = self.engine.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let picked = rx.await;
             // The picker couldn't open (Linux without a desktop portal): say so.
             if matches!(picked, Ok(Err(_)) | Err(_)) {
                 let _ = this.update(cx, |ws, cx| ws.picker_failed(cx));
             }
             let Ok(Ok(Some(more))) = picked else { return };
-            let more: Vec<PathBuf> = more.into_iter().filter(|p| *p != first).collect();
-            if more.is_empty() {
+            let mut inputs = vec![(first.clone(), unlock)];
+            inputs.extend(
+                more.into_iter()
+                    .filter(|p| *p != first)
+                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                    .map(|p| (p, None)),
+            );
+            if inputs.len() < 2 {
                 return;
             }
-            let name = format!("{} + {} more.pdf", stem(&first), more.len());
+            let _ = this.update_in(cx, |ws, window, cx| ws.open_combine(inputs, window, cx));
+        })
+        .detach();
+    }
+
+    /// Ask where, then write `inputs` in this order to one new PDF.
+    pub(super) fn merge_inputs(
+        &mut self,
+        inputs: Vec<(PathBuf, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((first, _)) = inputs.first().cloned() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let name = format!("{} + {} more.pdf", stem(&first), inputs.len() - 1);
             let Ok(save_rx) = this.update(cx, |_, cx| {
                 cx.prompt_for_new_path(&dir_of(&first), Some(&name))
             }) else {
@@ -873,9 +908,7 @@ impl Workspace {
             if out.extension().is_none() {
                 out.set_extension("pdf");
             }
-            let n = more.len() + 1;
-            let mut inputs = vec![(first, unlock)];
-            inputs.extend(more.into_iter().map(|p| (p, None)));
+            let n = inputs.len();
             let result = cx
                 .background_spawn(
                     async move { engine.merge(&inputs, &out).map(|pages| (out, pages)) },
@@ -884,7 +917,7 @@ impl Workspace {
             let _ = this.update(cx, |ws, cx| match result {
                 Ok((out, pages)) => ws.report(
                     Ok(out),
-                    &format!("Merged {n} PDFs ({pages} pages) into"),
+                    &format!("Combined {n} PDFs ({pages} pages) into"),
                     cx,
                 ),
                 Err(e) => ws.report(Err(e), "", cx),
@@ -961,37 +994,55 @@ impl Workspace {
 
     // ── pictures to PDF ──
 
-    /// Pick pictures and write them, one a page, to a new PDF (sorted by
-    /// name, as a folder of scans or photos lists them; Page tools › Move
-    /// changes the order afterwards).
-    pub(super) fn images_to_pdf(&mut self, cx: &mut Context<Self>) {
+    /// Pick pictures, set their order, and write them, one a page, to a new
+    /// PDF.
+    pub(super) fn images_to_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Make a PDF".into()),
         });
-        let engine = self.engine.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let picked = rx.await;
             // The picker couldn't open (Linux without a desktop portal): say so.
             if matches!(picked, Ok(Err(_)) | Err(_)) {
                 let _ = this.update(cx, |ws, cx| ws.picker_failed(cx));
             }
             let Ok(Ok(Some(paths))) = picked else { return };
-            let mut pictures: Vec<PathBuf> = paths.into_iter().filter(|p| is_picture(p)).collect();
-            if pictures.is_empty() {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.report(
-                        Err("those aren't pictures Kitab can put in a PDF (JPEG, PNG, WebP, TIFF, BMP, GIF)".into()),
-                        "",
-                        cx,
-                    )
-                });
+            let _ = this.update_in(cx, |ws, window, cx| ws.pictures_to_pdf(paths, window, cx));
+        })
+        .detach();
+    }
+
+    /// The pictures among `paths` on the sheet that sets their order (name
+    /// order to start, as a folder of scans or photos lists them).
+    pub(super) fn pictures_to_pdf(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pictures: Vec<PathBuf> = paths.into_iter().filter(|p| is_picture(p)).collect();
+        if pictures.is_empty() {
+            self.report(
+                Err("those aren't pictures Kitab can put in a PDF (JPEG, PNG, WebP, TIFF, BMP, GIF)".into()),
+                "",
+                cx,
+            );
+            return;
+        }
+        pictures.sort_by_cached_key(|p| natural_key(p));
+        self.open_pictures_order(pictures, window, cx);
+    }
+
+    /// `pictures`, in this order, one a page, to a new PDF (asks where).
+    pub(super) fn save_pictures_pdf(&mut self, pictures: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let Some(first) = pictures.first().cloned() else {
                 return;
-            }
-            pictures.sort_by_cached_key(|p| natural_key(p));
-            let first = pictures[0].clone();
+            };
             let name = format!("{}.pdf", stem(&first));
             let Ok(save_rx) = this.update(cx, |_, cx| {
                 cx.prompt_for_new_path(&dir_of(&first), Some(&name))
@@ -1010,9 +1061,7 @@ impl Workspace {
             }
             let n = pictures.len();
             let result = cx
-                .background_spawn(async move {
-                    engine.images_to_pdf(&pictures, &out).map(|_| out)
-                })
+                .background_spawn(async move { engine.images_to_pdf(&pictures, &out).map(|_| out) })
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 let what = if n == 1 {
@@ -1022,6 +1071,104 @@ impl Workspace {
                 };
                 ws.report(result, &what, cx)
             });
+        })
+        .detach();
+    }
+
+    // ── tools from the file manager's right-click menu ──
+
+    /// A tool picked in Explorer, Finder or a Linux file manager on `paths`
+    /// (`kitab --tool …`): Kitab opens that tool with the files filled in.
+    pub(crate) fn run_tool(
+        &mut self,
+        tool: kitab_os::instance::Tool,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use kitab_os::instance::Tool;
+        let is_pdf = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        match tool {
+            Tool::Merge => {
+                let mut pdfs: Vec<PathBuf> = paths.into_iter().filter(is_pdf).collect();
+                // The order a folder lists them in (2 before 10).
+                pdfs.sort_by_cached_key(|p| natural_key(p));
+                if pdfs.len() < 2 {
+                    self.report(
+                        Err("Select two or more PDFs to combine them.".into()),
+                        "",
+                        cx,
+                    );
+                    return;
+                }
+                self.open_combine(pdfs.into_iter().map(|p| (p, None)).collect(), window, cx);
+            }
+            Tool::Pictures => self.pictures_to_pdf(paths, window, cx),
+            Tool::Compress | Tool::DeletePages | Tool::MovePages | Tool::RotatePages => {
+                use super::page_tools_ui::Tool as Page;
+                let page = match tool {
+                    Tool::Compress => Some(Page::Compress),
+                    _ => None,
+                };
+                let Some(pdf) = paths.into_iter().find(is_pdf) else {
+                    self.report(Err("Page tools work on PDFs.".into()), "", cx);
+                    return;
+                };
+                self.open_tab(pdf, window, cx);
+                // Page tools need the PDF open: once it is, on that tool, on
+                // that PDF (the last session's tabs may have come back over it).
+                self.when_active_opens(window, cx, move |ws, reader, window, cx| match page {
+                    Some(tool) => ws.open_page_tools_for(reader, Some(tool), window, cx),
+                    // Deleting, moving and turning pages: the page grid.
+                    None => ws.open_arrange(reader, window, cx),
+                });
+            }
+            Tool::Export | Tool::ExportText => {
+                let Some(doc) = paths.into_iter().next() else {
+                    return;
+                };
+                let kind = if tool == Tool::Export {
+                    crate::ExportKind::Markdown
+                } else {
+                    crate::ExportKind::Text
+                };
+                self.open_tab(doc, window, cx);
+                if let Some(r) = self.active_reader().cloned() {
+                    self.export_document(r, kind, cx);
+                }
+            }
+        }
+    }
+
+    /// Run `f` on the active tab's document once it has opened (15 s at
+    /// most; a file that fails to open shows its own message instead).
+    fn when_active_opens(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, Entity<Reader>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(reader) = self.active_reader().cloned() else {
+            return;
+        };
+        let mut f = Some(f);
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..150 {
+                let open = cx
+                    .update(|_, cx| reader.read(cx).info_ready())
+                    .unwrap_or(false);
+                if open {
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        if let Some(f) = f.take() {
+                            f(ws, reader.clone(), window, cx)
+                        }
+                    });
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
         })
         .detach();
     }
@@ -1126,13 +1273,15 @@ impl Workspace {
             .icon("file"),
             MenuItem::new(
                 "Merge with other PDFs…",
-                self.on_ws(cx, move |ws, _, cx| ws.merge_with(r2.clone(), cx)),
+                self.on_ws(cx, move |ws, window, cx| {
+                    ws.merge_with(r2.clone(), window, cx)
+                }),
             )
             .icon("copy")
             .disabled(!is_pdf),
             MenuItem::new(
                 "Make a PDF from pictures…",
-                self.on_ws(cx, |ws, _, cx| ws.images_to_pdf(cx)),
+                self.on_ws(cx, |ws, window, cx| ws.images_to_pdf(window, cx)),
             )
             .icon("file"),
         ];

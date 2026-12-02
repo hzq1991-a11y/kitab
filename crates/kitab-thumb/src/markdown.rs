@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! A page preview of Markdown (or plain text) for thumbnails: Kitab's own
+//! A page preview of Markdown, AsciiDoc or plain text for thumbnails: Kitab's own
 //! small layout on a 612 × 816 pt sheet, drawn as glyph outlines with MuPDF's
 //! built-in fonts. It stops at the foot of the sheet.
 
@@ -21,7 +21,12 @@ pub(crate) fn page_width(size: u32) -> u32 {
     ((size as f32) * PAGE_W / PAGE_H).round().max(1.0) as u32
 }
 
-pub(crate) fn render(text: &str, plain: bool, size: u32) -> Result<Thumb, String> {
+/// `syntax` is `None` for plain text.
+pub(crate) fn render(
+    text: &str,
+    syntax: Option<kitab_md::Syntax>,
+    size: u32,
+) -> Result<Thumb, String> {
     let err = |e: mupdf::Error| e.to_string();
     let cs = Colorspace::device_rgb();
     let mut pixmap =
@@ -43,16 +48,16 @@ pub(crate) fn render(text: &str, plain: bool, size: u32) -> Result<Thumb, String
             colour: None,
         };
         p.fill(0.0, 0.0, PAGE_W, PAGE_H, p.pal.page)?;
-        if plain {
-            p.plain(text)?;
-        } else {
-            let doc = kitab_md::parse(text);
+        if let Some(syntax) = syntax {
+            let doc = syntax.parse(text);
             for b in &doc.blocks {
                 if p.full {
                     break;
                 }
                 p.block(b, MARGIN, PAGE_W - MARGIN)?;
             }
+        } else {
+            p.plain(text)?;
         }
         // The device closes on drop, before the pixmap is read.
     }
@@ -477,7 +482,11 @@ impl Painter {
     }
 
     fn table(&mut self, head: &[Inlines], rows: &[Vec<Inlines>], left: f32, right: f32) -> Res {
-        let cols = head.len().max(1);
+        // A table may have no header row (AsciiDoc): count every row.
+        let cols = head
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+            .max(1);
         let cw = (right - left) / cols as f32;
         let size = 12.0;
         let rh = 22.0;
@@ -495,7 +504,9 @@ impl Painter {
             p.y += rh;
             Ok(())
         };
-        row_line(self, head, Face::Bold)?;
+        if !head.is_empty() {
+            row_line(self, head, Face::Bold)?;
+        }
         for r in rows {
             if self.full {
                 break;

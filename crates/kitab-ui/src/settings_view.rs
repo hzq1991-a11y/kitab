@@ -19,6 +19,7 @@ use kitab_theme::{Accent, AccentPreset, Appearance, Density, Theme, hue_swatch};
 
 mod search;
 mod system;
+mod toolbar_editor;
 pub use system::{CliStatus, SystemInfo};
 
 /// The custom accent's hex field.
@@ -119,6 +120,7 @@ fn found_marker(title: &str, outset: f32, radius: f32, st: &Style) -> Option<Any
     }
     use gpui::{Animation, AnimationExt};
     let accent = st.c(|c| c.accent);
+    let animate = st.animations;
     let scroll = f.scroll.clone();
     let pending = f.pending.clone();
     // Puts the row near the top of the panel, once, after layout.
@@ -155,9 +157,12 @@ fn found_marker(title: &str, outset: f32, radius: f32, st: &Style) -> Option<Any
             .with_animation(
                 ElementId::NamedInteger("found-glow".into(), f.serial),
                 Animation::new(GLOW),
-                // Holds, then fades out slowly.
-                |el, t| {
-                    let v = if t < 0.45 {
+                // Holds, then fades out slowly; with animations off it
+                // holds, then goes, without fading.
+                move |el, t| {
+                    let v = if !animate {
+                        if t < 1.0 { 1.0 } else { 0.0 }
+                    } else if t < 0.45 {
                         1.0
                     } else {
                         let u = (t - 0.45) / 0.55;
@@ -194,6 +199,7 @@ pub fn panel(
     query: &str,
     scroll: &gpui::ScrollHandle,
     found: Option<Found>,
+    toolbar_sel: Option<crate::toolbar::Tool>,
     window: &Window,
 ) -> AnyElement {
     let searching = !query.trim().is_empty();
@@ -294,7 +300,7 @@ pub fn panel(
 
     let body = match section {
         _ if searching => search::results(&ws, query, st),
-        Section::Appearance => appearance(&ws, st, themes, hex, window),
+        Section::Appearance => appearance(&ws, st, themes, hex, toolbar_sel, window),
         Section::Reading => reading(&ws, st),
         Section::Home => home_section(&ws, st),
         Section::Library => system::library(&ws, sys, st),
@@ -404,6 +410,7 @@ fn appearance(
     st: &Style,
     themes: &[Theme],
     hex: &HexState,
+    toolbar_sel: Option<crate::toolbar::Tool>,
     window: &Window,
 ) -> AnyElement {
     let mut theme_cards = div().flex().flex_wrap().gap(px(12.0));
@@ -626,6 +633,16 @@ fn appearance(
                     .into_any_element(),
                 st,
             )).child(well_row(
+                "Show arrows when tabs don\u{2019}t fit",
+                "Arrows either side of the tabs that page the hidden ones into view.",
+                switch(
+                    "tab-arrows",
+                    st.tab_arrows,
+                    st,
+                    change(ws, |s: &mut Style| s.tab_arrows = !s.tab_arrows),
+                ),
+                st,
+            )).child(well_row(
                 "Show how many tabs are open",
                 "A small number at the right of the title bar.",
                 switch(
@@ -688,13 +705,8 @@ fn appearance(
         ))
         .child(group(
             "Toolbar",
-            Some("Put each button in the title bar, beside the window buttons, or in the dock over the page, or turn it off. Title bar buttons act on the open tab. The compact dock trims the dock further."),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(toolbar_preview(st))
-                .child(toolbar_rows(ws, st)),
+            Some("Your title bar and dock, as they look: change them right here. Title bar buttons act on the open tab; anything on neither is in More (⋯). The compact dock trims the dock further."),
+            toolbar_editor::editor(ws, st, toolbar_sel),
             st,
         ))
         .child(group(
@@ -771,6 +783,31 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         .flex_col()
         .gap(px(28.0))
         .child(group(
+            "Private reading",
+            Some("Read without Kitab remembering: no tabs reopened, nothing added to Recent or the library, no reading positions or time saved. Off until you turn it on; Kitab explains it first."),
+            well_row(
+                "Don't remember what I open",
+                if st.private {
+                    "On: Kitab starts on Home and keeps no history of the files you open."
+                } else {
+                    ""
+                },
+                {
+                    let ws = ws.clone();
+                    switch(
+                        "private-reading",
+                        st.private,
+                        st,
+                        Box::new(move |window, cx| {
+                            let _ = ws.update(cx, |ws, cx| ws.toggle_private(window, cx));
+                        }),
+                    )
+                },
+                st,
+            ),
+            st,
+        ))
+        .child(group(
             "Page navigator",
             Some("Click the page number in any style, or press Ctrl+G, to type a page."),
             nav_cards,
@@ -782,13 +819,30 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
             Some("Along the right edge of the pages: drag it, or click beside the thumb to jump there."),
             well_row(
                 "Show the scroll bar",
-                "",
-                switch(
-                    "scroll-bar",
-                    st.scroll_bar,
-                    st,
-                    change(ws, |s: &mut Style| s.scroll_bar = !s.scroll_bar),
-                ),
+                "While scrolling: it appears as the pages move and fades out when they stop.",
+                div()
+                    .id("scroll-bar")
+                    .child(segmented(
+                        [
+                            ("Always", true, false),
+                            ("While scrolling", true, true),
+                            ("Off", false, false),
+                        ]
+                        .into_iter()
+                        .map(|(name, on, fade)| {
+                            (
+                                SharedString::from(name),
+                                st.scroll_bar == on && (!on || st.scroll_bar_fade == fade),
+                                change(ws, move |s: &mut Style| {
+                                    s.scroll_bar = on;
+                                    s.scroll_bar_fade = fade;
+                                }),
+                            )
+                        })
+                        .collect(),
+                        st,
+                    ))
+                    .into_any_element(),
                 st,
             ),
             st,
@@ -901,7 +955,7 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         ))
         .child(group(
             "Page colour",
-            Some("For PDFs, comics, DjVu and XPS. Dark turns white paper dark and keeps pictures' colours; Theme colours use your theme's page and text colours. Books and Markdown follow the theme already."),
+            Some("For PDFs, comics, DjVu and XPS. Soft grey dims white paper to a light grey, for less glare; Dark turns white paper dark and keeps pictures' colours; Theme colours use your theme's page and text colours. Books and Markdown follow the theme already."),
             div()
                 .id("page-colour")
                 .flex()
@@ -977,23 +1031,33 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         ))
         .child(group(
             "Markdown typeface",
-            Some("The font Markdown is read in. The Aa button in the dock switches it too."),
+            Some("The font Markdown is read in: System, Serif or Mono (the code font below), or any font on your computer under Other font. The Aa button in the dock switches it too."),
             div()
-                .id("md-face")
                 .flex()
-                .child(segmented(
-                    crate::settings::MdFace::ALL
-                        .into_iter()
-                        .map(|v| {
-                            (
-                                SharedString::from(v.label()),
-                                st.md_face == v,
-                                change(ws, move |s: &mut Style| s.md_face = v),
-                            )
-                        })
-                        .collect(),
-                    st,
-                ))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("md-face")
+                        .flex()
+                        .child(segmented(
+                            crate::settings::MdFace::ALL
+                                .into_iter()
+                                .map(|v| {
+                                    (
+                                        SharedString::from(v.label()),
+                                        st.md_face_is(v),
+                                        change(ws, move |s: &mut Style| {
+                                            s.md_face = v;
+                                            s.md_custom = false;
+                                        }),
+                                    )
+                                })
+                                .collect(),
+                            st,
+                        )),
+                )
+                .child(md_font_row(ws, st))
                 .into_any_element(),
             st,
         ))
@@ -1032,6 +1096,12 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
             st,
         ))
         .child(group(
+            "Text file font",
+            Some("For text, JSON, log, INI and .env files while you edit them. Their typography button in the dock changes the size too."),
+            text_font_row(ws, st),
+            st,
+        ))
+        .child(group(
             "Books",
             Some("Typeface, line spacing and margins for EPUB, MOBI, FB2 and text files. Book's own keeps what the book sets. Zoom in a book changes its text size."),
             book_rows(ws, st),
@@ -1055,6 +1125,28 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
             st,
         ))
         .child(group(
+            "Link previews",
+            Some("Hold Ctrl (Cmd on a Mac) and point at a link to another place in a PDF, or Ctrl+click or right-click it, such as a reference, a figure or a table, to see that part of the page in a small card, with Go there. Off: a click always follows the link, and right-click shows the page menu."),
+            well_row(
+                "Preview where links go",
+                "",
+                switch(
+                    "link-preview",
+                    st.link_preview,
+                    st,
+                    change(ws, |s: &mut Style| s.link_preview = !s.link_preview),
+                ),
+                st,
+            ),
+            st,
+        ))
+        .child(group(
+            "Look up",
+            Some("Select text, then right-click it to look it up on these sites, in your browser, or Wikipedia and Wiktionary in a card inside Kitab when that is on. Nothing is sent until you choose one."),
+            lookup_rows(ws, st),
+            st,
+        ))
+        .child(group(
             "Focus mode",
             Some("F11 hides these for distraction-free reading. Point at the top edge for the window buttons and a way back."),
             minimal_rows(ws, st),
@@ -1063,255 +1155,93 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         .into_any_element()
 }
 
-/// Where a toolbar button sits.
-#[derive(Clone, Copy, PartialEq)]
-enum Place {
-    Title,
-    Dock,
-    Off,
-}
-
-/// A button's two switches: shown in the dock, moved to the title bar.
-type Slot = (
-    fn(&mut crate::settings::DockItems) -> &mut bool,
-    fn(&mut crate::settings::TitleItems) -> &mut bool,
-);
-
-/// One row per toolbar button: title bar, dock or off. More can't be off;
-/// the dock's hide chevron always stays.
-/// A small window that follows the Quick dock and Toolbar settings: the
-/// buttons in the title bar, the ones in the dock (where it sits, compact or
-/// not, faded or not), and More (⋯).
-fn toolbar_preview(st: &Style) -> AnyElement {
-    let (d, t) = (st.dock_items, st.title_items);
-    let compact = st.dock_compact;
-    // (icons, in the title bar, in the dock); compact keeps zoom and find.
-    let buttons: [(&[&str], bool, bool, bool); 11] = [
-        (&["sidebar"], t.sidebar, d.sidebar, false),
-        (&["arrow-left", "arrow-right"], t.history, d.history, false),
-        (&["minus", "plus"], t.zoom, d.zoom, true),
-        (&["fit-width", "fit-page"], t.fit, d.fit, false),
-        (&["search"], t.find, d.find, true),
-        (&["bookmark"], t.bookmark, d.bookmark, false),
-        (&["pen"], t.markup, d.markup, false),
-        (&["rotate"], t.rotate, d.rotate, false),
-        (&["focus"], t.minimal, d.minimal, false),
-        (&["print"], t.print, d.print, false),
-        (&["lock"], t.password, d.password, false),
-    ];
-    let glyph = |name: &str| {
-        svg()
-            .path(icon(name))
-            .size(px(11.0))
-            .text_color(st.c(|c| c.muted))
-    };
-    let mut up = div().flex().items_center().gap(px(6.0));
-    let mut dock = div().flex().items_center().gap(px(6.0));
-    let mut in_dock = 0;
-    for (names, title, docked, keep) in buttons {
-        if title {
-            for n in names {
-                up = up.child(glyph(n));
-            }
-        } else if docked && (!compact || keep) {
-            for n in names {
-                dock = dock.child(glyph(n));
-            }
-            in_dock += 1;
-        }
-    }
-    if t.more {
-        up = up.child(glyph("more-vertical"));
-    } else {
-        dock = dock.child(glyph("more-vertical"));
-        in_dock += 1;
-    }
-    let side = matches!(
-        st.dock,
-        crate::settings::DockAt::Left | crate::settings::DockAt::Right
-    );
-    let dock = (in_dock > 0).then(|| {
-        let bar = if side { dock.flex_col() } else { dock };
-        bar.p(px(6.0))
-            .rounded(px(8.0))
-            .bg(st.c(|c| c.raised))
-            .shadow(st.float())
-            .when(st.dock_fade, |d| d.opacity(0.5))
-    });
-    let page = div()
-        .w(px(150.0))
-        .h(px(150.0))
-        .rounded(px(3.0))
-        .bg(gpui::white())
-        .shadow(st.elev());
-    let mut area = div()
-        .relative()
-        .flex_1()
-        .flex()
-        .justify_center()
-        .pt(px(12.0))
-        .overflow_hidden()
-        .child(page);
-    if let Some(dock) = dock {
-        let placed = div().absolute().flex().child(dock);
-        area = area.child(match st.dock {
-            crate::settings::DockAt::Top => placed.top(px(8.0)).left_0().right_0().justify_center(),
-            crate::settings::DockAt::Bottom => {
-                placed.bottom(px(8.0)).left_0().right_0().justify_center()
-            }
-            crate::settings::DockAt::Left => placed.left(px(8.0)).top_0().bottom_0().items_center(),
-            crate::settings::DockAt::Right => {
-                placed.right(px(8.0)).top_0().bottom_0().items_center()
-            }
-        });
-    }
-    div()
-        .w(px(440.0))
-        .h(px(190.0))
-        .flex()
-        .flex_col()
-        .rounded(px(10.0))
-        .overflow_hidden()
-        .bg(st.c(|c| c.bg))
-        .border_1()
-        .border_color(st.c(|c| c.line))
-        .child(
-            div()
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .border_b_1()
-                .border_color(st.c(|c| c.line))
-                .child(
-                    div()
-                        .w(px(84.0))
-                        .h(px(16.0))
-                        .rounded(px(4.0))
-                        .bg(st.c(|c| c.raised)),
-                )
-                .child(div().flex_1())
-                .child(up)
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(10.0))
-                        .pl(px(8.0))
-                        .child(glyph("win-min"))
-                        .child(glyph("win-max"))
-                        .child(glyph("close")),
-                ),
-        )
-        .child(area)
-        .into_any_element()
-}
-
-fn toolbar_rows(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
-    let rows: [(&'static str, Slot); 11] = [
-        ("Sidebar", (|d| &mut d.sidebar, |t| &mut t.sidebar)),
-        ("Back and forward", (|d| &mut d.history, |t| &mut t.history)),
-        ("Zoom", (|d| &mut d.zoom, |t| &mut t.zoom)),
-        ("Fit width and fit page", (|d| &mut d.fit, |t| &mut t.fit)),
-        ("Find", (|d| &mut d.find, |t| &mut t.find)),
-        ("Bookmark", (|d| &mut d.bookmark, |t| &mut t.bookmark)),
-        ("Draw and mark up", (|d| &mut d.markup, |t| &mut t.markup)),
-        ("Rotate", (|d| &mut d.rotate, |t| &mut t.rotate)),
-        ("Focus mode", (|d| &mut d.minimal, |t| &mut t.minimal)),
-        ("Print", (|d| &mut d.print, |t| &mut t.print)),
-        ("Password", (|d| &mut d.password, |t| &mut t.password)),
-    ];
-    let mut col = div().flex().flex_col().gap(px(8.0));
-    for (label, (dock, title)) in rows {
-        let (mut d, mut t) = (st.dock_items, st.title_items);
-        let now = if *title(&mut t) {
-            Place::Title
-        } else if *dock(&mut d) {
-            Place::Dock
-        } else {
-            Place::Off
-        };
-        let choices = [
-            ("Title bar", Place::Title),
-            ("Dock", Place::Dock),
-            ("Off", Place::Off),
-        ]
-        .into_iter()
-        .map(|(name, place)| {
-            let set = move |s: &mut Style| {
-                *title(&mut s.title_items) = place == Place::Title;
-                // A button moved to the title bar keeps its dock switch,
-                // so moving it back puts it where it was.
-                if place != Place::Title {
-                    *dock(&mut s.dock_items) = place == Place::Dock;
-                } else {
-                    *dock(&mut s.dock_items) = true;
-                }
-            };
-            (SharedString::from(name), now == place, change(ws, set))
-        })
-        .collect();
-        // Every row has the same three labels: the row's own id keeps their
-        // buttons apart (without it, a click could land on another row).
-        let control = div()
-            .id(SharedString::from(format!("toolbar-{label}")))
-            .child(segmented(choices, st))
-            .into_any_element();
-        col = col.child(well_row(label, "", control, st));
-    }
-    // Read aloud sits in the dock (its stop button joins it while reading).
-    let read = [("Dock", true), ("Off", false)]
-        .into_iter()
-        .map(|(name, on)| {
-            (
-                SharedString::from(name),
-                st.dock_items.read_aloud == on,
-                change(ws, move |s: &mut Style| s.dock_items.read_aloud = on),
-            )
-        })
-        .collect();
-    col = col.child(well_row(
-        "Read aloud",
+/// Settings › Reading › Look up: on or off, the sites, and the language.
+fn lookup_rows(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
+    use crate::lookup::Site;
+    let mut col = div().flex().flex_col().gap(px(8.0)).child(well_row(
+        "Look up in the right-click menu",
         "",
-        div()
-            .id("toolbar-read-aloud")
-            .child(segmented(read, st))
-            .into_any_element(),
+        switch(
+            "lookup-on",
+            st.lookup,
+            st,
+            change(ws, |s: &mut Style| s.lookup = !s.lookup),
+        ),
         st,
     ));
-    let more = [("Title bar", true), ("Dock", false)]
-        .into_iter()
-        .map(|(name, up)| {
-            (
-                SharedString::from(name),
-                st.title_items.more == up,
-                change(ws, move |s: &mut Style| s.title_items.more = up),
-            )
-        })
-        .collect();
-    let open = [("Show", true), ("Hide", false)]
-        .into_iter()
-        .map(|(name, on)| {
-            (
-                SharedString::from(name),
-                st.title_items.open == on,
-                change(ws, move |s: &mut Style| s.title_items.open = on),
-            )
-        })
-        .collect();
-    col.child(well_row(
-        "More (⋯)",
-        "Everything else lives here, so it is always in one of the two.",
-        segmented(more, st),
+    if !st.lookup {
+        return col.into_any_element();
+    }
+    col = col.child(well_row(
+        "Show Wikipedia and Wiktionary inside Kitab",
+        "A card beside the page, without opening the browser. Kitab asks Wikipedia or Wiktionary for the selected text when you choose it. Off: they open in the browser like the others.",
+        switch(
+            "lookup-in-kitab",
+            st.lookup_in_kitab,
+            st,
+            change(ws, |s: &mut Style| s.lookup_in_kitab = !s.lookup_in_kitab),
+        ),
         st,
-    ))
-    .child(well_row(
-        "Open file…",
-        "A folder button in the title bar, beside More. Ctrl+O works either way.",
-        div()
-            .id("toolbar-open")
-            .child(segmented(open, st))
-            .into_any_element(),
+    ));
+    for (ix, site) in Site::ALL.into_iter().enumerate() {
+        let on = st.lookup_sites.iter().any(|id| id == site.id());
+        col = col.child(logo_row(
+            site.logo(),
+            site.label(),
+            switch(
+                ("lookup-site", ix),
+                on,
+                st,
+                change(ws, move |s: &mut Style| {
+                    let sites = std::sync::Arc::make_mut(&mut s.lookup_sites);
+                    if sites.iter().any(|id| id == site.id()) {
+                        sites.retain(|id| id != site.id());
+                    } else {
+                        sites.push(site.id().to_string());
+                    }
+                }),
+            ),
+            st,
+        ));
+    }
+    let ws2 = ws.clone();
+    let picker = crate::kbd::stop_solid(div().id("lookup-lang"), st)
+        .h(st.px(|m| m.control_height))
+        .max_w(px(260.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(st.px(|m| m.control_radius))
+        .bg(st.c(|c| c.raised))
+        .shadow(st.well())
+        .border_1()
+        .border_color(st.c(|c| c.line))
+        .cursor_pointer()
+        .text_size(st.px(|m| m.ui_text))
+        .text_color(st.c(|c| c.text))
+        .hover(|d| d.bg(st.raised_hover()))
+        .child(
+            div()
+                .truncate()
+                .child(crate::lookup::language_label(&st.lookup_lang)),
+        )
+        .child(
+            svg()
+                .path(icon("chevron-down"))
+                .size(px(12.0))
+                .flex_none()
+                .text_color(st.c(|c| c.muted)),
+        )
+        .on_click(move |e: &gpui::ClickEvent, window, cx| {
+            let at = e.position();
+            let _ = ws2.update(cx, |ws, cx| ws.lookup_language_menu(at, window, cx));
+        })
+        .into_any_element();
+    col.child(well_row(
+        "Language",
+        "Wikipedia and Wiktionary in this language, and translations into it.",
+        picker,
         st,
     ))
     .into_any_element()
@@ -1451,7 +1381,71 @@ fn code_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         st.code_font.clone()
     };
     let ws = ws.clone();
-    let pick = crate::kbd::stop_solid(div().id("code-font"), st)
+    let pick = font_button(
+        "code-font",
+        name,
+        st.code_font(),
+        st,
+        move |at, window, cx| {
+            let _ = ws.update(cx, |ws, cx| ws.code_font_menu(at, window, cx));
+        },
+    );
+    well_row("Font", "", pick, st)
+}
+
+/// The font text and data files are edited in: the code font until chosen.
+fn text_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
+    let name = if st.text_font.trim().is_empty() {
+        format!("Same as code ({})", st.code_font())
+    } else {
+        st.text_font.clone()
+    };
+    let ws = ws.clone();
+    let pick = font_button(
+        "text-font",
+        name,
+        st.text_font(),
+        st,
+        move |at, window, cx| {
+            let _ = ws.update(cx, |ws, cx| ws.text_font_menu(at, window, cx));
+        },
+    );
+    well_row("Font", "", pick, st)
+}
+
+/// Markdown typeface › Other font: any font on the computer. Shown in that
+/// font once chosen; "Choose a font" before.
+fn md_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
+    let own = st.md_font.trim();
+    let (name, family) = if own.is_empty() {
+        (
+            "Choose a font".to_string(),
+            crate::settings::MdFace::System.family().into(),
+        )
+    } else {
+        (own.to_string(), SharedString::from(own.to_string()))
+    };
+    let ws = ws.clone();
+    let pick = font_button("md-font", name, family, st, move |at, window, cx| {
+        let _ = ws.update(cx, |ws, cx| ws.md_font_menu(at, window, cx));
+    });
+    let on = if st.md_custom && !own.is_empty() {
+        "In use"
+    } else {
+        ""
+    };
+    well_row("Other font", on, pick, st)
+}
+
+/// A button showing a font's name in that font, opening a list of fonts.
+fn font_button(
+    id: &'static str,
+    name: String,
+    family: SharedString,
+    st: &Style,
+    open: impl Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    crate::kbd::stop_solid(div().id(id), st)
         .h(st.px(|m| m.control_height))
         .max_w(px(300.0))
         .px(px(12.0))
@@ -1467,7 +1461,7 @@ fn code_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         .text_size(st.px(|m| m.ui_text))
         .text_color(st.c(|c| c.text))
         .hover(|d| d.bg(st.raised_hover()))
-        .child(div().truncate().font_family(st.code_font()).child(name))
+        .child(div().truncate().font_family(family).child(name))
         .child(
             svg()
                 .path(icon("chevron-down"))
@@ -1475,11 +1469,8 @@ fn code_font_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
                 .flex_none()
                 .text_color(st.c(|c| c.muted)),
         )
-        .on_click(move |e: &gpui::ClickEvent, window, cx| {
-            let at = e.position();
-            let _ = ws.update(cx, |ws, cx| ws.code_font_menu(at, window, cx));
-        });
-    well_row("Font", "", pick.into_any_element(), st)
+        .on_click(move |e: &gpui::ClickEvent, window, cx| open(e.position(), window, cx))
+        .into_any_element()
 }
 
 /// "Match the system": a switch, and (when on) which light and which dark
@@ -1583,7 +1574,8 @@ fn group(title: &str, note: Option<&str>, content: impl IntoElement, st: &Style)
                 .mt(px(-4.0))
                 .text_size(px(12.0))
                 .text_color(st.c(|c| c.muted))
-                .child(crate::i18n::tr_any(n).to_string())
+                // Shortcuts as the Mac writes them there (Cmd+G).
+                .child(crate::shortcuts::for_os(crate::i18n::tr_any(n)).into_owned())
         }))
         .child(content)
         .into_any_element()
@@ -1667,6 +1659,32 @@ fn well_row(title: &str, body: &str, control: AnyElement, st: &Style) -> AnyElem
     icon_row(None, title, body, control, st)
 }
 
+/// A well row with a site's logo before its title (Look up).
+fn logo_row(l: crate::menu::Logo, title: &str, control: AnyElement, st: &Style) -> AnyElement {
+    div()
+        .relative()
+        .children(found_marker(title, 0.0, 12.0, st))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(12.0))
+        .bg(st.c(|c| c.panel))
+        .shadow(st.well())
+        .child(crate::menu::logo(l, 18.0, st))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(st.px(|m| m.ui_text))
+                .text_color(st.c(|c| c.text))
+                .child(title.to_string()),
+        )
+        .child(control)
+        .into_any_element()
+}
+
 /// A well row with a muted 18 px icon before its title.
 fn icon_row(
     name: Option<&str>,
@@ -1713,7 +1731,7 @@ fn icon_row(
                         div()
                             .text_size(px(12.0))
                             .text_color(st.c(|c| c.muted))
-                            .child(body.to_string()),
+                            .child(crate::shortcuts::for_os(body).into_owned()),
                     )
                 }),
         )
@@ -1902,6 +1920,17 @@ fn home_section(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
                         st.home_progress,
                         st,
                         change(ws, |s: &mut Style| s.home_progress = !s.home_progress),
+                    ),
+                    st,
+                ))
+                .child(well_row(
+                    "Show file names",
+                    "Name each book by its file name instead of the title inside it, in Covers and List.",
+                    switch(
+                        "home-file-names",
+                        st.home_file_names,
+                        st,
+                        change(ws, |s: &mut Style| s.home_file_names = !s.home_file_names),
                     ),
                     st,
                 )),
@@ -2270,7 +2299,7 @@ fn read_aloud_rows(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         .into_any_element()
 }
 
-fn switch(id: &'static str, on: bool, st: &Style, on_click: Click) -> AnyElement {
+fn switch(id: impl Into<gpui::ElementId>, on: bool, st: &Style, on_click: Click) -> AnyElement {
     crate::kbd::stop_solid(div().id(id), st)
         .w(px(36.0))
         .h(px(20.0))

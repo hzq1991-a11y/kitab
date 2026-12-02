@@ -46,16 +46,22 @@ pub struct Style {
     pub dock_hidden: bool,
     /// The file info chip is folded to its "i" button.
     pub file_info_folded: bool,
-    /// The quick dock's buttons.
-    pub dock_items: crate::settings::DockItems,
+    /// The title bar's and the dock's buttons, in order.
+    pub toolbar: crate::toolbar::Toolbar,
+    pub toolbar_tip_seen: bool,
+    /// Right-click tools in the file manager (None: Kitab's default).
+    pub context_menu: Option<bool>,
     pub status_items: crate::settings::StatusItems,
-    pub title_items: crate::settings::TitleItems,
     /// The scroll bar on the right of the pages.
     pub scroll_bar: bool,
+    /// It shows only while the pages move, then fades out.
+    pub scroll_bar_fade: bool,
     pub smooth_scroll: bool,
     pub scroll_60hz: bool,
     /// The open-tab count in the title bar.
     pub tab_count: bool,
+    /// Arrows either side of the overflowing tab strip.
+    pub tab_arrows: bool,
     pub menu_bar: bool,
     pub read_aloud: crate::settings::ReadAloud,
     /// Home's layout (Settings › Home).
@@ -65,10 +71,26 @@ pub struct Style {
     pub home_continue: bool,
     /// Reading progress bars on Home (Settings › Home).
     pub home_progress: bool,
+    /// Cards show file names, not titles (Settings › Home).
+    pub home_file_names: bool,
+    /// Each shelf's order; shared, so copying the style doesn't copy it.
+    pub shelf_sort: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     /// Interface size in percent (Settings › Appearance).
     pub ui_scale: u16,
     pub toast_at: crate::settings::ToastAt,
     pub md_face: crate::settings::MdFace,
+    pub md_font: String,
+    pub md_custom: bool,
+    /// Settings › Reading › Private reading.
+    pub private: bool,
+    /// Settings › Reading › Link previews.
+    pub link_preview: bool,
+    /// Settings › Reading › Look up.
+    pub lookup: bool,
+    /// Shared, so copying the style (every page, every frame) doesn't copy it.
+    pub lookup_sites: std::sync::Arc<Vec<String>>,
+    pub lookup_in_kitab: bool,
+    pub lookup_lang: String,
     /// Markdown text size in percent (Settings › Reading).
     pub md_text: u16,
     pub open_zoom: crate::settings::OpenZoom,
@@ -78,6 +100,10 @@ pub struct Style {
     pub light_theme: String,
     pub dark_theme: String,
     pub code_font: String,
+    /// The font for text and data files in the editor; empty for the code font.
+    pub text_font: String,
+    /// Their size in points.
+    pub text_size: f32,
     /// The interface's language setting ("system" or a code).
     pub language: String,
     pub comic_rtl: bool,
@@ -120,12 +146,41 @@ pub fn math_text_font() -> &'static str {
 impl Style {
     /// The font for code, the Markdown editor and keys: the one picked in
     /// Settings, else the system's monospace font.
+    /// The font text and data files are edited in: their own, else the
+    /// code font.
+    pub fn text_font(&self) -> gpui::SharedString {
+        if self.text_font.trim().is_empty() {
+            self.code_font()
+        } else {
+            self.text_font.clone().into()
+        }
+    }
+
     pub fn code_font(&self) -> gpui::SharedString {
         if self.code_font.trim().is_empty() {
             default_code_font().into()
         } else {
             self.code_font.clone().into()
         }
+    }
+
+    /// The font Markdown is read in: the user's own font when one is
+    /// chosen, else the preset. Mono is the code font, so the two match.
+    /// A font that is no longer installed falls back to the system's.
+    pub fn md_family(&self) -> gpui::SharedString {
+        use crate::settings::MdFace;
+        if self.md_custom && !self.md_font.trim().is_empty() {
+            return self.md_font.clone().into();
+        }
+        match self.md_face {
+            MdFace::Mono => self.code_font(),
+            face => face.family().into(),
+        }
+    }
+
+    /// Whether Markdown uses `face` (and not the user's own font).
+    pub fn md_face_is(&self, face: crate::settings::MdFace) -> bool {
+        self.md_face == face && !(self.md_custom && !self.md_font.trim().is_empty())
     }
 }
 
@@ -161,13 +216,16 @@ impl Style {
             file_info: s.file_info,
             dock_hidden: s.dock_hidden,
             file_info_folded: s.file_info_folded,
-            dock_items: s.dock_items,
+            toolbar: s.toolbar.clone(),
+            toolbar_tip_seen: s.toolbar_tip_seen,
+            context_menu: s.context_menu,
             status_items: s.status_items,
-            title_items: s.title_items,
             scroll_bar: s.scroll_bar,
+            scroll_bar_fade: s.scroll_bar_fade,
             smooth_scroll: s.smooth_scroll,
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
+            tab_arrows: s.tab_arrows,
             menu_bar: s.menu_bar,
             read_aloud: s.read_aloud.clone(),
             home_layout: s.home_layout,
@@ -175,9 +233,19 @@ impl Style {
             home_stats: s.home_stats,
             home_continue: s.home_continue,
             home_progress: s.home_progress,
+            home_file_names: s.home_file_names,
+            shelf_sort: std::sync::Arc::new(s.shelf_sort.clone()),
             ui_scale: s.ui_scale,
             toast_at: s.toast_at,
             md_face: s.md_face,
+            md_font: s.md_font.clone(),
+            md_custom: s.md_custom,
+            private: s.private,
+            link_preview: s.link_preview,
+            lookup: s.lookup,
+            lookup_sites: std::sync::Arc::new(s.lookup_sites.clone()),
+            lookup_in_kitab: s.lookup_in_kitab,
+            lookup_lang: s.lookup_lang.clone(),
             md_text: s.md_text,
             open_zoom: s.open_zoom,
             new_tab: s.new_tab,
@@ -186,6 +254,8 @@ impl Style {
             light_theme: s.light_theme.clone(),
             dark_theme: s.dark_theme.clone(),
             code_font: s.code_font.clone(),
+            text_font: s.text_font.clone(),
+            text_size: s.text_size,
             language: s.language.clone(),
             comic_rtl: s.comic_rtl,
             next_book: s.next_book,
@@ -203,6 +273,14 @@ impl Style {
     pub fn hover_bg(&self) -> Hsla {
         let light = self.theme.appearance == kitab_theme::Appearance::Light;
         self.ca(|c| c.text, if light { 0.06 } else { 0.08 })
+    }
+
+    /// A picked or keyboard-highlighted row or toggle: a step stronger than
+    /// [`Style::hover_bg`], so it stands apart from the row under the mouse
+    /// and reads in dark themes (the `hover` token is too close to them).
+    pub fn selected_bg(&self) -> Hsla {
+        let light = self.theme.appearance == kitab_theme::Appearance::Light;
+        self.ca(|c| c.text, if light { 0.10 } else { 0.14 })
     }
 
     /// The hover on something raised that casts a shadow: solid, so the
@@ -257,13 +335,16 @@ impl Style {
             file_info: self.file_info,
             dock_hidden: self.dock_hidden,
             file_info_folded: self.file_info_folded,
-            dock_items: self.dock_items,
+            toolbar: self.toolbar.clone(),
+            toolbar_tip_seen: self.toolbar_tip_seen,
+            context_menu: self.context_menu,
             status_items: self.status_items,
-            title_items: self.title_items,
             scroll_bar: self.scroll_bar,
+            scroll_bar_fade: self.scroll_bar_fade,
             smooth_scroll: self.smooth_scroll,
             scroll_60hz: self.scroll_60hz,
             tab_count: self.tab_count,
+            tab_arrows: self.tab_arrows,
             menu_bar: self.menu_bar,
             read_aloud: self.read_aloud.clone(),
             home_layout: self.home_layout,
@@ -271,9 +352,19 @@ impl Style {
             home_stats: self.home_stats,
             home_continue: self.home_continue,
             home_progress: self.home_progress,
+            home_file_names: self.home_file_names,
+            shelf_sort: (*self.shelf_sort).clone(),
             ui_scale: self.ui_scale,
             toast_at: self.toast_at,
             md_face: self.md_face,
+            md_font: self.md_font.clone(),
+            md_custom: self.md_custom,
+            private: self.private,
+            link_preview: self.link_preview,
+            lookup: self.lookup,
+            lookup_sites: (*self.lookup_sites).clone(),
+            lookup_in_kitab: self.lookup_in_kitab,
+            lookup_lang: self.lookup_lang.clone(),
             md_text: self.md_text,
             open_zoom: self.open_zoom,
             new_tab: self.new_tab,
@@ -282,6 +373,8 @@ impl Style {
             light_theme: self.light_theme.clone(),
             dark_theme: self.dark_theme.clone(),
             code_font: self.code_font.clone(),
+            text_font: self.text_font.clone(),
+            text_size: self.text_size,
             language: self.language.clone(),
             comic_rtl: self.comic_rtl,
             next_book: self.next_book,
@@ -399,4 +492,67 @@ pub fn hsla(c: kitab_theme::Rgba) -> Hsla {
         a: c.a,
     }
     .into()
+}
+
+impl Style {
+    /// How `kind` is ordered (GitHub #39).
+    pub fn shelf_sort(&self, kind: crate::library::ShelfKind) -> crate::library::ShelfSort {
+        kind.sort_key()
+            .and_then(|k| self.shelf_sort.get(&k))
+            .map_or_else(Default::default, |id| {
+                crate::library::ShelfSort::from_id(id)
+            })
+    }
+
+    /// A Home card's item as shown: with Settings › Home › Show file
+    /// names, its file name is the title, and a line under it that was
+    /// only the file name goes.
+    pub fn as_shown(&self, mut item: crate::library::RecentItem) -> crate::library::RecentItem {
+        if self.home_file_names
+            && let Some(name) = item.path.file_name()
+        {
+            let name = name.to_string_lossy().into_owned();
+            if item.author.as_deref() == Some(name.as_str()) {
+                item.author = None;
+            }
+            item.title = name;
+        }
+        item
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Style;
+    use crate::settings::MdFace;
+
+    fn style() -> Style {
+        Style::new(kitab_theme::builtin("dark").expect("a built-in theme"))
+    }
+
+    #[test]
+    fn markdown_reads_in_the_chosen_font_or_the_preset() {
+        let mut st = style();
+        st.md_face = MdFace::Serif;
+        assert_eq!(st.md_family(), MdFace::Serif.family());
+        assert!(st.md_face_is(MdFace::Serif));
+        // Mono is the code font, so Markdown text and code match.
+        st.md_face = MdFace::Mono;
+        st.code_font = "Fira Code".into();
+        assert_eq!(st.md_family(), "Fira Code");
+        // The user's own font wins while chosen; no preset shows as picked.
+        st.md_font = "Literata".into();
+        st.md_custom = true;
+        assert_eq!(st.md_family(), "Literata");
+        assert!(!st.md_face_is(MdFace::Mono));
+        // Turned off, the preset is back and the name is kept for later.
+        st.md_custom = false;
+        assert_eq!(st.md_family(), "Fira Code");
+        assert_eq!(st.md_font, "Literata");
+        // On with no name (hand-edited file): the preset.
+        st.md_font = "  ".into();
+        st.md_custom = true;
+        assert_eq!(st.md_family(), "Fira Code");
+        assert!(st.md_face_is(MdFace::Mono));
+    }
 }

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://kitab.example.invalid/schema.json",
+  "name": "kitab-code-needle-json",
+  "version": 3,
+  "ratio": -1.25e2,
+  "enabled": true,
+  "missing": null,
+  "tags": ["reader", "editor", "বাংলা", "中文"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": [".next/**", "dist/**"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "escaped": "a \"quoted\" { not a fold [ either"
+  },
+  "matrix": [
+    [1, 2, 3],
+    [
+      4,
+      5
+    ]
+  ]
+}

@@ -17,9 +17,12 @@ actions!(
         NextTab,
         PrevTab,
         MoveTabLeft,
+        PinTab,
         MoveTabRight,
         ShowHome,
         ReopenClosedTab,
+        // Settings › Reading › Private reading, on or off (asks first to turn on).
+        TogglePrivate,
         SelectTab1,
         SelectTab2,
         SelectTab3,
@@ -29,6 +32,11 @@ actions!(
         SelectTab7,
         SelectTab8,
         SelectLastTab,
+        // Del, twice: the file to the Recycle Bin / Trash, and on to the
+        // next one in its folder (GitHub #17).
+        MoveToTrash,
+        // The same from the command palette and File menu, asked in a dialog.
+        MoveToTrashAsk,
         // Navigate
         NextPage,
         PrevPage,
@@ -72,6 +80,9 @@ actions!(
         ClearSelection,
         // Markdown
         ToggleEdit,
+        SelectAll,
+        Cut,
+        Paste,
         // Find
         Find,
         FindNext,
@@ -116,6 +127,8 @@ actions!(
         // The document's content as Markdown (pictures beside it) or text.
         ExportMarkdown,
         ExportText,
+        // A Markdown document as a PDF (laid out on A4 as for printing).
+        SaveAsPdf,
         ToggleSplit,
         CloseOverlay,
         // Keyboard focus: the next or previous button or control
@@ -206,6 +219,7 @@ pub fn bind_default_keys(cx: &mut App) {
         key("ctrl-y", MarkupRedo, r),
         key("ctrl-shift-z", MarkupRedo, r),
         key("ctrl-s", SaveMarks, r),
+        key("delete", MoveToTrash, r),
         key("right", PageRight, r),
         key("left", PageLeft, r),
         key("n", NextPage, r),
@@ -229,6 +243,11 @@ pub fn bind_default_keys(cx: &mut App) {
         key("ctrl-e", ToggleEdit, r),
         // Select and copy
         key("ctrl-c", Copy, r),
+        // Select all in any document; cut and paste reach the editor even
+        // when the toolbar or the page had the focus.
+        key("ctrl-a", SelectAll, r),
+        key("ctrl-x", Cut, r),
+        key("ctrl-v", Paste, r),
         key("escape", ClearSelection, r),
         // Find
         key("ctrl-f", Find, r),
@@ -319,6 +338,8 @@ pub fn bind_default_keys(cx: &mut App) {
         [
             "space",
             "backspace",
+            // Typing, Del deletes a letter, not the file.
+            "delete",
             "enter",
             "escape",
             "left",
@@ -334,6 +355,9 @@ pub fn bind_default_keys(cx: &mut App) {
             "ctrl-shift-d",
             "ctrl-c",
             "ctrl-f",
+            "ctrl-a",
+            "ctrl-x",
+            "ctrl-v",
         ]
         .map(String::from),
     );

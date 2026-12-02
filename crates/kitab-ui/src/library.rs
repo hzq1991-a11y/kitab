@@ -65,12 +65,110 @@ pub enum ShelfKind {
     Collection(i64),
 }
 
+/// How a shelf is ordered (GitHub #39). Recent is always most recent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShelfSort {
+    /// Most recently opened first.
+    #[default]
+    Opened,
+    Title,
+    FileName,
+    /// Most recently added to the library first.
+    Added,
+    /// Most recently changed on disk first.
+    Modified,
+}
+
+impl ShelfSort {
+    pub const ALL: [ShelfSort; 5] = [
+        Self::Opened,
+        Self::Title,
+        Self::FileName,
+        Self::Added,
+        Self::Modified,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Opened => "Recently opened",
+            Self::Title => "Title",
+            Self::FileName => "File name",
+            Self::Added => "Recently added",
+            Self::Modified => "Recently changed",
+        }
+    }
+
+    /// Its name in settings.json.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Title => "title",
+            Self::FileName => "file-name",
+            Self::Added => "added",
+            Self::Modified => "modified",
+        }
+    }
+
+    /// From settings.json; an unknown name (a newer Kitab's) is the default.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.id() == id)
+            .unwrap_or_default()
+    }
+}
+
+impl ShelfKind {
+    /// Its key in settings.json's `shelf_sort`; `None` for Recent, which
+    /// has no sort.
+    pub fn sort_key(self) -> Option<String> {
+        Some(match self {
+            Self::Recent => return None,
+            Self::All => "all".into(),
+            Self::Favourites => "favourites".into(),
+            Self::InProgress => "in-progress".into(),
+            Self::Finished => "finished".into(),
+            Self::Collection(id) => format!("collection-{id}"),
+        })
+    }
+}
+
 /// A collection and how many documents it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionInfo {
     pub id: i64,
     pub name: String,
     pub count: u32,
+    /// It follows a folder (GitHub #38): a link on its chip.
+    pub synced: bool,
+}
+
+/// What syncing the collections that follow folders did (GitHub #38).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// How many collections follow a folder.
+    pub collections: usize,
+    /// Documents that joined a collection.
+    pub added: usize,
+    /// Documents whose files are gone that left a collection.
+    pub removed: usize,
+    /// Folders that couldn't be seen (a drive or share not connected):
+    /// their collections were left as they were.
+    pub offline: Vec<PathBuf>,
+}
+
+/// A backup checked and waiting for the next start (GitHub #40).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreInfo {
+    /// When the backup was made, Unix milliseconds.
+    pub created_ms: i64,
+    /// The Kitab that made it.
+    pub version: String,
+    /// How many documents its library holds.
+    pub documents: usize,
+    /// It came from another home folder; paths under that one now point
+    /// under this one.
+    pub moved_home: bool,
 }
 
 /// A tab to restore at start-up.
@@ -78,6 +176,8 @@ pub struct CollectionInfo {
 pub struct SessionTab {
     pub path: PathBuf,
     pub active: bool,
+    /// Pinned: kept at the front of the strip, always in view.
+    pub pinned: bool,
 }
 
 pub trait Library: Send + Sync + 'static {
@@ -190,8 +290,8 @@ pub trait Library: Send + Sync + 'static {
     /// `missing` is what the library last knew: the files aren't looked at
     /// here (thousands of them, maybe on a slow drive), so a shelf shows at
     /// once; [`missing_paths`] checks them after.
-    fn shelf(&self, kind: ShelfKind) -> Vec<RecentItem> {
-        let _ = kind;
+    fn shelf(&self, kind: ShelfKind, sort: ShelfSort) -> Vec<RecentItem> {
+        let _ = (kind, sort);
         Vec::new()
     }
     fn collections(&self) -> Vec<CollectionInfo> {
@@ -253,11 +353,246 @@ pub trait Library: Send + Sync + 'static {
         0
     }
     /// Put every document in `dir` (and its subfolders) in collection `id`,
-    /// adding the ones the library doesn't know yet (GitHub #10). The
-    /// folder isn't watched. Returns how many documents the folder held.
+    /// adding the ones the library doesn't know yet (GitHub #10), and have
+    /// the collection follow the folder from now on (GitHub #38). Returns
+    /// how many documents the folder held.
     fn collect_folder(&self, dir: &Path, id: i64) -> usize {
         let _ = (dir, id);
         0
+    }
+    /// Bring every collection that follows a folder in step with it: new
+    /// files join, files that are gone leave the collection (not the
+    /// library). A folder that can't be seen is left alone.
+    fn sync_collections(&self) -> SyncReport {
+        SyncReport::default()
+    }
+    /// The folders collection `id` follows.
+    fn collection_folders(&self, id: i64) -> Vec<PathBuf> {
+        let _ = id;
+        Vec::new()
+    }
+    /// Stop collection `id` following its folders; its documents stay.
+    fn unfollow_folders(&self, id: i64) {
+        let _ = id;
+    }
+    /// Settings › Advanced › Back up (GitHub #40): Kitab's settings and
+    /// library in one file at `to`. The error is in words for the user.
+    fn back_up(&self, to: &Path) -> Result<(), String> {
+        let _ = to;
+        Err("There's no library to back up.".into())
+    }
+    /// Settings › Advanced › Restore: check the backup at `from` and get it
+    /// ready; it replaces the current data the next time Kitab starts.
+    fn stage_restore(&self, from: &Path) -> Result<RestoreInfo, String> {
+        let _ = from;
+        Err("Kitab can't restore a backup here.".into())
+    }
+    /// Drop a restore that was got ready but hasn't happened yet.
+    fn cancel_restore(&self) {}
+    /// A missing file was found at `to` (Locate…), so the folder it was in
+    /// may have moved: the old folder, the new one and how many other
+    /// missing documents of the old one are now in the new one. `None`
+    /// when there are none.
+    fn moved_with(&self, from: &Path, to: &Path) -> Option<(PathBuf, PathBuf, usize)> {
+        let _ = (from, to);
+        None
+    }
+    /// Point the documents of folder `old` whose files are now under `new`
+    /// there (and the watched folders and the collections' folders).
+    /// Returns how many moved.
+    fn move_folder(&self, old: &Path, new: &Path) -> usize {
+        let _ = (old, new);
+        0
+    }
+}
+
+/// Settings › Reading › Private reading: while it's on, Kitab writes no
+/// history. Read by [`Private`] on every call, so turning it on or off
+/// applies at once, without reopening anything.
+static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_private(on: bool) {
+    PRIVATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn private() -> bool {
+    PRIVATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The library as the window sees it: every call goes to the real one,
+/// except, during Private reading, the ones that would remember what was
+/// read: opening (Recent, the library), reading positions, the tabs,
+/// reading time, the search index, and new bookmarks and marks (those stay
+/// on screen until the file closes). What's already there still shows, and
+/// anything the user removes is removed.
+pub struct Private(pub std::sync::Arc<dyn Library>);
+
+impl Library for Private {
+    fn opened(&self, path: &Path, info: &DocInfo) -> Option<ReadingState> {
+        if private() {
+            return None;
+        }
+        self.0.opened(path, info)
+    }
+    fn save_state(&self, path: &Path, state: ReadingState) {
+        if !private() {
+            self.0.save_state(path, state);
+        }
+    }
+    fn recent(&self, limit: usize) -> Vec<RecentItem> {
+        self.0.recent(limit)
+    }
+    fn save_session(&self, tabs: Vec<SessionTab>) {
+        if !private() {
+            self.0.save_session(tabs);
+        }
+    }
+    fn end_session(&self) {
+        self.0.end_session();
+    }
+    fn library_size(&self) -> usize {
+        self.0.library_size()
+    }
+    fn problem(&self) -> Option<String> {
+        self.0.problem()
+    }
+    fn save_on_quit(&self, states: Vec<(PathBuf, ReadingState)>, tabs: Option<Vec<SessionTab>>) {
+        if !private() {
+            self.0.save_on_quit(states, tabs);
+        }
+    }
+    fn last_session(&self) -> Vec<SessionTab> {
+        self.0.last_session()
+    }
+    fn marks(&self, path: &Path) -> Vec<(i64, kitab_core::Mark)> {
+        self.0.marks(path)
+    }
+    fn add_mark(&self, path: &Path, mark: kitab_core::Mark) -> Option<i64> {
+        if private() {
+            return None;
+        }
+        self.0.add_mark(path, mark)
+    }
+    fn delete_mark(&self, id: i64) {
+        self.0.delete_mark(id);
+    }
+    fn clear_marks(&self, path: &Path) {
+        self.0.clear_marks(path);
+    }
+    fn bookmarks(&self, path: &Path) -> Vec<(i64, u32, String)> {
+        self.0.bookmarks(path)
+    }
+    fn add_bookmark(&self, path: &Path, page: u32, title: &str) -> Option<i64> {
+        if private() {
+            return None;
+        }
+        self.0.add_bookmark(path, page, title)
+    }
+    fn remove_bookmark(&self, id: i64) {
+        self.0.remove_bookmark(id);
+    }
+    fn clear_history(&self) -> bool {
+        self.0.clear_history()
+    }
+    fn optimize(&self) -> Option<(u64, u64)> {
+        self.0.optimize()
+    }
+    fn size_bytes(&self) -> Option<u64> {
+        self.0.size_bytes()
+    }
+    fn needs_text(&self, path: &Path, mtime: i64) -> bool {
+        !private() && self.0.needs_text(path, mtime)
+    }
+    fn index_text(&self, path: &Path, mtime: i64, pages: Vec<String>) {
+        if !private() {
+            self.0.index_text(path, mtime, pages);
+        }
+    }
+    fn search(&self, query: &str, limit: usize) -> Vec<LibraryHit> {
+        self.0.search(query, limit)
+    }
+    fn add_reading(&self, path: &Path, day: &str, seconds: i64) {
+        if !private() {
+            self.0.add_reading(path, day, seconds);
+        }
+    }
+    fn reading_stats(&self, today: &str) -> Option<StatsView> {
+        self.0.reading_stats(today)
+    }
+    fn cover(&self, path: &Path, size: u32) -> Option<Vec<u8>> {
+        self.0.cover(path, size)
+    }
+    fn shelf(&self, kind: ShelfKind, sort: ShelfSort) -> Vec<RecentItem> {
+        self.0.shelf(kind, sort)
+    }
+    fn collections(&self) -> Vec<CollectionInfo> {
+        self.0.collections()
+    }
+    fn create_collection(&self, name: &str) -> Option<i64> {
+        self.0.create_collection(name)
+    }
+    fn rename_collection(&self, id: i64, name: &str) {
+        self.0.rename_collection(id, name);
+    }
+    fn delete_collection(&self, id: i64) {
+        self.0.delete_collection(id);
+    }
+    fn set_in_collection(&self, id: i64, path: &Path, inside: bool) {
+        self.0.set_in_collection(id, path, inside);
+    }
+    fn forget(&self, path: &Path) -> bool {
+        self.0.forget(path)
+    }
+    fn relocate(&self, from: &Path, to: &Path) -> bool {
+        self.0.relocate(from, to)
+    }
+    fn doc_flags(&self, path: &Path) -> Option<(bool, Vec<i64>)> {
+        self.0.doc_flags(path)
+    }
+    fn set_favourite(&self, path: &Path, favourite: bool) {
+        self.0.set_favourite(path, favourite);
+    }
+    fn set_finished(&self, path: &Path, finished: bool) {
+        self.0.set_finished(path, finished);
+    }
+    fn watched_folders(&self) -> Vec<PathBuf> {
+        self.0.watched_folders()
+    }
+    fn watch_folder(&self, path: &Path) {
+        self.0.watch_folder(path);
+    }
+    fn unwatch_folder(&self, path: &Path) -> usize {
+        self.0.unwatch_folder(path)
+    }
+    fn scan_watched(&self) -> u32 {
+        self.0.scan_watched()
+    }
+    fn sync_collections(&self) -> SyncReport {
+        self.0.sync_collections()
+    }
+    fn back_up(&self, to: &Path) -> Result<(), String> {
+        self.0.back_up(to)
+    }
+    fn stage_restore(&self, from: &Path) -> Result<RestoreInfo, String> {
+        self.0.stage_restore(from)
+    }
+    fn cancel_restore(&self) {
+        self.0.cancel_restore();
+    }
+    fn moved_with(&self, from: &Path, to: &Path) -> Option<(PathBuf, PathBuf, usize)> {
+        self.0.moved_with(from, to)
+    }
+    fn move_folder(&self, old: &Path, new: &Path) -> usize {
+        self.0.move_folder(old, new)
+    }
+    fn collection_folders(&self, id: i64) -> Vec<PathBuf> {
+        self.0.collection_folders(id)
+    }
+    fn unfollow_folders(&self, id: i64) {
+        self.0.unfollow_folders(id);
+    }
+    fn collect_folder(&self, dir: &Path, id: i64) -> usize {
+        self.0.collect_folder(dir, id)
     }
 }
 

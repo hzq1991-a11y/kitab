@@ -245,9 +245,15 @@ impl Workspace {
                     div()
                         .text_size(st.px(|m| m.ui_text))
                         .text_color(st.c(|c| c.faint))
-                        .child(format!(
-                            "Nothing found in {indexed} documents. Kitab searches the documents you've opened, a few seconds after each opens."
-                        )),
+                        .child(if st.private {
+                            format!(
+                                "Nothing found in {indexed} documents. Private reading is on, so documents you open now aren't added."
+                            )
+                        } else {
+                            format!(
+                                "Nothing found in {indexed} documents. Kitab searches the documents you've opened, a few seconds after each opens."
+                            )
+                        }),
                 )
             }
             Some(hits) => {

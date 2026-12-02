@@ -335,3 +335,57 @@ fn html_alignment_follows_the_blocks() {
     // The heading inside stays in the outline, as it was.
     assert_eq!(doc.outline.len(), 1);
 }
+
+/// MDX reads as its Markdown: frontmatter, headings and the Markdown inside
+/// components show; imports, exports and comments don't; a component with
+/// no inside shows as its name in code; fenced code stays as written.
+#[test]
+fn mdx_reads_as_its_markdown() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mdx/01-components.mdx");
+    let src = std::fs::read_to_string(p).expect("mdx fixture");
+    let doc = crate::Syntax::Mdx.parse(&src);
+    assert_eq!(doc.title.as_deref(), Some("MDX fixture"));
+    let text = all_text(&doc);
+    for want in [
+        "kitab-mdx-needle-badge",
+        "kitab-mdx-needle-callout",
+        "kitab-mdx-needle-details",
+        "<Chart />",
+        "Tab Heading",
+    ] {
+        assert!(text.contains(want), "missing {want}: {text}");
+    }
+    for gone in [
+        "kitab-mdx-hidden",
+        "@theme/Tabs",
+        "draft: false",
+        "<Callout",
+    ] {
+        assert!(!text.contains(gone), "{gone} shows: {text}");
+    }
+    // The fence keeps its import and tag as code.
+    assert!(
+        doc.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Code { text, .. } if text.contains("import X from 'x'")))
+    );
+    assert_eq!(
+        doc.outline
+            .iter()
+            .map(|h| h.text.as_str())
+            .collect::<Vec<_>>(),
+        ["MDX Fixture", "Tab Heading"]
+    );
+    // Lines stay put: the heading's line is its line in the file.
+    let line = src
+        .lines()
+        .position(|l| l == "# MDX Fixture")
+        .expect("heading");
+    let at = doc.outline[0].block;
+    assert_eq!(doc.block_lines[at], line);
+    assert_eq!(
+        crate::Syntax::from_path(std::path::Path::new("Doc.MDX")),
+        crate::Syntax::Mdx
+    );
+}

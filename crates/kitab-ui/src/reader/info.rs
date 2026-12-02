@@ -81,6 +81,8 @@ fn format_label(f: Format) -> &'static str {
         Format::Image => "Image",
         Format::Txt => "Text",
         Format::Markdown => "Markdown",
+        Format::AsciiDoc => "AsciiDoc",
+        Format::Code => "Text",
     }
 }
 
@@ -111,15 +113,49 @@ impl Reader {
             return Vec::new();
         };
         let mut parts = Vec::new();
+        // A data or text file in the editor: its language, then its size and
+        // lines as they are now (no words or reading time for JSON or a log).
+        let code = self
+            .md
+            .as_ref()
+            .and_then(|m| m.edit.as_ref())
+            .and_then(|e| e.lang.map(|l| (l, e.buf.line_count())));
         if items.format {
-            parts.push(format_label(info.format).to_string());
+            parts.push(match code {
+                Some((lang, _)) => super::kinds::file_kind(&self.path)
+                    .map_or(lang.label(), |k| k.label)
+                    .to_string(),
+                // MDX reads as Markdown but is named as itself.
+                None if self
+                    .path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mdx")) =>
+                {
+                    "MDX".to_string()
+                }
+                None => format_label(info.format).to_string(),
+            });
         }
         if items.size
             && let Some(bytes) = self.file_size
         {
             parts.push(human_size(bytes));
         }
-        if let Some(md) = self.md.as_ref() {
+        if let Some((lang, lines)) = code {
+            if items.pages {
+                parts.push(plural(lines, "line", "lines"));
+            }
+            if lang == kitab_md::code::Lang::Plain
+                && let Some(md) = self.md.as_ref()
+                && items.words
+            {
+                parts.push(plural(
+                    md.source.split_whitespace().count(),
+                    "word",
+                    "words",
+                ));
+            }
+        } else if let Some(md) = self.md.as_ref() {
             let words = md.source.split_whitespace().count();
             if items.pages {
                 parts.push(plural(md.source.lines().count(), "line", "lines"));
@@ -159,8 +195,22 @@ impl Reader {
     pub(super) fn status_right(&self, items: StatusItems, st: &Style) -> Vec<String> {
         let mut parts = Vec::new();
         let count = self.page_count().max(1);
+        // A data or text file: where the caret is, not a percentage.
+        let caret = self
+            .md
+            .as_ref()
+            .and_then(|m| m.edit.as_ref())
+            .filter(|e| e.lang.is_some())
+            .map(|e| {
+                let line = e.buf.line_of(e.buf.head);
+                let start = e.buf.line_range(line).start;
+                let col = e.buf.text()[start..e.buf.head].chars().count();
+                (line + 1, col + 1)
+            });
         if items.position {
-            if self.md.is_some() {
+            if let Some((line, col)) = caret {
+                parts.push(format!("Ln {line}, Col {col}"));
+            } else if self.md.is_some() {
                 let at = self.current_page();
                 let percent = if count > 1 {
                     (at as f32 / (count - 1) as f32 * 100.0).round() as u32

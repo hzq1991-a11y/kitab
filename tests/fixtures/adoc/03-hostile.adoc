@@ -1,0 +1,42 @@
+= Hostile Input
+
+Links that must not work: link:javascript:alert(1)[click me],
+link:data:text/html;base64,PHNjcmlwdD4=[data link] and
+link:file:///etc/passwd[a file URL]. A remote image:
+image:https://tracker.example.invalid/pixel.png[pixel].
+
+++++
+<script>alert("passthrough")</script>
+<style>body { display: none }</style>
+<iframe src="https://evil.example.invalid"></iframe>
+<p align="center"><b>Allowed bold</b> <img src="javascript:alert(2)" alt="bad img"></p>
+<div style="position:fixed;inset:0">overlay</div>
+++++
+
+pass:[<script>alert(3)</script>kept text]
+
+Unclosed bold *never ends and unclosed `code and _italic.
+
+////
+Comment block: kitab-adoc-needle-in-comment
+////
+
+[source,html]
+----
+<script>alert("in code is fine, it is text")</script>
+----
+
+include::/etc/passwd[]
+
+====
+=====
+======
+=======
+deep
+=======
+======
+=====
+====
+
+....
+An unclosed literal block runs to the end.

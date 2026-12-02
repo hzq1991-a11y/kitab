@@ -29,8 +29,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod arrange_ui;
+mod combine;
 mod home_ui;
 mod library_ui;
+mod lookup_card;
 mod menu_bar;
 mod next_book;
 pub(crate) use menu_bar::init_native as init_native_menu;
@@ -45,8 +48,9 @@ mod side_search;
 mod sign_ui;
 mod signatures_ui;
 mod system;
-mod title_actions;
+pub(crate) mod title_actions;
 mod tools_ui;
+mod trash_file;
 pub use system::VERSION;
 use tools_ui::ToolsState;
 
@@ -66,6 +70,9 @@ impl gpui::Global for SettingsSink {}
 
 /// Closed tabs remembered for Ctrl+Shift+T.
 const CLOSED_MAX: usize = 20;
+
+/// Line height of a Marks panel row's text, in pixels.
+const MARK_TEXT_LINE: f32 = 17.0;
 /// How long after it opens a tab may still slide in: its slide takes
 /// [`motion::BASE`] from its first frame, with room for a slow first frame.
 const TAB_FRESH: std::time::Duration = std::time::Duration::from_millis(600);
@@ -73,6 +80,8 @@ const TAB_FRESH: std::time::Duration = std::time::Duration::from_millis(600);
 pub struct Workspace {
     /// The next book offered at the end of one (`next_book.rs`).
     next_book: Option<next_book::Offer>,
+    /// Del pressed once on a book: pressed again, it goes to the trash (`trash_file.rs`).
+    trash_armed: Option<trash_file::Armed>,
     /// The menu bar's menu that is open (see `menu_bar.rs`).
     bar_open: Option<usize>,
     /// Where the menu bar's titles are on screen, from the last frame.
@@ -93,6 +102,8 @@ pub struct Workspace {
     /// The open menu (⋯ or a right click), and one fading out.
     menu: Option<OpenMenu>,
     menu_closing: Option<OpenMenu>,
+    /// Look up's Wikipedia or Wiktionary card, and what it has fetched.
+    card: lookup_card::Card,
     menu_serial: u64,
     /// The Settings modal, and one fading out.
     settings: Option<Section>,
@@ -132,6 +143,13 @@ pub struct Workspace {
     toc_key: Option<TocKey>,
     /// The document the contents list is for, set as the sidebar draws.
     toc_reader: Option<Entity<Reader>>,
+    /// The page each row of the contents list last built points at: which
+    /// entry is ringed is worked out from these, so scrolling within a
+    /// section reuses the list instead of building it again per page.
+    toc_pages: Vec<Option<u32>>,
+    /// The contents list's rows, built when it changes, drawn as they
+    /// scroll into view.
+    toc_data: Option<Rc<TocData>>,
     /// Bumped when a section is folded or unfolded.
     toc_folds: u64,
     /// The search field over Contents and Bookmarks.
@@ -170,8 +188,14 @@ pub struct Workspace {
     /// How many tabs there were last frame: the strip's measured width is
     /// for that many.
     tab_n: usize,
+    /// Tabs pinned to the front of the strip: always the first this many
+    /// (`MAX_PINNED` at most), drawn before the strip's scrolling part.
+    pinned_n: usize,
     /// The strip's lined-up scroll offset, held for up to this many frames.
     tab_snap: Option<(f32, u32)>,
+    /// The strip gliding sideways (its arrows, the wheel over it): where to
+    /// and when it last moved.
+    tab_glide: Option<(f32, Option<std::time::Instant>)>,
     /// Minimal mode: the pointer is at the top edge, so the window buttons show.
     peek: bool,
     /// What the sidebar shows for the document: contents or marks.
@@ -226,6 +250,8 @@ pub struct Workspace {
     md_print: Option<print_ui::MdPrint>,
     /// Settings' search field while Settings is open.
     settings_search: Option<(Entity<crate::text_field::TextField>, Subscription)>,
+    /// The toolbar button picked in Settings › Appearance › Toolbar.
+    pub(crate) toolbar_sel: Option<crate::toolbar::Tool>,
     /// Debounces saving the window's place while it moves.
     place_serial: u64,
     /// The password sheet, when open.
@@ -235,6 +261,8 @@ pub struct Workspace {
     sign: sign_ui::SignState,
     /// Page tools…, when open.
     page_tools: Option<page_tools_ui::PageToolsSheet>,
+    /// Arrange pages: the page grid.
+    arrange: Option<arrange_ui::ArrangeSheet>,
     page_tools_serial: u64,
     /// Home's library search and reading stats.
     lib: library_ui::LibraryState,
@@ -285,6 +313,7 @@ impl Workspace {
             subs: Vec::new(),
             menu: None,
             menu_closing: None,
+            card: Default::default(),
             menu_serial: 0,
             settings: None,
             settings_closing: None,
@@ -294,6 +323,7 @@ impl Workspace {
             ui_trace: std::env::var_os("KITAB_TRACE_UI")
                 .map(|_| std::cell::Cell::new(std::time::Instant::now())),
             next_book: None,
+            trash_armed: None,
             bar_open: None,
             bar_bounds: Rc::default(),
             alt_down: false,
@@ -310,6 +340,8 @@ impl Workspace {
             toc_view: None,
             toc_key: None,
             toc_reader: None,
+            toc_pages: Vec::new(),
+            toc_data: None,
             toc_folds: 0,
             side_search: side_search::SideSearch::new(cx),
             panics_in_row: 0,
@@ -332,7 +364,9 @@ impl Workspace {
             left_tab: None,
             tab_w: 0.0,
             tab_n: 0,
+            pinned_n: 0,
             tab_snap: None,
+            tab_glide: None,
             peek: false,
             system: SystemInfo::default(),
             palette: None,
@@ -357,11 +391,13 @@ impl Workspace {
             print_no_portal: false,
             md_print: None,
             settings_search: None,
+            toolbar_sel: None,
             place_serial: 0,
             password: None,
             password_serial: 0,
             sign: Default::default(),
             page_tools: None,
+            arrange: None,
             page_tools_serial: 0,
             lib: library_ui::LibraryState::new(cx),
             shelves: Default::default(),
@@ -392,7 +428,13 @@ impl Workspace {
         // Start-up mode (Settings › General, PLAN.md §4). Files Kitab was
         // started with join the previous tabs instead of replacing them: the
         // session they'd otherwise overwrite is the user's open books.
-        match (Style::get(cx).startup, files.is_empty()) {
+        // Private reading: a clean slate, whatever the start-up mode says.
+        let startup = if Style::get(cx).private {
+            crate::settings::Startup::Home
+        } else {
+            Style::get(cx).startup
+        };
+        match (startup, files.is_empty()) {
             (crate::settings::Startup::Restore, _) => {
                 this.restore_session(files, false, window, cx)
             }
@@ -619,11 +661,15 @@ impl Workspace {
                 })
                 .await;
             let mut plan: Vec<PathBuf> = Vec::new();
+            let mut pins: Vec<PathBuf> = Vec::new();
             let mut first = None;
             for t in tabs {
                 if !plan.contains(&t.path) {
                     if t.active {
                         first = Some(plan.len());
+                    }
+                    if t.pinned {
+                        pins.push(t.path.clone());
                     }
                     plan.push(t.path);
                 }
@@ -644,7 +690,14 @@ impl Workspace {
                     this.update(cx, |ws, cx| {
                         ws.restoring = false;
                         if let Some(p) = plan.get(first) {
-                            ws.open_tab(p.clone(), window, cx);
+                            if ws.tabs.is_empty() {
+                                ws.open_tab(p.clone(), window, cx);
+                            } else {
+                                // A file opened meanwhile (a right-click tool,
+                                // a second launch) keeps the front.
+                                let at = ws.restored_position(&plan, first, cx);
+                                ws.insert_tab(p.clone(), Some(at), false, window, cx);
+                            }
                         }
                         cx.notify();
                     })
@@ -666,6 +719,12 @@ impl Workspace {
                         if i != first {
                             let at = ws.restored_position(&plan, i, cx);
                             ws.insert_tab(path.clone(), Some(at), false, window, cx);
+                        }
+                    }
+                    // Pinned again, in the order they were.
+                    for path in &pins {
+                        if let Some(ix) = ws.tabs.iter().position(|t| t.read(cx).path == *path) {
+                            ws.pin_tab(ix, cx);
                         }
                     }
                     ws.restore_staging = false;
@@ -736,6 +795,7 @@ impl Workspace {
             .map(|(i, t)| SessionTab {
                 path: t.read(cx).path.clone(),
                 active: self.active == Some(i),
+                pinned: i < self.pinned_n,
             })
             .collect()
     }
@@ -792,6 +852,19 @@ impl Workspace {
                     ReaderEvent::ContextMenu(at) => this.page_menu(reader.clone(), *at, window, cx),
                     ReaderEvent::MoreMenu(at) => this.more_menu(Some(*at), window, cx),
                     ReaderEvent::TypeMenu(at) => this.type_menu(reader.clone(), *at, window, cx),
+                    ReaderEvent::ToggleDock => this.toggle_dock(cx),
+                    ReaderEvent::TextSize(step) => {
+                        let step = *step;
+                        this.change_style(
+                            &move |s: &mut Style| {
+                                s.text_size = (s.text_size.round() + step).clamp(
+                                    crate::settings::TEXT_SIZE_MIN,
+                                    crate::settings::TEXT_SIZE_MAX,
+                                );
+                            },
+                            cx,
+                        );
+                    }
                     ReaderEvent::SpeechMenu(at) => {
                         this.speech_menu(reader.clone(), *at, window, cx)
                     }
@@ -815,9 +888,15 @@ impl Workspace {
                     ReaderEvent::Presenting(on) => this.set_presenting(*on, window, cx),
                     ReaderEvent::Print => this.open_print(window, cx),
                     ReaderEvent::Message(text) => this.toast(text.clone(), true, None, cx),
+                    ReaderEvent::Note(text) => this.toast(text.clone(), false, None, cx),
                     ReaderEvent::Password => this.open_password(window, cx),
                     ReaderEvent::SignaturePlaced(spot) => this.signature_placed(*spot, cx),
                     ReaderEvent::Signatures => cx.notify(),
+                    ReaderEvent::CloseLookup => {
+                        if this.card.is_open() {
+                            this.close_lookup(window, cx);
+                        }
+                    }
                     ReaderEvent::Released => {
                         for image in reader.update(cx, |r, _| r.take_released()) {
                             let _ = window.drop_image(image);
@@ -839,7 +918,11 @@ impl Workspace {
                 }
             },
         ));
-        let ix = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        // New tabs go after the pinned ones, never among them.
+        let ix = at
+            .unwrap_or(self.tabs.len())
+            .min(self.tabs.len())
+            .max(self.pinned_n.min(self.tabs.len()));
         // Tabs coming back from the last session appear in place: they were
         // already open, and a slide for each, 40 ms apart, read as the strip
         // loading slowly while the page was already up.
@@ -989,8 +1072,10 @@ impl Workspace {
             return;
         }
         // Its place in the strip narrows away instead of the others jumping.
+        let pinned = ix < self.pinned_n;
         if Style::get(cx).animations
-            && let Some(b) = self.tab_scroll.bounds_for_item(ix)
+            && !pinned
+            && let Some(b) = self.tab_scroll.bounds_for_item(ix - self.pinned_n)
         {
             let r = self.tabs[ix].read(cx);
             self.tab_ghost_serial += 1;
@@ -1010,6 +1095,9 @@ impl Workspace {
             });
         }
         let closing = self.tabs.remove(ix);
+        if pinned {
+            self.pinned_n -= 1;
+        }
         self.retire_tab(&closing, window, cx);
         if self.tabs.is_empty() {
             self.show_home(window, cx);
@@ -1180,6 +1268,17 @@ fn window_button(
         .into_any_element()
 }
 
+/// The contents list as last built: its rows, and what each row needs.
+struct TocData {
+    rows: Vec<TocRow>,
+    active: Option<usize>,
+    labels: Option<Vec<String>>,
+    markdown: bool,
+    reader: Entity<Reader>,
+    stagger: bool,
+    serial: u64,
+}
+
 /// One row of the contents list.
 struct TocRow {
     depth: usize,
@@ -1208,10 +1307,7 @@ fn flatten(
         let open = kids && ((it.open || depth == 0) != flipped);
         out.push(TocRow {
             depth,
-            item: OutlineItem {
-                children: Vec::new(),
-                ..it.clone()
-            },
+            item: shallow(it),
             key: key.clone(),
             kids,
             open,
@@ -1224,9 +1320,111 @@ fn flatten(
     }
 }
 
+impl Workspace {
+    /// The tab strip's arrows: a strip's width of tabs that way, less one
+    /// tab so where it was is still in sight, starting on a tab's edge.
+    fn scroll_tabs(&mut self, right: bool, cx: &mut Context<Self>) {
+        let view = f32::from(self.tab_scroll.bounds().size.width);
+        let max = f32::from(self.tab_scroll.max_offset().width);
+        if view <= 0.0 || max <= 0.0 {
+            return;
+        }
+        let step = if self.tab_w > 0.0 {
+            self.tab_w + 4.0
+        } else {
+            224.0
+        };
+        // From where a glide under way is going, so quick clicks add up.
+        let off = self
+            .tab_glide
+            .map_or_else(|| -f32::from(self.tab_scroll.offset().x), |(to, _)| to);
+        let page = (((view + 4.0) / step).floor() - 1.0).max(1.0) * step;
+        let to = if right { off + page } else { off - page };
+        let x = ((to / step).round() * step).clamp(0.0, max);
+        self.glide_tabs_to(x, cx);
+    }
+
+    /// Move the strip to scroll offset `x`: gliding there when smooth
+    /// scrolling is on (Settings › Reading), at once otherwise.
+    fn glide_tabs_to(&mut self, x: f32, cx: &mut Context<Self>) {
+        let max = f32::from(self.tab_scroll.max_offset().width);
+        let x = x.clamp(0.0, max.max(0.0));
+        let st = Style::get(cx);
+        if st.smooth_scroll && st.animations {
+            let last = self.tab_glide.and_then(|(_, at)| at);
+            self.tab_glide = Some((x, last));
+        } else {
+            self.tab_scroll.set_offset(gpui::point(px(-x), px(0.0)));
+            self.tab_glide = None;
+        }
+        self.tab_snap = None;
+        cx.notify();
+    }
+
+    /// The wheel over the tab strip: a notch glides it about a tab's
+    /// width; a touchpad's exact movement moves it as it comes.
+    fn wheel_tabs(&mut self, delta: gpui::ScrollDelta, cx: &mut Context<Self>) {
+        match delta {
+            gpui::ScrollDelta::Lines(l) => {
+                // Down or right moves on to later tabs.
+                let lines = if l.x.abs() > l.y.abs() { l.x } else { -l.y };
+                let off = self
+                    .tab_glide
+                    .map_or_else(|| -f32::from(self.tab_scroll.offset().x), |(to, _)| to);
+                self.glide_tabs_to(off + lines * TAB_WHEEL_LINE, cx);
+            }
+            gpui::ScrollDelta::Pixels(p) => {
+                let d = if p.x.abs() > p.y.abs() { -p.x } else { -p.y };
+                let max = f32::from(self.tab_scroll.max_offset().width);
+                let off = -f32::from(self.tab_scroll.offset().x);
+                let x = (off + f32::from(d)).clamp(0.0, max.max(0.0));
+                self.tab_glide = None;
+                self.tab_snap = None;
+                self.tab_scroll.set_offset(gpui::point(px(-x), px(0.0)));
+                cx.notify();
+            }
+        }
+    }
+
+    /// One frame of the strip's glide: the same easing and frame pacing as
+    /// the pages' smooth scrolling.
+    fn tab_glide_step(&mut self, window: &Window) {
+        let Some((to, last)) = self.tab_glide else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let mut pace = crate::reader::GlidePace::shared();
+        let dt = pace.step_time(last.map(|at| (now - at).as_secs_f32()));
+        pace.share();
+        let off = -f32::from(self.tab_scroll.offset().x);
+        let left = to - off;
+        let mut step = left * (1.0 - (-dt / TAB_GLIDE_TIME).exp());
+        if step.abs() < 1.0 {
+            step = left.signum() * left.abs().min(1.0);
+        }
+        let x = off + step;
+        self.tab_scroll.set_offset(gpui::point(px(-x), px(0.0)));
+        if (to - x).abs() < 0.5 {
+            self.tab_glide = None;
+        } else {
+            self.tab_glide = Some((to, Some(now)));
+            window.request_animation_frame();
+        }
+    }
+}
+
 /// The title bar's empty stretch that is always kept to drag the window by,
 /// however many tabs are open.
 const DRAG_MIN: f32 = 56.0;
+
+/// The tab strip glides 63 % of the way in this many seconds.
+const TAB_GLIDE_TIME: f32 = 0.07;
+/// How far a line of the mouse wheel moves the tab strip, in pixels (a
+/// notch, usually three lines, is about a tab).
+const TAB_WHEEL_LINE: f32 = 40.0;
+
+/// The width of each arrow beside an overflowing tab strip.
+const TAB_ARROW_W: f32 = 22.0;
 
 /// macOS draws its own close, minimise and zoom buttons at the window's top
 /// left (`lib.rs` places them in the title bar): what comes first in a top
@@ -1315,7 +1513,15 @@ impl Workspace {
         // width comes from the layout: it takes whatever the other items
         // leave and scrolls past that, so the bar has no gap when this is a
         // little off, and the window buttons never leave the screen.
-        let n = self.tabs.len().max(1) as f32;
+        // Pinned tabs sit before the strip at a fixed width; the strip's
+        // tabs share what's left.
+        let pinned = self.pinned_n.min(self.tabs.len());
+        let pinned_w = if pinned > 0 {
+            pinned as f32 * (PIN_TAB_W + 4.0) + 9.0
+        } else {
+            0.0
+        };
+        let n = (self.tabs.len() - pinned).max(1) as f32;
         let count_w = if st.tab_count && !self.tabs.is_empty() {
             // The chip (two digits), its margin and the bar's gap.
             12.0 + 7.0 * self.tabs.len().to_string().len() as f32 + 6.0 + 4.0
@@ -1328,11 +1534,20 @@ impl Workspace {
             lead_w + 2.0 * st.m().icon_button + 17.0 + 40.0 + DRAG_MIN + buttons_w + 12.0 + count_w;
         let win_w = f32::from(window.viewport_size().width);
         // The title-bar buttons give way (to More alone) before the tabs do.
-        let squeezed = win_w - base - self.title_actions_width(st, false) < 140.0;
+        let squeezed = win_w - base - self.title_actions_width(st, false, cx) < 140.0;
         self.title_squeezed = squeezed;
         cx.set_global(TitleSqueezed(squeezed));
-        let fixed = base + self.title_actions_width(st, squeezed);
-        let room = (win_w - fixed).max(0.0);
+        // The strip's arrows (Settings › Tabs) sit beside it, not over it,
+        // once it overflows: last frame's overflow decides, and with them
+        // shown the strip stays overflowing, so they don't flicker.
+        let arrows = st.tab_arrows && self.tab_scroll.max_offset().width > px(0.5);
+        let arrows_w = if arrows {
+            2.0 * (TAB_ARROW_W + 4.0)
+        } else {
+            0.0
+        };
+        let fixed = base + arrows_w + self.title_actions_width(st, squeezed, cx);
+        let room = (win_w - fixed - pinned_w).max(0.0);
         let crowded = n * 224.0 > room;
         // Crowded: a whole number of tabs fills the strip as the layout made
         // it last frame, so the strip never ends on half a tab (whose empty
@@ -1353,6 +1568,8 @@ impl Workspace {
         } else {
             ((room - 4.0 * n) / n).clamp(120.0, 220.0)
         };
+        // The strip's arrows or the wheel: on towards where they're taking it.
+        self.tab_glide_step(window);
         let resized = (tab_w - self.tab_w).abs() > 0.5;
         if resized {
             // The strip's width settles after a resize: draw once more with
@@ -1369,23 +1586,37 @@ impl Workspace {
             // view (GPUI's scroll_to_item does nothing for a tab already in
             // view, which left half a tab showing after a resize). Only here,
             // on a switch or a resize: the wheel scrolls freely.
-            if let Some(a) = self.active {
+            // Strip positions: the pinned tabs aren't in it.
+            if let Some(a) = self.active.filter(|&a| a >= pinned).map(|a| a - pinned) {
                 let step = tab_w + 4.0;
                 let k = (((strip_w + 4.0) / step).floor() as usize).max(1);
                 let off = -f32::from(self.tab_scroll.offset().x);
-                let mut first = (off / step).round().max(0.0) as usize;
-                if a < first {
-                    first = a;
-                } else if a >= first + k {
-                    first = a + 1 - k;
-                }
                 // From the tabs there are now (last frame's may be one short).
                 let max = (n * step - 4.0 - strip_w).max(0.0);
-                let x = (first as f32 * step).min(max);
-                self.tab_scroll.set_offset(gpui::point(px(-x), px(0.0)));
-                // A tab sliding in is narrower for a few frames and GPUI
-                // clamps the offset to that: hold it until it sticks.
-                self.tab_snap = Some((x, 30));
+                let (start, end) = (a as f32 * step, a as f32 * step + tab_w);
+                let in_view = start >= off - 0.5 && end <= off + strip_w + 0.5;
+                // A tab already in full view, picked: the strip stays where it
+                // is (it used to snap to a tab's edge, shifting every tab by
+                // up to half a tab). A resize, or a tab out of view, lines
+                // the strip up on a tab's edge with the tab in view.
+                let x = if in_view && !resized {
+                    None
+                } else {
+                    let mut first = (off / step).round().max(0.0) as usize;
+                    if a < first {
+                        first = a;
+                    } else if a >= first + k {
+                        first = a + 1 - k;
+                    }
+                    Some((first as f32 * step).min(max))
+                };
+                if let Some(x) = x {
+                    self.tab_scroll.set_offset(gpui::point(px(-x), px(0.0)));
+                    // A tab sliding in is narrower for a few frames and GPUI
+                    // clamps the offset to that: hold it until it sticks.
+                    self.tab_snap = Some((x, 30));
+                    self.tab_glide = None;
+                }
             }
             // The width moved this frame: line up again on the next one.
             self.reveal_tab = resized;
@@ -1400,7 +1631,7 @@ impl Workspace {
                 cx.notify();
             }
         } else if self.reveal_tab && !resized {
-            if let Some(a) = self.active {
+            if let Some(a) = self.active.filter(|&a| a >= pinned).map(|a| a - pinned) {
                 self.tab_scroll.scroll_to_item(a);
                 // GPUI applies it once the tab has been laid out; until then
                 // ask for one more frame (an idle window draws none).
@@ -1454,6 +1685,12 @@ impl Workspace {
             (at, el)
         });
         let mut ghost = ghost;
+        let mut pinned_row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .h_full();
         for (ix, tab) in self.tabs.iter().enumerate() {
             if ghost.as_ref().is_some_and(|g| g.0 == ix)
                 && let Some((_, el)) = ghost.take()
@@ -1461,10 +1698,14 @@ impl Workspace {
                 strip = strip.child(el);
             }
             let on = self.active == Some(ix);
+            let is_pin = ix < pinned;
             // The tab shown in the side pane of a split view.
             let side = !on && self.tools.split.as_ref() == Some(tab);
             let r = tab.read(cx);
             let title = r.title();
+            // Unsaved: a dot where the close button sits, the close button
+            // again under the pointer (as code editors show it).
+            let dirty = r.has_unsaved_edits();
             // The whole file name (the tab truncates it), and the document's
             // own title when it has a readable one.
             let name = r.path.file_name().map(|n| n.to_string_lossy().to_string());
@@ -1473,7 +1714,14 @@ impl Workspace {
                 Some(t) => format!("{name} · {t}"),
                 None => name,
             };
-            let tab_icon = tab_icon_for(&r.path);
+            let tip = if is_pin {
+                format!("Pinned · {tip}")
+            } else {
+                tip
+            };
+            // A pinned tab shows a pin, as the sidebar's tab list does, so it
+            // reads as pinned and not just as a narrower tab.
+            let tab_icon = if is_pin { "pin" } else { tab_icon_for(&r.path) };
             let animate = self.booted
                 && st.animations
                 && self
@@ -1503,8 +1751,9 @@ impl Workspace {
                 .flex_none()
                 // Crowded: every tab gets an equal share, at least 120 px,
                 // exactly (they tile the strip); otherwise up to 220 px.
-                .when(crowded, |d| d.w(px(tab_w)))
-                .when(!crowded, |d| d.max_w(px(220.0)))
+                .when(is_pin, |d| d.w(px(PIN_TAB_W)))
+                .when(!is_pin && crowded, |d| d.w(px(tab_w)))
+                .when(!is_pin && !crowded, |d| d.max_w(px(220.0)))
                 .rounded(st.px(|m| m.control_radius))
                 .text_size(st.px(|m| m.ui_text))
                 .text_color(if on {
@@ -1521,6 +1770,25 @@ impl Workspace {
                 })
                 .tip(tip)
                 .on_click(cx.listener(move |ws, _, window, cx| ws.activate(ix, window, cx)))
+                // A divider in the gap before it, as browsers draw them, so
+                // where one title ends and the next begins is plain. None
+                // beside the open tab (its raised look is enough) or the
+                // one under the pointer.
+                .when(
+                    ix > 0 && ix != pinned && !on && self.active != Some(ix - 1),
+                    |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(-2.5))
+                                .top(px(9.0))
+                                .bottom(px(9.0))
+                                .w(px(1.0))
+                                .bg(st.c(|c| c.line))
+                                .group_hover("tab", |d| d.invisible()),
+                        )
+                    },
+                )
                 .child(svg().path(icon(tab_icon)).size(px(14.0)).text_color(if on {
                     st.c(|c| c.accent)
                 } else {
@@ -1530,30 +1798,53 @@ impl Workspace {
                 .child(
                     div()
                         .id(("close", ix))
-                        .size(px(18.0))
+                        // A 22 px target, the icon as before.
+                        .size(px(22.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(px(5.0))
                         .invisible()
-                        .when(on, |d| d.visible())
-                        .when(crowded && !on, |d| {
-                            d.absolute().right(px(6.0)).bg(st.c(|c| c.bg))
+                        .when(on || dirty, |d| d.visible())
+                        .when((crowded || is_pin) && !on, |d| {
+                            d.absolute().right(px(4.0)).bg(st.c(|c| c.bg))
                         })
-                        .group_hover("tab", |d| d.visible())
+                        // Over the title on a narrow tab, it's filled with
+                        // the tab's own colour, hovered too, so no square of
+                        // another shade shows. (One group-hover style per
+                        // element: both go in this one.)
+                        .group_hover("tab", {
+                            let fill = ((crowded || is_pin) && !on)
+                                .then(|| st.c(|c| c.bg).blend(st.hover_bg()));
+                            move |d| match fill {
+                                Some(c) => d.visible().bg(c),
+                                None => d.visible(),
+                            }
+                        })
                         .hover(|d| d.bg(st.hover_bg()))
-                        .tip("Close tab  Ctrl+W")
+                        .tip(if dirty {
+                            "Unsaved changes · Close tab  Ctrl+W"
+                        } else {
+                            "Close tab  Ctrl+W"
+                        })
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
                             ws.close_tab(ix, window, cx)
                         }))
+                        .relative()
+                        .children(dirty.then(|| unsaved_dot("tab", st)))
                         .child(
                             svg()
                                 .path(icon("close"))
                                 .size(px(11.0))
-                                .text_color(st.c(|c| c.faint)),
+                                .text_color(st.c(|c| c.faint))
+                                .when(dirty, |d| d.invisible().group_hover("tab", |d| d.visible())),
                         ),
                 );
+            if is_pin {
+                pinned_row = pinned_row.child(tab_el);
+                continue;
+            }
             // A new tab grows open as a closing one narrows away, so the
             // tabs after it and the + button glide aside instead of jumping.
             strip = strip.child(motion::grow_in(
@@ -1594,8 +1885,140 @@ impl Workspace {
                 })
                 .child(self.tabs.len().to_string())
         });
-        bar = bar
+        // Tabs hidden past an edge of the strip: that edge fades into the bar
+        // so it reads as "more this way" rather than a tab cut off. Without
+        // the arrows, a hairline marks the edge too.
+        let (hidden_left, hidden_right) = {
+            let max = f32::from(self.tab_scroll.max_offset().width);
+            let off = -f32::from(self.tab_scroll.offset().x);
+            (overflowing && off > 0.5, overflowing && off < max - 0.5)
+        };
+        let bg = st.c(|c| c.bg);
+        let fade = |left: bool| {
+            let (from, to) = if left {
+                (bg, bg.opacity(0.0))
+            } else {
+                (bg.opacity(0.0), bg)
+            };
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(28.0))
+                .map(|d| if left { d.left_0() } else { d.right_0() })
+                .bg(gpui::linear_gradient(
+                    90.0,
+                    gpui::linear_color_stop(from, 0.0),
+                    gpui::linear_color_stop(to, 1.0),
+                ))
+                .when(!arrows, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(8.0))
+                            .bottom(px(8.0))
+                            .w(px(1.0))
+                            .map(|d| if left { d.left_0() } else { d.right_0() })
+                            .bg(st.c(|c| c.line)),
+                    )
+                })
+        };
+        // Either side of the strip (beside it, so hovering one never lights
+        // a tab under it), a plain chevron that pages the hidden tabs that
+        // way into view, the way Firefox does: quiet until hovered, dimmed
+        // once there's nothing more that way.
+        let arrow = |left: bool, cx: &mut Context<Self>| {
+            let more = if left { hidden_left } else { hidden_right };
+            crate::kbd::stop(div().id(if left { "tabs-left" } else { "tabs-right" }), st)
+                .flex_none()
+                .w(px(TAB_ARROW_W))
+                .h(st.px(|m| m.control_height))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(st.px(|m| m.control_radius))
+                .when(more, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(st.hover_bg()))
+                        .active(|d| d.bg(st.ca(|c| c.text, 0.12)))
+                        .tip(if left {
+                            "Tabs to the left"
+                        } else {
+                            "Tabs to the right"
+                        })
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.scroll_tabs(!left, cx)
+                        }))
+                })
+                .child(
+                    svg()
+                        .path(icon(if left {
+                            "chevron-left"
+                        } else {
+                            "chevron-right"
+                        }))
+                        .size(px(14.0))
+                        .text_color(if more {
+                            st.c(|c| c.muted)
+                        } else {
+                            st.ca(|c| c.muted, 0.35)
+                        }),
+                )
+        };
+        let strip = div()
+            .relative()
+            .flex()
+            .flex_shrink()
+            .min_w_0()
+            .h_full()
             .child(strip)
+            // The wheel over the strip glides it (`wheel_tabs`). Caught
+            // before the strip's own scrolling, which would jump.
+            .child(
+                gpui::canvas(|_, _, _| {}, {
+                    let ws = cx.entity().downgrade();
+                    move |bounds, _, window, _| {
+                        window.on_mouse_event(
+                            move |e: &gpui::ScrollWheelEvent, phase, _, cx: &mut gpui::App| {
+                                if phase != gpui::DispatchPhase::Capture
+                                    || !bounds.contains(&e.position)
+                                {
+                                    return;
+                                }
+                                if let Some(ws) = ws.upgrade() {
+                                    cx.stop_propagation();
+                                    ws.update(cx, |ws, cx| ws.wheel_tabs(e.delta, cx));
+                                }
+                            },
+                        );
+                    }
+                })
+                .absolute()
+                .inset_0(),
+            )
+            .when(hidden_left, |d| d.child(fade(true)))
+            .when(hidden_right, |d| d.child(fade(false)));
+        let (arrow_l, arrow_r) = if arrows {
+            (Some(arrow(true, cx)), Some(arrow(false, cx)))
+        } else {
+            (None, None)
+        };
+        bar = bar
+            // Pinned tabs: always in view, a hairline after them.
+            .when(pinned > 0, |b| {
+                b.child(pinned_row).child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(20.0))
+                        .mx(px(2.0))
+                        .bg(st.c(|c| c.line)),
+                )
+            })
+            .children(arrow_l)
+            .child(strip)
+            .children(arrow_r)
             // New tab (Settings › Appearance › Tabs): Home, with Open file…
             // and the recent books, or the Open dialog straight away. Not
             // when nothing is open: Home is all there is.
@@ -1685,7 +2108,7 @@ impl Workspace {
         let key = TocKey {
             reader: reader.entity_id(),
             outline: outline_hash(r.outline()),
-            page: r.current_page(),
+            active: toc_active(&self.toc_pages, r.current_page() as u32),
             markdown: r.is_markdown(),
             folds: self.toc_folds,
             serial: self.sidebar_serial,
@@ -1749,173 +2172,215 @@ impl Workspace {
             (r.current_page() as u32, r.is_markdown())
         };
         let labels = reader.read(cx).labels(st).map(<[String]>::to_vec);
-        // The current entry: the last one whose page is at or before the current page.
-        let active_ix = rows
-            .iter()
-            .rposition(|row| row.item.page.is_some_and(|p| p <= current));
-        let mut col = div().flex().flex_col().gap(px(1.0)).p(px(8.0));
+        self.toc_pages = rows.iter().map(|row| row.item.page).collect();
+        let active_ix = toc_active(&self.toc_pages, current);
         if rows.is_empty() {
-            col = col.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(st.px(|m| m.ui_text))
-                    .text_color(st.c(|c| c.faint))
-                    .child(if query.is_empty() {
-                        "This document has no contents list."
-                    } else {
-                        "No headings match."
-                    }),
-            );
-        }
-        let stagger = st.animations && self.sidebar_serial > 0;
-        let serial = self.sidebar_serial;
-        for (ix, row) in rows.into_iter().enumerate() {
-            let TocRow {
-                depth,
-                item,
-                key,
-                kids,
-                open,
-            } = row;
-            let on = Some(ix) == active_ix;
-            let doc_path = reader.read(cx).path.clone();
-            let target = item.page;
-            let menu_reader = reader.clone();
-            let menu_title = item.title.clone();
-            let reader = reader.clone();
-            let row = div()
-                .id(("toc", ix))
-                .relative()
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
-                        ws.toc_menu(
-                            menu_reader.clone(),
-                            target,
-                            menu_title.clone(),
-                            e.position,
-                            window,
-                            cx,
-                        )
-                    }),
-                )
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .h(st.px(|m| m.list_row))
-                .pl(px(8.0 + depth.min(8) as f32 * 14.0))
-                .pr(px(8.0))
-                .rounded(st.px(|m| m.control_radius))
-                .text_size(st.px(|m| m.ui_text))
-                .text_color(if on {
-                    st.c(|c| c.text)
-                } else {
-                    st.c(|c| c.muted)
-                })
-                .when(on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
-                .hover(|d| {
-                    d.bg(if on { st.raised_hover() } else { st.hover_bg() })
-                        .text_color(st.c(|c| c.text))
-                })
-                .on_click(move |_, _, cx| {
-                    if let Some(p) = target {
-                        reader.update(cx, |r, cx| r.jump_to(p, cx));
-                    }
-                })
-                .child(if kids {
-                    // Entries under it: a chevron that folds them away.
-                    div()
-                        .id(("toc-fold", ix))
-                        .size(px(16.0))
-                        .ml(px(-3.0))
-                        .mr(px(-3.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .hover(|d| d.bg(st.hover_bg()))
-                        .tip(if open { "Fold" } else { "Unfold" })
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            cx.stop_propagation();
-                            let set = ws.toc_toggled.entry(doc_path.clone()).or_default();
-                            if !set.remove(&key) {
-                                set.insert(key.clone());
-                            }
-                            ws.toc_folds += 1;
-                            cx.notify();
-                        }))
-                        .child(
-                            svg()
-                                .path(icon(if open {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                }))
-                                .size(px(12.0))
-                                .text_color(if on {
-                                    st.c(|c| c.accent)
-                                } else {
-                                    st.c(|c| c.muted)
-                                }),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .size(px(10.0))
-                        .flex_none()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if on {
-                            st.c(|c| c.accent)
-                        } else {
-                            st.c(|c| c.ring)
-                        })
-                        .when(on, |d| d.bg(st.c(|c| c.accent)))
-                        .into_any_element()
-                })
+            return div()
+                .p(px(8.0))
                 .child(
                     div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        // A heading with no words still has a place in the
-                        // list: say so rather than show a blank row.
-                        .when(item.title.trim().is_empty(), |d| {
-                            d.italic().text_color(st.c(|c| c.faint))
-                        })
-                        .child(untitled(item.title, "Untitled section")),
-                )
-                // Markdown entries point at blocks, not pages: no number.
-                .children(item.page.filter(|_| !markdown).map(|p| {
-                    div()
-                        .text_size(px(11.5))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_size(st.px(|m| m.ui_text))
                         .text_color(st.c(|c| c.faint))
-                        .child(labels.as_ref().map_or_else(
-                            || format!("{}", p + 1),
-                            |l| {
-                                l.get(p as usize)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("{}", p + 1))
-                            },
-                        ))
-                }));
-            col = col.child(motion::enter(
+                        .child(if query.is_empty() {
+                            "This document has no contents list."
+                        } else {
+                            "No headings match."
+                        }),
+                )
+                .into_any_element();
+        }
+        // Only the rows in view are built and drawn (a book's contents can
+        // run to thousands of entries; drawing them all, even reused from
+        // the last frame, cost a third of each scrolling frame).
+        let count = rows.len();
+        self.toc_data = Some(Rc::new(TocData {
+            rows,
+            active: active_ix,
+            labels,
+            markdown,
+            reader,
+            stagger: st.animations && self.sidebar_serial > 0,
+            serial: self.sidebar_serial,
+        }));
+        gpui::uniform_list(
+            "toc-list",
+            count,
+            cx.processor(|ws, range: std::ops::Range<usize>, _, cx| {
+                let Some(d) = ws.toc_data.clone() else {
+                    return Vec::new();
+                };
+                let st = Style::get(cx).clone();
+                let first = range.start;
+                range
+                    .filter(|&ix| ix < d.rows.len())
+                    .map(|ix| ws.toc_row(&d, ix, first, &st, cx))
+                    .collect()
+            }),
+        )
+        .size_full()
+        .py(px(8.0))
+        .into_any_element()
+    }
+
+    /// One row of the contents list; `first` is the first row in view.
+    fn toc_row(
+        &mut self,
+        d: &TocData,
+        ix: usize,
+        first: usize,
+        st: &Style,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let TocRow {
+            depth,
+            item,
+            key,
+            kids,
+            open,
+        } = &d.rows[ix];
+        let (depth, kids, open) = (*depth, *kids, *open);
+        let key = key.clone();
+        let item = shallow(item);
+        let on = Some(ix) == d.active;
+        let (labels, markdown) = (&d.labels, d.markdown);
+        let reader = d.reader.clone();
+        let doc_path = reader.read(cx).path.clone();
+        let target = item.page;
+        let menu_reader = reader.clone();
+        let menu_title = item.title.clone();
+        let reader = reader.clone();
+        let row = div()
+            .id(("toc", ix))
+            .relative()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                    ws.toc_menu(
+                        menu_reader.clone(),
+                        target,
+                        menu_title.clone(),
+                        e.position,
+                        window,
+                        cx,
+                    )
+                }),
+            )
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(st.px(|m| m.list_row))
+            .pl(px(8.0 + depth.min(8) as f32 * 14.0))
+            .pr(px(8.0))
+            .rounded(st.px(|m| m.control_radius))
+            .text_size(st.px(|m| m.ui_text))
+            .text_color(if on {
+                st.c(|c| c.text)
+            } else {
+                st.c(|c| c.muted)
+            })
+            .when(on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
+            .hover(|d| {
+                d.bg(if on { st.raised_hover() } else { st.hover_bg() })
+                    .text_color(st.c(|c| c.text))
+            })
+            .on_click(move |_, _, cx| {
+                if let Some(p) = target {
+                    reader.update(cx, |r, cx| r.jump_to(p, cx));
+                }
+            })
+            .child(if kids {
+                // Entries under it: a chevron that folds them away.
+                div()
+                    .id(("toc-fold", ix))
+                    .size(px(16.0))
+                    .ml(px(-3.0))
+                    .mr(px(-3.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .hover(|d| d.bg(st.hover_bg()))
+                    .tip(if open { "Fold" } else { "Unfold" })
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        let set = ws.toc_toggled.entry(doc_path.clone()).or_default();
+                        if !set.remove(&key) {
+                            set.insert(key.clone());
+                        }
+                        ws.toc_folds += 1;
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path(icon(if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            }))
+                            .size(px(12.0))
+                            .text_color(if on {
+                                st.c(|c| c.accent)
+                            } else {
+                                st.c(|c| c.muted)
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(10.0))
+                    .flex_none()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if on {
+                        st.c(|c| c.accent)
+                    } else {
+                        st.c(|c| c.ring)
+                    })
+                    .when(on, |d| d.bg(st.c(|c| c.accent)))
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    // A heading with no words still has a place in the
+                    // list: say so rather than show a blank row.
+                    .when(item.title.trim().is_empty(), |d| {
+                        d.italic().text_color(st.c(|c| c.faint))
+                    })
+                    .child(untitled(item.title, "Untitled section")),
+            )
+            // Markdown entries point at blocks, not pages: no number.
+            .children(item.page.filter(|_| !markdown).map(|p| {
+                div()
+                    .text_size(px(11.5))
+                    .text_color(st.c(|c| c.faint))
+                    .child(labels.as_ref().map_or_else(
+                        || format!("{}", p + 1),
+                        |l| {
+                            l.get(p as usize)
+                                .cloned()
+                                .unwrap_or_else(|| format!("{}", p + 1))
+                        },
+                    ))
+            }));
+        div()
+            .px(px(8.0))
+            .pb(px(1.0))
+            .child(motion::enter(
                 row,
-                ElementId::NamedInteger(format!("toc-{serial}").into(), ix as u64),
-                stagger,
+                ElementId::NamedInteger(format!("toc-{}", d.serial).into(), ix as u64),
+                d.stagger,
                 motion::From::Left(8.0),
                 motion::BASE,
-                motion::stagger(ix),
-            ));
-        }
-        div()
-            .id("toc-list")
-            .size_full()
-            .overflow_y_scroll()
-            .child(col)
+                // Staggered from the first row in view, not the list's top.
+                motion::stagger(ix.saturating_sub(first)),
+            ))
             .into_any_element()
     }
 
@@ -1995,8 +2460,85 @@ impl Workspace {
                 {
                     Some("Deleted from the PDF when you save (Ctrl+S)")
                 }
+                crate::reader::MarkSource::File { page, index }
+                    if reader.read(cx).file_annot_new_text(page, index).is_some() =>
+                {
+                    Some("Text changed. Saved into the PDF when you save (Ctrl+S)")
+                }
                 crate::reader::MarkSource::File { .. } => None,
             };
+            // Annotations the PDF already has (made here or in another app)
+            // can have their text edited, and the edit taken back.
+            let (edit, revert) = match row.source {
+                crate::reader::MarkSource::File { page, index }
+                    if !reader.read(cx).is_annot_deleted(page, index) =>
+                {
+                    let changed = reader.read(cx).file_annot_new_text(page, index).is_some();
+                    let r = reader.clone();
+                    // Shows when the row is pointed at, like Delete.
+                    let edit = div()
+                        .id(("mark-edit", ix))
+                        .size(px(22.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .opacity(0.0)
+                        .group_hover("mark-row", |s| s.opacity(1.0))
+                        .hover(|d| d.bg(st.c(|c| c.raised)))
+                        .tip("Edit its text")
+                        .child(
+                            svg()
+                                .path(icon("edit"))
+                                .size(px(12.0))
+                                .text_color(st.c(|c| c.muted)),
+                        )
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            r.update(cx, |r, cx| r.edit_file_annot(page, index, true, window, cx));
+                        });
+                    // Under the "Text changed" line, so the row's buttons
+                    // don't narrow its text.
+                    let r = reader.clone();
+                    let revert = changed.then(|| {
+                        div()
+                            .id(("mark-revert", ix))
+                            .text_size(px(11.5))
+                            .text_color(st.c(|c| c.accent))
+                            .hover(|d| d.underline())
+                            .child("Keep its own text")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                r.update(cx, |r, cx| r.revert_file_annot_text(page, index, cx));
+                            })
+                    });
+                    (Some(edit), revert)
+                }
+                _ => (None, None),
+            };
+            // Long text shows its first lines, and all of it on request. The
+            // panel fits about 35 characters a line, so past ~90 it's more
+            // than three lines.
+            let source = row.source;
+            let expanded = reader.read(cx).is_mark_expanded(source);
+            let long = row
+                .text
+                .as_deref()
+                .is_some_and(|t| t.chars().count() > 90 || t.lines().count() > 3);
+            let more = long.then(|| {
+                let r = reader.clone();
+                div()
+                    .id(("mark-more", ix))
+                    .text_size(px(11.5))
+                    .text_color(st.c(|c| c.accent))
+                    .hover(|d| d.underline())
+                    .child(if expanded { "Show less" } else { "Show more" })
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        r.update(cx, |r, cx| r.toggle_mark_expanded(source, cx));
+                    })
+            });
             let delete = match row.source {
                 crate::reader::MarkSource::Kitab(local) => {
                     let r = reader.clone();
@@ -2112,16 +2654,26 @@ impl Workspace {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(st.c(|c| c.muted))
-                                    .line_clamp(3)
+                                    .line_height(px(MARK_TEXT_LINE))
+                                    // Three lines by height, not `line_clamp`:
+                                    // gpui caches wrapped text without its
+                                    // line limit, so after a clamp "Show
+                                    // more" would get the clamped layout back.
+                                    .when(!expanded, |d| {
+                                        d.max_h(px(MARK_TEXT_LINE * 3.0)).overflow_hidden()
+                                    })
                                     .child(t)
                             }))
+                            .children(more)
                             .children(pending.map(|p| {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(st.c(|c| c.faint))
                                     .child(p)
-                            })),
+                            }))
+                            .children(revert),
                     )
+                    .children(edit)
                     .children(delete),
             );
         }
@@ -2442,9 +2994,20 @@ impl Workspace {
         let mut list = div().flex().flex_col().gap(px(2.0)).px(px(8.0)).pb(px(8.0));
         for (ix, tab) in self.tabs.iter().enumerate() {
             let on = self.active == Some(ix);
+            let is_pin = ix < self.pinned_n;
+            if ix > 0 && ix == self.pinned_n {
+                list = list.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(6.0))
+                        .my(px(4.0))
+                        .bg(st.c(|c| c.line)),
+                );
+            }
             let side = !on && self.tools.split.as_ref() == Some(tab);
             let r = tab.read(cx);
             let title = r.title();
+            let vdirty = r.has_unsaved_edits();
             let where_ = (r.status == crate::reader::Status::Open)
                 .then(|| format!("{}/{}", r.current_page() + 1, r.page_count()));
             list = list.child(
@@ -2466,7 +3029,7 @@ impl Workspace {
                         st.c(|c| c.muted)
                     })
                     .when(on, |d| d.bg(st.c(|c| c.raised)).shadow(st.elev()))
-                    .when(side, |d| d.bg(st.c(|c| c.hover)))
+                    .when(side, |d| d.bg(st.selected_bg()))
                     .hover(|d| {
                         d.bg(if on { st.raised_hover() } else { st.hover_bg() })
                             .text_color(st.c(|c| c.text))
@@ -2484,7 +3047,7 @@ impl Workspace {
                     )
                     .child(
                         svg()
-                            .path(icon(tab_icon_for(&r.path)))
+                            .path(icon(if is_pin { "pin" } else { tab_icon_for(&r.path) }))
                             .size(px(14.0))
                             .text_color(if on {
                                 st.c(|c| c.accent)
@@ -2512,7 +3075,9 @@ impl Workspace {
                             .justify_center()
                             .rounded(px(5.0))
                             .invisible()
+                            .when(vdirty, |d| d.visible())
                             .group_hover("vtab", |d| d.visible())
+                            .children(vdirty.then(|| unsaved_dot("vtab", st)))
                             .hover(|d| d.bg(st.c(|c| c.raised)))
                             .tip("Close tab  Ctrl+W")
                             .on_click(cx.listener(move |ws, _, window, cx| {
@@ -2523,7 +3088,10 @@ impl Workspace {
                                 svg()
                                     .path(icon("close"))
                                     .size(px(11.0))
-                                    .text_color(st.c(|c| c.faint)),
+                                    .text_color(st.c(|c| c.faint))
+                                    .when(vdirty, |d| {
+                                        d.invisible().group_hover("vtab", |d| d.visible())
+                                    }),
                             ),
                     ),
             );
@@ -2824,6 +3392,7 @@ impl Workspace {
         st: &Style,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let item = st.as_shown(item);
         let path = item.path.clone();
         let menu_path = item.path.clone();
         div()
@@ -2964,6 +3533,7 @@ impl Workspace {
         st: &Style,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let item = st.as_shown(item);
         let path = item.path.clone();
         let menu_path = item.path.clone();
         let missing = item.missing;
@@ -3071,6 +3641,7 @@ impl Workspace {
         st: &Style,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let item = st.as_shown(item);
         let path = item.path.clone();
         let menu_path = item.path.clone();
         let missing = item.missing;
@@ -3322,13 +3893,32 @@ struct TocKey {
     /// The outline's titles, pages and shape (loaded later, reloaded, a
     /// Markdown heading edited).
     outline: u64,
-    page: usize,
+    /// The ringed entry (not the page: that changes far more often).
+    active: Option<usize>,
     markdown: bool,
     folds: u64,
     serial: u64,
     style: u64,
     /// The sidebar search's text.
     query: u64,
+}
+
+/// The contents list's current entry: the last one whose page is at or
+/// before the current page.
+fn toc_active(pages: &[Option<u32>], current: u32) -> Option<usize> {
+    pages.iter().rposition(|p| p.is_some_and(|p| p <= current))
+}
+
+/// An outline entry without the entries under it, for a row of the list
+/// (`..it.clone()` would copy the whole subtree only to drop it).
+pub(super) fn shallow(it: &OutlineItem) -> OutlineItem {
+    OutlineItem {
+        title: it.title.clone(),
+        page: it.page,
+        uri: it.uri.clone(),
+        open: it.open,
+        children: Vec::new(),
+    }
 }
 
 /// A fingerprint of an outline: titles, pages and nesting.
@@ -3513,6 +4103,10 @@ impl Workspace {
                 .size_full()
                 .relative()
                 .bg(gpui::black())
+                .on_action(cx.listener(|ws, _: &MoveToTrash, window, cx| ws.trash_key(window, cx)))
+                .on_action(
+                    cx.listener(|ws, _: &MoveToTrashAsk, window, cx| ws.trash_asked(window, cx)),
+                )
                 .on_action(cx.listener(|ws, _: &Present, window, cx| ws.toggle_present(window, cx)))
                 .on_action(cx.listener(|ws, _: &Print, window, cx| ws.open_print(window, cx)))
                 .on_action(
@@ -3530,8 +4124,11 @@ impl Workspace {
         let title_bar = (!side_tabs && st.shows_tabs()).then(|| self.title_bar(&st, window, cx));
         // Under the title bar, and away with it in focus mode.
         let menu_bar = title_bar.as_ref().and_then(|_| self.menu_bar(&st, cx));
-        let show_sidebar =
-            (self.sidebar && st.shows_sidebar()) || (st.minimal && self.focus_sidebar);
+        // A data or text file in its editor has no contents or pages to
+        // list: no sidebar (unless the tabs live in it).
+        let code_tab = self.active_reader().is_some_and(|r| r.read(cx).is_code());
+        let show_sidebar = !(code_tab && !side_tabs)
+            && ((self.sidebar && st.shows_sidebar()) || (st.minimal && self.focus_sidebar));
         let body = match self.active_reader().cloned() {
             Some(reader) => {
                 // Split view: the other document beside this one; a click there
@@ -3735,7 +4332,9 @@ impl Workspace {
             .text_color(st.c(|c| c.text))
             .font_family("Segoe UI")
             .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
-            .on_action(cx.listener(|ws, _: &ImagesToPdf, _, cx| ws.images_to_pdf(cx)))
+            .on_action(cx.listener(|ws, _: &ImagesToPdf, window, cx| ws.images_to_pdf(window, cx)))
+            .on_action(cx.listener(|ws, _: &MoveToTrash, window, cx| ws.trash_key(window, cx)))
+            .on_action(cx.listener(|ws, _: &MoveToTrashAsk, window, cx| ws.trash_asked(window, cx)))
             .on_action(cx.listener(|ws, _: &CloseTab, window, cx| {
                 if let Some(i) = ws.active {
                     ws.close_tab(i, window, cx)
@@ -3758,6 +4357,10 @@ impl Workspace {
                 ws.save_copy_with_marks(window, cx)
             }))
             .on_action(cx.listener(|ws, _: &MoveTabLeft, _, cx| ws.move_active_tab(-1, cx)))
+            .on_action(cx.listener(|ws, _: &PinTab, _, cx| ws.toggle_pin_active(cx)))
+            .on_action(
+                cx.listener(|ws, _: &TogglePrivate, window, cx| ws.toggle_private(window, cx)),
+            )
             .on_action(cx.listener(|ws, _: &MoveTabRight, _, cx| ws.move_active_tab(1, cx)))
             .on_action(cx.listener(|ws, _: &ShowHome, window, cx| ws.show_home(window, cx)))
             .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| ws.toggle_sidebar(cx)))
@@ -3767,17 +4370,25 @@ impl Workspace {
                 ws.change_style(&|st: &mut Style| st.file_info = !st.file_info, cx);
             }))
             .on_action(cx.listener(|ws, _: &CycleMdFace, _, cx| {
-                ws.change_style(&|st: &mut Style| st.md_face = st.md_face.next(), cx);
+                // System, Serif, Mono, then the user's own font if they
+                // chose one, and round again.
+                ws.change_style(
+                    &|st: &mut Style| {
+                        if st.md_custom {
+                            st.md_custom = false;
+                            st.md_face = crate::settings::MdFace::System;
+                        } else if st.md_face == crate::settings::MdFace::Mono
+                            && !st.md_font.trim().is_empty()
+                        {
+                            st.md_custom = true;
+                        } else {
+                            st.md_face = st.md_face.next();
+                        }
+                    },
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|ws, _: &ToggleDock, _, cx| {
-                // Remembered across launches (settings.json `dock_hidden`).
-                ws.change_style(&|st: &mut Style| st.dock_hidden = !st.dock_hidden, cx);
-                crate::reader::note_dock_toggle();
-                // Coming back, it slides in whole: not in its faded, idle state.
-                if let Some(r) = ws.active_reader().cloned() {
-                    r.update(cx, |r, cx| r.wake_dock(cx));
-                }
-            }))
+            .on_action(cx.listener(|ws, _: &ToggleDock, _, cx| ws.toggle_dock(cx)))
             .on_action(cx.listener(|ws, _: &OpenSettings, window, cx| ws.open_settings(window, cx)))
             .on_action(
                 cx.listener(|ws, _: &ShowShortcuts, window, cx| ws.show_shortcuts(window, cx)),
@@ -3793,6 +4404,11 @@ impl Workspace {
             .on_action(cx.listener(|ws, _: &ExportMarkdown, _, cx| {
                 if let Some(r) = ws.active_reader().cloned() {
                     ws.export_document(r, crate::ExportKind::Markdown, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &SaveAsPdf, _, cx| {
+                if let Some(r) = ws.active_reader().cloned() {
+                    ws.save_markdown_pdf(r, cx);
                 }
             }))
             .on_action(cx.listener(|ws, _: &ExportText, _, cx| {
@@ -3907,6 +4523,7 @@ impl Workspace {
             (r.voice.clone(), r.rate, r.pitch)
         };
         f(cx.global_mut::<Style>());
+        crate::library::set_private(Style::get(cx).private);
         // A new voice, speed or tone while a document reads: heard at once
         // (the sentence being read starts again with it).
         let voice_now = {
@@ -4062,6 +4679,60 @@ impl Workspace {
         }
     }
 
+    /// Pin tab `ix`: it joins the end of the pinned group at the front of
+    /// the strip, where it stays in view. At most `MAX_PINNED`.
+    pub(crate) fn pin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() || ix < self.pinned_n || self.pinned_n >= MAX_PINNED {
+            return;
+        }
+        let to = self.pinned_n;
+        self.move_tab(ix, to);
+        self.pinned_n += 1;
+        self.reveal_tab = true;
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Unpin tab `ix`: it goes back to the strip, first after the pinned ones.
+    pub(crate) fn unpin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.pinned_n {
+            return;
+        }
+        let to = self.pinned_n - 1;
+        self.move_tab(ix, to);
+        self.pinned_n -= 1;
+        self.reveal_tab = true;
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// The tab showing, pinned or unpinned (the command palette's Pin tab).
+    pub(crate) fn toggle_pin_active(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else { return };
+        if ix < self.pinned_n {
+            self.unpin_tab(ix, cx);
+        } else if self.pinned_n >= MAX_PINNED {
+            self.toast(
+                format!("Up to {MAX_PINNED} tabs can be pinned. Unpin one first."),
+                false,
+                None,
+                cx,
+            );
+        } else {
+            self.pin_tab(ix, cx);
+        }
+    }
+
+    /// Tab `from` moves to place `to`; the tab showing keeps showing.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        self.active = self.active.map(|a| moved_index(a, from, to));
+    }
+
     /// Ctrl+Shift+PgUp / PgDn: the tab showing moves one place along.
     fn move_active_tab(&mut self, by: i32, cx: &mut Context<Self>) {
         let Some(ix) = self.active else { return };
@@ -4070,6 +4741,10 @@ impl Workspace {
             return;
         }
         let to = to as usize;
+        // Pinned tabs move among themselves, the others among theirs.
+        if (ix < self.pinned_n) != (to < self.pinned_n) {
+            return;
+        }
         self.tabs.swap(ix, to);
         self.active = Some(to);
         self.reveal_tab = true;
@@ -4442,10 +5117,16 @@ impl Workspace {
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tools.extract.is_some() {
             self.close_extract(window, cx);
+        } else if self.tools.combine.is_some() {
+            self.close_combine(window, cx);
+        } else if self.arrange.is_some() {
+            self.close_arrange(window, cx);
         } else if self.tools.save.is_some() {
             self.close_save_page(window, cx);
         } else if self.menu.is_some() {
             self.close_menu(window, cx);
+        } else if self.card.is_open() {
+            self.close_lookup(window, cx);
         } else {
             self.close_settings(window, cx);
         }
@@ -4699,6 +5380,20 @@ impl Workspace {
             .key("Ctrl+P")
             .disabled(self.active.is_none()),
             MenuItem::new(
+                "Save as PDF…",
+                self.on_ws(cx, |ws, _, cx| {
+                    if let Some(r) = ws.active_reader().cloned() {
+                        ws.save_markdown_pdf(r, cx);
+                    }
+                }),
+            )
+            .icon("download")
+            .disabled(
+                !self
+                    .active_reader()
+                    .is_some_and(|r| r.read(cx).is_markdown()),
+            ),
+            MenuItem::new(
                 "Page tools…",
                 self.on_ws(cx, |ws, window, cx| ws.open_page_tools(window, cx)),
             )
@@ -4751,6 +5446,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // In the editor: an editor's menu, not the page's.
+        if reader.read(cx).editor_menu_at(at) {
+            self.editor_menu(reader, at, window, cx);
+            return;
+        }
         let r = reader.read(cx);
         let path = r.path.clone();
         let (page, has_doc) = (r.current_page(), r.status == crate::reader::Status::Open);
@@ -4982,6 +5682,37 @@ impl Workspace {
                     });
                 }
             }
+            // Look up: each site turned on in Settings opens in the browser
+            // with the selection. Not where the document forbids copying.
+            let st = Style::get(cx);
+            let sites = crate::lookup::enabled(&st.lookup_sites);
+            if st.lookup && may_copy && !sites.is_empty() {
+                let lang = crate::lookup::language(&st.lookup_lang);
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::Heading("Look up".into()));
+                let in_kitab = st.lookup_in_kitab;
+                for site in sites {
+                    let ws = cx.weak_entity();
+                    items.push(
+                        MenuItem::new(site.label(), {
+                            let reader = reader.clone();
+                            move |window: &mut Window, cx: &mut App| {
+                                let Some(text) = reader.read(cx).selection_text() else {
+                                    return;
+                                };
+                                if in_kitab && site.in_kitab() {
+                                    let _ = ws.update(cx, |ws, cx| {
+                                        ws.open_lookup(site, text, lang, at, window, cx)
+                                    });
+                                } else {
+                                    cx.open_url(&site.url(&text, lang));
+                                }
+                            }
+                        })
+                        .logo(site.logo()),
+                    );
+                }
+            }
             self.open_menu(at, false, 300.0, items, window, cx);
             return;
         }
@@ -4995,6 +5726,15 @@ impl Workspace {
                 })
                 .icon("print")
                 .key("Ctrl+P"),
+            );
+            items.push(
+                MenuItem::new("Save as PDF…", {
+                    let reader = reader.clone();
+                    self.on_ws(cx, move |ws, _, cx| {
+                        ws.save_markdown_pdf(reader.clone(), cx)
+                    })
+                })
+                .icon("download"),
             );
             items.push(MenuItem::Separator);
             items.push(file_item_copy(&path));
@@ -5032,6 +5772,86 @@ impl Workspace {
         self.open_menu(at, false, 300.0, items, window, cx);
     }
 
+    /// Hide the dock, or show it again (Ctrl+., its arrow, its handle).
+    fn toggle_dock(&mut self, cx: &mut Context<Self>) {
+        // Remembered across launches (settings.json `dock_hidden`).
+        self.change_style(&|st: &mut Style| st.dock_hidden = !st.dock_hidden, cx);
+        crate::reader::note_dock_toggle();
+        // Coming back, it slides in whole: not in its faded, idle state.
+        if let Some(r) = self.active_reader().cloned() {
+            r.update(cx, |r, cx| r.wake_dock(cx));
+        }
+    }
+
+    /// The editor's right-click menu: undo and redo, the clipboard, select
+    /// all, JSON's folds, and the file.
+    fn editor_menu(
+        &mut self,
+        reader: Entity<Reader>,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let r = reader.read(cx);
+        let path = r.path.clone();
+        let (selected, can_fold, from_book) = r.editor_menu_state();
+        let on = |f: fn(&mut Reader, &mut Window, &mut Context<Reader>)| {
+            let reader = reader.clone();
+            move |window: &mut Window, cx: &mut App| reader.update(cx, |r, cx| f(r, window, cx))
+        };
+        let mut items = vec![
+            MenuItem::new("Undo", on(|r, w, cx| r.editor_undo(false, w, cx)))
+                .icon("undo")
+                .key("Ctrl+Z"),
+            MenuItem::new("Redo", on(|r, w, cx| r.editor_undo(true, w, cx)))
+                .icon("redo")
+                .key("Ctrl+Y"),
+            MenuItem::Separator,
+            MenuItem::new("Cut", on(|r, w, cx| r.editor_cut(w, cx)))
+                .icon("cut")
+                .key("Ctrl+X")
+                .disabled(!selected),
+            MenuItem::new("Copy", on(|r, w, cx| r.editor_copy(w, cx)))
+                .icon("copy")
+                .key("Ctrl+C")
+                .disabled(!selected),
+            MenuItem::new("Paste", on(|r, w, cx| r.editor_paste(w, cx)))
+                .icon("paste")
+                .key("Ctrl+V"),
+            MenuItem::new("Select all", on(|r, w, cx| r.select_all(w, cx)))
+                .icon("select-all")
+                .key("Ctrl+A"),
+        ];
+        if can_fold {
+            items.push(MenuItem::Separator);
+            items.push(
+                MenuItem::new("Fold all", on(|r, _, cx| r.editor_fold_all(true, cx)))
+                    .icon("chevron-right"),
+            );
+            items.push(
+                MenuItem::new("Unfold all", on(|r, _, cx| r.editor_fold_all(false, cx)))
+                    .icon("chevron-down"),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(
+            MenuItem::new("Save", on(|r, _, cx| r.save_markdown(cx)))
+                .icon("save")
+                .key("Ctrl+S"),
+        );
+        if from_book {
+            items.push(
+                MenuItem::new("Back to book", on(|r, w, cx| r.editor_back_to_book(w, cx)))
+                    .icon("book")
+                    .key("Ctrl+E"),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(file_item_copy(&path));
+        items.push(file_item_reveal(&path));
+        self.open_menu(at, false, 260.0, items, window, cx);
+    }
+
     /// Markdown's typography panel from the dock: the typeface (System,
     /// Serif, Mono) and the text size. Its rows read the current values each
     /// frame and keep the panel open, so either can be pressed again.
@@ -5042,6 +5862,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if reader.read(cx).is_code() {
+            self.text_type_menu(at, window, cx);
+            return;
+        }
         let ws = cx.weak_entity();
         let faces = MenuItem::Custom(Rc::new(move |st: &Style, _cx: &mut App| {
             let choices = crate::settings::MdFace::ALL
@@ -5050,12 +5874,35 @@ impl Workspace {
                     let ws = ws.clone();
                     let click: crate::settings_view::Click = Box::new(move |_, cx| {
                         let _ = ws.update(cx, |ws, cx| {
-                            ws.change_style(&|s: &mut Style| s.md_face = f, cx)
+                            ws.change_style(
+                                &|s: &mut Style| {
+                                    s.md_face = f;
+                                    s.md_custom = false;
+                                },
+                                cx,
+                            )
                         });
                     });
-                    (SharedString::from(f.label()), st.md_face == f, click)
+                    (SharedString::from(f.label()), st.md_face_is(f), click)
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            // The user's own font (Settings › Reading), once they chose one.
+            let mut choices = choices;
+            let own = st.md_font.trim().to_string();
+            if !own.is_empty() {
+                let ws = ws.clone();
+                let click: crate::settings_view::Click = Box::new(move |_, cx| {
+                    let _ = ws.update(cx, |ws, cx| {
+                        ws.change_style(&|s: &mut Style| s.md_custom = true, cx)
+                    });
+                });
+                let label = if own.chars().count() > 12 {
+                    format!("{}…", own.chars().take(11).collect::<String>())
+                } else {
+                    own
+                };
+                choices.push((SharedString::from(label), st.md_custom, click));
+            }
             div()
                 .px(px(6.0))
                 .py(px(4.0))
@@ -5309,12 +6156,175 @@ impl Workspace {
         self.open_menu(at, false, 240.0, items, window, cx);
     }
 
+    /// Settings › Reading › Look up › Language: the computer's own, then
+    /// every language the sites are offered in.
+    pub(crate) fn lookup_language_menu(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = Style::get(cx).lookup_lang.clone();
+        let pick = |code: &'static str| {
+            move |ws: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                ws.change_style(&move |s: &mut Style| s.lookup_lang = code.to_string(), cx)
+            }
+        };
+        let mut items = vec![
+            MenuItem::new(crate::lookup::language_label(""), self.on_ws(cx, pick("")))
+                .checked(current.is_empty()),
+            MenuItem::Separator,
+        ];
+        for (code, name) in crate::lookup::LANGUAGES {
+            items.push(MenuItem::new(*name, self.on_ws(cx, pick(code))).checked(current == *code));
+        }
+        self.open_menu(at, false, 240.0, items, window, cx);
+    }
+
+    /// The toolbar editor's +: every tool not on `bar`, by group, saying
+    /// where it is now. Picking one puts it at the end of `bar`.
+    pub(crate) fn toolbar_add_menu(
+        &mut self,
+        bar: crate::toolbar::Bar,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::toolbar::{Bar, ToolGroup};
+        let toolbar = Style::get(cx).toolbar.clone();
+        let mut items = Vec::new();
+        for group in ToolGroup::ALL {
+            let tools: Vec<_> = toolbar
+                .missing_from(bar)
+                .filter(|t| t.group() == group)
+                .collect();
+            if tools.is_empty() {
+                continue;
+            }
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
+            items.push(MenuItem::Heading(group.label().into()));
+            for tool in tools {
+                let mut item = MenuItem::new(
+                    tool.label(),
+                    self.on_ws(cx, move |ws, _, cx| {
+                        ws.toolbar_sel = Some(tool);
+                        ws.change_style(&|s: &mut Style| s.toolbar.put(tool, bar, None), cx);
+                    }),
+                )
+                .icon(tool.icon());
+                if let Some((now, _)) = toolbar.place(tool) {
+                    item = item.key(match now {
+                        Bar::Title => "Title bar",
+                        Bar::Dock => "Dock",
+                    });
+                }
+                items.push(item);
+            }
+        }
+        self.toolbar_sel = None;
+        self.open_menu(at, false, 260.0, items, window, cx);
+    }
+
     pub(crate) fn code_font_menu(
         &mut self,
         at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.code_font_list(at, false, false, window, cx);
+    }
+
+    /// Settings › Text file font: the same list, for text and data files.
+    pub(crate) fn text_font_menu(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_font_list(at, false, true, window, cx);
+    }
+
+    /// A text or data file's typography panel (the dock's button): its text
+    /// size, then its typeface from the fonts that look monospace (or every
+    /// font). Both are kept for all such files.
+    fn text_type_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.weak_entity();
+        let size = MenuItem::Custom(Rc::new(move |st: &Style, _cx: &mut App| {
+            let go = |up: bool| {
+                let ws = ws.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = ws.update(cx, |ws, cx| {
+                        ws.change_style(
+                            &move |s: &mut Style| {
+                                let step = if up { 1.0 } else { -1.0 };
+                                s.text_size = (s.text_size.round() + step).clamp(
+                                    crate::settings::TEXT_SIZE_MIN,
+                                    crate::settings::TEXT_SIZE_MAX,
+                                );
+                            },
+                            cx,
+                        )
+                    });
+                }
+            };
+            menu::tool_row(
+                "text-size",
+                vec![vec![
+                    Tool::new("minus", "Smaller text", go(false)),
+                    Tool::new("plus", "Bigger text", go(true)),
+                ]],
+                Some(0),
+                Some(format!("{:.0} px", st.text_size).into()),
+                st,
+            )
+        }));
+        let reset = MenuItem::new(
+            "Default size",
+            self.on_ws(cx, |ws, _, cx| {
+                ws.change_style(
+                    &|s: &mut Style| s.text_size = crate::settings::TEXT_SIZE,
+                    cx,
+                )
+            }),
+        )
+        .icon("scale");
+        let mut items = vec![MenuItem::Heading("Text size".into()), size, reset];
+        items.push(MenuItem::Heading("Typeface".into()));
+        items.extend(self.font_items(at, false, true, cx));
+        let h = f32::from(window.viewport_size().height);
+        let at = if f32::from(at.y) > h / 2.0 {
+            point(at.x + px(14.0), at.y - px(TYPE_MENU_H + 22.0))
+        } else {
+            point(at.x + px(14.0), at.y + px(22.0))
+        };
+        self.open_menu(at, true, 280.0, items, window, cx);
+    }
+
+    /// The code font menu: the fonts that look monospace by name, or (`all`,
+    /// from its "Show all fonts") every font, for one named otherwise.
+    /// `text`: the font for text and data files instead of code.
+    fn code_font_list(
+        &mut self,
+        at: Point<Pixels>,
+        all: bool,
+        text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.font_items(at, all, text, cx);
+        self.open_menu(at, false, 280.0, items, window, cx);
+    }
+
+    /// The rows of a font list (see `code_font_list`).
+    fn font_items(
+        &mut self,
+        at: Point<Pixels>,
+        all: bool,
+        text: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
         const KNOWN: [&str; 14] = [
             "mono",
             "code",
@@ -5331,24 +6341,38 @@ impl Workspace {
             "fixed",
             "source code",
         ];
-        let mut names: Vec<String> = cx
-            .text_system()
-            .all_font_names()
+        let names: Vec<String> = font_names(cx)
             .into_iter()
             .filter(|n| {
                 let l = n.to_lowercase();
-                !l.starts_with('.') && KNOWN.iter().any(|k| l.contains(k))
+                all || KNOWN.iter().any(|k| l.contains(k))
             })
             .collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        names.dedup();
-        names.truncate(200);
-        let current = Style::get(cx).code_font.clone();
+        let st = Style::get(cx);
+        let current = if text {
+            st.text_font.clone()
+        } else {
+            st.code_font.clone()
+        };
+        let first = if text {
+            format!("Same as code ({})", st.code_font())
+        } else {
+            format!("System default ({})", crate::style::default_code_font())
+        };
         let mut items = vec![
             MenuItem::new(
-                format!("System default ({})", crate::style::default_code_font()),
-                self.on_ws(cx, |ws, _, cx| {
-                    ws.change_style(&|s: &mut Style| s.code_font = String::new(), cx)
+                first,
+                self.on_ws(cx, move |ws, _, cx| {
+                    ws.change_style(
+                        &move |s: &mut Style| {
+                            if text {
+                                s.text_font = String::new();
+                            } else {
+                                s.code_font = String::new();
+                            }
+                        },
+                        cx,
+                    )
                 }),
             )
             .checked(current.trim().is_empty()),
@@ -5362,7 +6386,60 @@ impl Workspace {
                     name,
                     self.on_ws(cx, move |ws, _, cx| {
                         let pick = pick.clone();
-                        ws.change_style(&move |s: &mut Style| s.code_font = pick.clone(), cx)
+                        ws.change_style(
+                            &move |s: &mut Style| {
+                                if text {
+                                    s.text_font = pick.clone();
+                                } else {
+                                    s.code_font = pick.clone();
+                                }
+                            },
+                            cx,
+                        )
+                    }),
+                )
+                .checked(checked),
+            );
+        }
+        if !all {
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::new(
+                "Show all fonts",
+                self.on_ws(cx, move |ws, window, cx| {
+                    ws.code_font_list(at, true, text, window, cx)
+                }),
+            ));
+        }
+        items
+    }
+
+    /// Settings › Reading › Markdown typeface › Other font: every font on the
+    /// computer. Names are listed in the interface's font: drawing each in
+    /// its own would load hundreds of fonts just to open the list.
+    pub(crate) fn md_font_menu(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let st = Style::get(cx);
+        let current = st.md_custom.then(|| st.md_font.clone());
+        let mut items = Vec::new();
+        for name in font_names(cx) {
+            let checked = current.as_deref() == Some(name.as_str());
+            let pick = name.clone();
+            items.push(
+                MenuItem::new(
+                    name,
+                    self.on_ws(cx, move |ws, _, cx| {
+                        let pick = pick.clone();
+                        ws.change_style(
+                            &move |s: &mut Style| {
+                                s.md_font = pick.clone();
+                                s.md_custom = true;
+                            },
+                            cx,
+                        )
                     }),
                 )
                 .checked(checked),
@@ -5479,7 +6556,31 @@ impl Workspace {
             return;
         };
         let n = self.tabs.len();
+        // Pinned tabs stay when others close; only Close (or Ctrl+W) closes one.
+        let pinned_n = self.pinned_n;
+        let pin_item = if ix < pinned_n {
+            MenuItem::new(
+                "Unpin tab",
+                self.on_ws(cx, move |ws, _, cx| ws.unpin_tab(ix, cx)),
+            )
+            .icon("pin")
+        } else if pinned_n >= MAX_PINNED {
+            MenuItem::new(
+                format!("Pin tab (up to {MAX_PINNED} can be pinned)"),
+                self.on_ws(cx, |_, _, _| {}),
+            )
+            .icon("pin")
+            .disabled(true)
+        } else {
+            MenuItem::new(
+                "Pin tab",
+                self.on_ws(cx, move |ws, _, cx| ws.pin_tab(ix, cx)),
+            )
+            .icon("pin")
+        };
         let items = vec![
+            pin_item,
+            MenuItem::Separator,
             MenuItem::new(
                 "Close",
                 self.on_ws(cx, move |ws, window, cx| ws.close_tab(ix, window, cx)),
@@ -5489,17 +6590,17 @@ impl Workspace {
             MenuItem::new(
                 "Close other tabs",
                 self.on_ws(cx, move |ws, window, cx| {
-                    ws.close_where(window, cx, |i| i != ix)
+                    ws.close_where(window, cx, |i| i != ix && i >= pinned_n)
                 }),
             )
-            .disabled(n < 2),
+            .disabled((pinned_n..n).all(|i| i == ix)),
             MenuItem::new(
                 "Close tabs to the right",
                 self.on_ws(cx, move |ws, window, cx| {
-                    ws.close_where(window, cx, |i| i > ix)
+                    ws.close_where(window, cx, |i| i > ix && i >= pinned_n)
                 }),
             )
-            .disabled(ix + 1 >= n),
+            .disabled((ix + 1).max(pinned_n) >= n),
             MenuItem::Separator,
             MenuItem::new(
                 "Reopen closed tab",
@@ -5578,6 +6679,18 @@ impl Workspace {
             )
             .icon("trash"),
         );
+        // GitHub #17: the file itself, to where it can be put back from.
+        let binned = path.clone();
+        items.push(
+            MenuItem::new(
+                format!("Move to {}", kitab_os::trash::TRASH_NAME),
+                self.on_ws(cx, move |ws, window, cx| {
+                    ws.trash_from_menu(binned.clone(), window, cx)
+                }),
+            )
+            .icon("trash")
+            .disabled(!exists),
+        );
         self.open_menu(at, false, 240.0, items, window, cx);
     }
 
@@ -5643,9 +6756,17 @@ impl Workspace {
                 return;
             };
             let target = to.clone();
+            let lib = library.clone();
             let moved = cx
-                .background_spawn(async move { library.relocate(&from, &target) })
+                .background_spawn(async move {
+                    let moved = lib.relocate(&from, &target);
+                    // Its folder may have moved with it (a new drive
+                    // letter, a restored backup): the others in it too?
+                    let others = moved.then(|| lib.moved_with(&from, &target)).flatten();
+                    (moved, others)
+                })
                 .await;
+            let (moved, others) = moved;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
                     if !moved {
@@ -5659,6 +6780,46 @@ impl Workspace {
                     ws.refresh_recent(cx);
                     ws.open_tab(to, window, cx);
                 });
+            });
+            let Some((old, new, n)) = others else { return };
+            let Ok(answer) = handle.update(cx, |_, window, cx| {
+                window.prompt(
+                    gpui::PromptLevel::Info,
+                    &if n == 1 {
+                        "1 more missing file is in the new place too. Update it?".to_string()
+                    } else {
+                        format!("{n} more missing files are in the new place too. Update them?")
+                    },
+                    Some(&format!(
+                        "It looks like {} moved to {}. Their reading places, bookmarks and notes follow them.",
+                        old.display(),
+                        new.display()
+                    )),
+                    &["Update", "Not now"],
+                    cx,
+                )
+            }) else {
+                return;
+            };
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            let updated = cx
+                .background_spawn(async move { library.move_folder(&old, &new) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.toast(
+                    if updated == 1 {
+                        "Updated 1 more file.".to_string()
+                    } else {
+                        format!("Updated {updated} more files.")
+                    },
+                    false,
+                    None,
+                    cx,
+                );
+                ws.refresh_recent(cx);
+                ws.refresh_shelves(cx);
             });
         })
         .detach();
@@ -5816,6 +6977,7 @@ impl Workspace {
         // since what they report often happened there.
         let toast = self.toast_view(st, cx);
         out.extend(self.extract_view(st, window, cx));
+        out.extend(self.combine_view(st, window, cx));
         out.extend(self.save_page_view(st, window, cx));
         out.extend(self.palette_view(st, cx));
         out.extend(self.print_view(st, cx));
@@ -5823,6 +6985,7 @@ impl Workspace {
         out.extend(self.sign_view(st, cx));
         out.extend(self.sign_confirm_view(st, cx));
         out.extend(self.page_tools_view(st, cx));
+        out.extend(self.arrange_view(st, window, cx));
         out.extend(self.naming_view(st, cx));
 
         if let Some(section) = self.settings.or(self.settings_closing) {
@@ -5844,6 +7007,7 @@ impl Workspace {
                     .unwrap_or_default(),
                 &self.settings_scroll,
                 self.settings_found.clone(),
+                self.toolbar_sel,
                 window,
             ));
             let (scrim, panel) = if closing {
@@ -5987,6 +7151,7 @@ impl Workspace {
             }
             out.push(layer.child(positioned).into_any_element());
         }
+        out.extend(self.lookup_card(st, window, cx));
         // Above Settings: About's View update opens it from there.
         out.extend(toast);
         out
@@ -6028,8 +7193,32 @@ pub(crate) fn format_icon(path: &std::path::Path) -> &'static str {
     tab_icon_for(path)
 }
 
+/// A tab's unsaved mark: a dot in its close button's place, gone while the
+/// pointer is over the tab (`group`), when the close button shows instead.
+fn unsaved_dot(group: &'static str, st: &Style) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .group_hover(group, |d| d.invisible())
+        .child(
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(st.c(|c| c.text).opacity(0.75)),
+        )
+}
+
 fn tab_icon_for(path: &std::path::Path) -> &'static str {
     use kitab_core::Format;
+    // Data files by name: `.env` has no extension as far as Path is concerned.
+    if crate::reader::code_lang(path).is_some()
+        && let Some(kind) = crate::reader::kinds::file_kind(path)
+    {
+        return kind.icon;
+    }
     let format = path
         .extension()
         .and_then(|e| e.to_str())
@@ -6037,12 +7226,28 @@ fn tab_icon_for(path: &std::path::Path) -> &'static str {
     match format {
         Some(Format::Pdf) => "pdf",
         Some(Format::Markdown) => "markdown",
+        Some(Format::AsciiDoc) => "asciidoc",
         Some(Format::Epub | Format::Mobi | Format::Fb2) => "book",
         Some(Format::Cbz | Format::Cbr | Format::Cb7) => "image",
         Some(Format::Txt) => "text",
         Some(Format::Xps | Format::Djvu) => "pages",
         _ => "file",
     }
+}
+
+/// The computer's fonts by family name, sorted, without the system's hidden
+/// ones (".SF NS…"). Asked for only when a font list opens.
+fn font_names(cx: &App) -> Vec<String> {
+    let mut names: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .filter(|n| !n.starts_with('.') && !n.trim().is_empty())
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names.truncate(1000);
+    names
 }
 
 #[cfg(test)]
@@ -6055,6 +7260,16 @@ mod tab_icon_tests {
         assert_eq!(icon("a.zip"), "image");
         assert_eq!(icon("a.docx"), "file");
         assert_eq!(icon("a.MD"), "markdown");
+        assert_eq!(icon("a.adoc"), "asciidoc");
+        assert_eq!(icon("package.json"), "braces");
+        assert_eq!(icon(".env"), "lock");
+        assert_eq!(icon("php.ini"), "settings");
+        assert_eq!(icon("server.log"), "log");
+        assert_eq!(icon("Cargo.toml"), "settings");
+        assert_eq!(icon(".gitignore"), "eye-off");
+        assert_eq!(icon("data.csv"), "table");
+        assert_eq!(icon("events.jsonl"), "braces");
+        assert_eq!(icon("notes.txt"), "text");
         assert_eq!(icon("a.epub"), "book");
         assert_eq!(icon("a.fb2"), "book");
         assert_eq!(icon("a.mobi"), "book");
@@ -6064,5 +7279,78 @@ mod tab_icon_tests {
         assert_eq!(icon("a.djvu"), "pages");
         assert_eq!(icon("a.txt"), "text");
         assert_eq!(icon("a.xps"), "pages");
+    }
+}
+
+/// The most tabs that can be pinned: more would crowd out the strip.
+const MAX_PINNED: usize = 3;
+/// A pinned tab's width: its icon and the start of its title.
+const PIN_TAB_W: f32 = 120.0;
+
+/// Where the tab at `a` is after the tab at `from` moved to `to`.
+fn moved_index(a: usize, from: usize, to: usize) -> usize {
+    if a == from {
+        to
+    } else if from < a && a <= to {
+        a - 1
+    } else if to <= a && a < from {
+        a + 1
+    } else {
+        a
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::moved_index;
+
+    #[test]
+    fn the_ringed_entry_is_the_last_at_or_before_the_page() {
+        use super::toc_active;
+        let pages = [Some(0), None, Some(4), Some(9), Some(9)];
+        assert_eq!(toc_active(&pages, 0), Some(0));
+        assert_eq!(toc_active(&pages, 3), Some(0));
+        assert_eq!(toc_active(&pages, 4), Some(2));
+        assert_eq!(toc_active(&pages, 50), Some(4));
+        assert_eq!(toc_active(&[None, Some(2)], 1), None);
+        assert_eq!(toc_active(&[], 1), None);
+    }
+
+    #[test]
+    fn a_row_keeps_its_entry_but_not_the_entries_under_it() {
+        use kitab_core::OutlineItem;
+        let leaf = |t: &str| OutlineItem {
+            title: t.into(),
+            page: Some(3),
+            uri: None,
+            open: false,
+            children: Vec::new(),
+        };
+        let it = OutlineItem {
+            title: "Part".into(),
+            page: Some(1),
+            uri: Some("u".into()),
+            open: true,
+            children: vec![leaf("a"), leaf("b")],
+        };
+        let row = super::shallow(&it);
+        assert_eq!(
+            (row.title.as_str(), row.page, row.uri.as_deref(), row.open),
+            ("Part", Some(1), Some("u"), true)
+        );
+        assert!(row.children.is_empty());
+    }
+
+    #[test]
+    fn moving_a_tab_keeps_the_others_in_order() {
+        // [A B C D]: C (2) pinned to the front (0) gives [C A B D].
+        assert_eq!(moved_index(2, 2, 0), 0);
+        assert_eq!(moved_index(0, 2, 0), 1);
+        assert_eq!(moved_index(1, 2, 0), 2);
+        assert_eq!(moved_index(3, 2, 0), 3);
+        // [C A B D]: C (0) to place 1 gives [A C B D].
+        assert_eq!(moved_index(0, 0, 1), 1);
+        assert_eq!(moved_index(1, 0, 1), 0);
+        assert_eq!(moved_index(2, 0, 1), 2);
     }
 }

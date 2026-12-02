@@ -301,7 +301,7 @@ impl Workspace {
                         .h(st.px(|m| m.list_row))
                         .px(px(10.0))
                         .rounded(st.px(|m| m.control_radius))
-                        .when(on, |d| d.bg(st.c(|c| c.hover)))
+                        .when(on, |d| d.bg(st.selected_bg()))
                         .cursor_pointer()
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.run_palette(Some(row), window, cx)
@@ -376,7 +376,7 @@ impl Workspace {
                     .h(st.px(|m| m.list_row))
                     .px(px(10.0))
                     .rounded(st.px(|m| m.control_radius))
-                    .when(on, |d| d.bg(st.c(|c| c.hover)))
+                    .when(on, |d| d.bg(st.selected_bg()))
                     .cursor_pointer()
                     .on_click(
                         cx.listener(move |ws, _, window, cx| ws.run_palette(Some(row), window, cx)),

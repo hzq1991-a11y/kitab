@@ -11,7 +11,8 @@ use crate::style::Style;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, AppContext, Context, CursorStyle, InteractiveElement, IntoElement, ListOffset,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use kitab_core::{Link, LinkTarget, TextChar};
 use std::collections::{HashMap, HashSet};
@@ -120,7 +121,9 @@ impl Reader {
         match target {
             LinkTarget::Page { page, y } => {
                 let page = *page as usize;
+                let from = self.current_page();
                 self.jump(page, cx);
+                self.offer_back(from, cx);
                 if let Some(y) = y {
                     let ppt = self.px_per_pt(page);
                     let size = self.raw_page_size(page);
@@ -200,8 +203,17 @@ impl Reader {
             .enumerate()
             .map(|(i, LinkInfo { link, tip })| {
                 let r = rect_to_view(link.rect, size, self.rotation, ppt);
-                let tip = tip.clone();
                 let link = link.clone();
+                // A link within the document says how to preview it.
+                let previews = st.link_preview && matches!(link.target, LinkTarget::Page { .. });
+                let tip = if previews && tip.starts_with("Go to page") {
+                    SharedString::from(format!(
+                        "{tip} · Hold {} to preview",
+                        crate::shortcuts::for_os("Ctrl+").trim_end_matches('+')
+                    ))
+                } else {
+                    tip.clone()
+                };
                 div()
                     .id(("link", ix * 10_000 + i))
                     .absolute()
@@ -213,12 +225,74 @@ impl Reader {
                     .cursor(CursorStyle::PointingHand)
                     .hover(|d| d.bg(st.c(|c| c.accent).opacity(0.12)))
                     .tip(tip)
-                    .on_click(cx.listener(move |r, e: &gpui::ClickEvent, _, cx| {
-                        r.click_link(ix, link.clone(), e.position(), cx)
-                    }))
+                    .on_click({
+                        let link = link.clone();
+                        cx.listener(move |r, e: &gpui::ClickEvent, window, cx| {
+                            // Ctrl+click (Cmd+click on a Mac, where Ctrl+click
+                            // is a right-click) previews; a plain click goes.
+                            if peek_held(&e.modifiers()) && previews {
+                                window.focus(&r.focus);
+                                r.close_note(cx);
+                                r.preview_link(&link, ix, e.position(), window.scale_factor(), cx);
+                            } else {
+                                r.click_link(ix, link.clone(), e.position(), cx)
+                            }
+                        })
+                    })
+                    // Pointed at with Ctrl (Cmd) held: the card, after a moment.
+                    .on_hover({
+                        let link = link.clone();
+                        cx.listener(move |r, over: &bool, _, _| {
+                            if *over {
+                                r.hover_link = Some((ix, link.clone()));
+                            } else if r
+                                .hover_link
+                                .as_ref()
+                                .is_some_and(|(i, l)| *i == ix && l.rect == link.rect)
+                            {
+                                r.hover_link = None;
+                            }
+                        })
+                    })
+                    .on_mouse_move({
+                        let link = link.clone();
+                        cx.listener(move |r, e: &MouseMoveEvent, window, cx| {
+                            if previews && peek_held(&e.modifiers) {
+                                r.arm_peek(ix, &link, window, cx);
+                            }
+                        })
+                    })
+                    // Right-click on a link within the document: where it
+                    // goes, in a card (#36). Other links get the page menu.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |r, e: &MouseDownEvent, window, cx| {
+                            // Settings › Reading › Link previews (on unless
+                            // turned off); off, the page menu as before.
+                            if matches!(link.target, LinkTarget::Page { .. })
+                                && Style::get(cx).link_preview
+                            {
+                                cx.stop_propagation();
+                                // Keys come to this tab, so Escape closes it.
+                                window.focus(&r.focus);
+                                r.close_note(cx);
+                                r.preview_link(&link, ix, e.position, window.scale_factor(), cx);
+                            }
+                        }),
+                    )
                     .into_any_element()
             })
             .collect()
+    }
+}
+
+/// The key that previews a link: Ctrl, or Cmd on a Mac (where Ctrl+click
+/// is a right-click).
+pub(super) fn peek_held(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
     }
 }
 

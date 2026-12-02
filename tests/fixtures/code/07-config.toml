@@ -1,0 +1,8 @@
+# Kitab fixture: TOML
+[package]
+name = "kitab-code-needle-toml"
+version = "1.9.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

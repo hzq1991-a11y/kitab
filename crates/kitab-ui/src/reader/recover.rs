@@ -32,6 +32,19 @@ impl Reader {
         (!work.is_empty()).then_some(work)
     }
 
+    /// A number that changes whenever [`Reader::unsaved_work`] may have:
+    /// the recovery timer asks this every few seconds and builds the work
+    /// (a copy of an edited file's text) only when it moved.
+    pub fn unsaved_version(&self) -> u64 {
+        let md = self.md.as_ref().and_then(|m| m.edit.as_ref());
+        let (editing, dirty, generation) =
+            md.map_or((false, false, 0), |e| (true, e.buf.dirty, e.generation()));
+        let mut v = self.work_serial.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        v ^= generation.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        v ^= u64::from(editing) << 62 | u64::from(dirty) << 63;
+        v
+    }
+
     /// Put `work` back once this document is open (now, if it is).
     pub fn restore_work(&mut self, work: Unsaved, cx: &mut Context<Self>) {
         self.pending_recovery = Some(work);
@@ -54,6 +67,7 @@ impl Reader {
                 self.markup.deleted.push(d);
             }
         }
+        self.work_serial += 1;
         if let Some(text) = work.markdown
             && self.md.is_some()
         {

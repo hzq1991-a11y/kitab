@@ -53,6 +53,11 @@ const INDEX: &[(Section, &str, &str)] = &[
     ),
     (
         Section::Appearance,
+        "Show arrows when tabs don\u{2019}t fit",
+        "tab scroll arrows chevron overflow left right buttons",
+    ),
+    (
+        Section::Appearance,
         "Show how many tabs are open",
         "tab count number badge",
     ),
@@ -112,7 +117,7 @@ const INDEX: &[(Section, &str, &str)] = &[
     (
         Section::Reading,
         "Markdown typeface",
-        "font face serif sans mono system markdown text",
+        "font face serif sans mono system markdown text other own custom installed typeface family",
     ),
     (
         Section::Reading,
@@ -128,6 +133,11 @@ const INDEX: &[(Section, &str, &str)] = &[
         Section::Reading,
         "Code font",
         "monospace mono typeface consolas menlo cascadia fira editor markdown",
+    ),
+    (
+        Section::Reading,
+        "Text file font",
+        "text txt json log ini env editor typeface size monospace",
     ),
     (
         Section::Reading,
@@ -174,6 +184,21 @@ const INDEX: &[(Section, &str, &str)] = &[
     ),
     (
         Section::Reading,
+        "Private reading",
+        "private incognito clean slate history remember forget recent tabs session privacy",
+    ),
+    (
+        Section::Reading,
+        "Link previews",
+        "link preview citation reference figure table right click card peek hover go there pdf",
+    ),
+    (
+        Section::Reading,
+        "Look up",
+        "look up lookup search web google duckduckgo bing wikipedia wiktionary dictionary define definition translate translation deepl selection right click menu language",
+    ),
+    (
+        Section::Reading,
         "Focus mode",
         "minimal distraction free hide tabs sidebar dock navigator",
     ),
@@ -197,6 +222,11 @@ const INDEX: &[(Section, &str, &str)] = &[
         Section::Home,
         "Reading progress",
         "home progress bar percent read hide covers list",
+    ),
+    (
+        Section::Home,
+        "Show file names",
+        "home file name filename title display card label",
     ),
     (
         Section::Library,

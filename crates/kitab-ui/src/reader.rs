@@ -13,8 +13,11 @@ pub(crate) use dock::note_toggle as note_dock_toggle;
 pub(crate) use dock::set_menu_open;
 mod editor;
 mod find;
+mod folding;
 mod footnote;
 mod form;
+pub mod kinds;
+mod minimap;
 mod recover;
 pub use bookmarks::BookmarkRow;
 pub use dock::TOP_INSET;
@@ -23,6 +26,7 @@ pub use marks_list::{MarkRow, MarkSource};
 mod geom;
 mod info;
 mod layer;
+mod link_preview;
 mod live;
 mod markdown;
 mod marks_list;
@@ -38,7 +42,18 @@ pub(crate) struct HDrag {
     from_x: f32,
     from_offset: f32,
 }
+
+/// A Markdown table's column edge being dragged: which table and column,
+/// where the pointer was, and every column's width then (window pixels).
+#[derive(Clone)]
+pub(crate) struct ColDrag {
+    key: u64,
+    col: usize,
+    from_x: f32,
+    from: Vec<f32>,
+}
 mod mermaid;
+pub(crate) use mermaid::draw as draw_mermaid;
 mod pages;
 mod park;
 mod place_sig;
@@ -48,6 +63,7 @@ mod scrollbar;
 mod select;
 mod signatures;
 mod speech;
+pub mod tools;
 pub(crate) use signatures::check_words;
 pub(crate) use speech::{load_voices, preview as preview_voice, voices};
 
@@ -82,6 +98,9 @@ use std::time::Duration;
 const PX_PER_PT_AT_100: f32 = 96.0 / 72.0;
 /// Gap between page sheets and around them (DESIGN.md: 22 px).
 const GAP: f32 = crate::layout::PAGE_GAP;
+/// Between the two pages of a spread (Two pages, Book view): none, so they
+/// meet at the spine like an open book (GitHub #26).
+const SPREAD_GAP: f32 = 0.0;
 const ZOOM_STEPS: &[f32] = &[
     0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.4,
 ];
@@ -99,6 +118,18 @@ const PREVIEW_SCALE: f32 = 0.25;
 /// away are skipped when their turn comes.
 const WANTED_MARGIN: u32 = 2;
 
+/// A page point held at the pointer (or viewport centre) throughout a zoom burst.
+/// Both immediate and post-layout positioning use this single anchor.
+#[derive(Clone, Copy)]
+struct ZoomAnchor {
+    page: usize,
+    point_pt: f32,
+    x_pt: f32,
+    across: f32,
+    down: f32,
+    viewport: (f32, f32),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Opening,
@@ -110,6 +141,9 @@ pub enum Status {
 /// Events the shell listens to (tab title, outline).
 pub enum ReaderEvent {
     Opened,
+    /// The page scrolled, or a link's card opened: the workspace's Look up
+    /// card closes (only one floating card at a time).
+    CloseLookup,
     PageChanged,
     /// Right click on the page area, at this window position.
     ContextMenu(Point<Pixels>),
@@ -132,6 +166,13 @@ pub enum ReaderEvent {
     Presenting(bool),
     /// The dock's Print button.
     Print,
+    /// A text or data file's text size, a step bigger (1) or smaller (-1):
+    /// Ctrl+wheel, Ctrl+= and Ctrl+-. Kept for all such files.
+    TextSize(f32),
+    /// The dock's hide arrow, or its handle while hidden. Sent to the
+    /// workspace directly: dispatched as an action from the focus, it was
+    /// lost when the editor of a data file had it.
+    ToggleDock,
     /// The dock's Password button.
     Password,
     /// The signatures were verified (or verified again).
@@ -146,6 +187,8 @@ pub enum ReaderEvent {
     SignaturePlaced(Option<(u32, [f32; 4])>),
     /// Something went wrong that the reader should hear about (a toast).
     Message(String),
+    /// Something to know, not an error (a toast that goes by).
+    Note(String),
     /// Asked to go on with the end of the document in view: the workspace
     /// offers the next book in the folder (GitHub #9).
     PastEnd,
@@ -226,11 +269,9 @@ pub struct Reader {
     spread_rtl: bool,
     /// Where to go once the first layout has a viewport (restored reading state).
     restore: Option<ReadingState>,
-    /// After a zoom: the fraction of the document that should stay under the viewport
-    /// centre. Applied on the next frame, once the new layout has a scroll range.
-    /// Where a zoom keeps its grip: `(item, page, point in page points at the
-    /// middle of the window)`, taken before the layout changes.
-    pending_anchor: Option<(usize, usize, f32)>,
+    /// One pad-aware page-point anchor for pointer, centre and markup jumps.
+    /// Reapplied after layout and reused through a rapid zoom burst.
+    pending_anchor: Option<ZoomAnchor>,
     /// When the last zoom step was applied. A burst of Ctrl+wheel steps keeps one
     /// anchor so the page point under the viewport does not drift between them.
     zoom_at: Option<std::time::Instant>,
@@ -249,6 +290,8 @@ pub struct Reader {
     /// Dragging the scroll bar: where the pointer holds the thumb (pixels
     /// from its top).
     bar_grab: Option<f32>,
+    /// The scroll bar that fades when the pages stop (Settings › Reading).
+    bar_fade: scrollbar::BarFade,
     /// How far the pages are moved sideways, in pixels (more shows more of
     /// their right side), when zoomed wider than the window (issue #14).
     /// Each row keeps it within its own overhang, so a narrower page stays
@@ -264,7 +307,6 @@ pub struct Reader {
     hand_drag: Option<Point<Pixels>>,
     /// Middle-click scrolling, and which run of it is current.
     autoscroll: Option<crate::autoscroll::AutoScroll>,
-    autoscroll_serial: u64,
     back: Vec<usize>,
     forward: Vec<usize>,
     _subs: Vec<Subscription>,
@@ -312,6 +354,8 @@ pub struct Reader {
     md_sel: md_select::MdSelect,
     /// A code block's sideways scroll bar being dragged.
     md_hdrag: Option<HDrag>,
+    /// A Markdown table's column edge being dragged.
+    md_coldrag: Option<ColDrag>,
     /// Markdown's text scale when the file has no zoom of its own
     /// (Settings › Reading › Markdown text size); followed each frame.
     md_base: f32,
@@ -324,6 +368,11 @@ pub struct Reader {
     top_inset: f32,
     /// A Markdown document: its blocks are the list's items instead of pages.
     md: Option<markdown::MdState>,
+    /// A text file showing as a book is to open in the editor instead, this
+    /// far through (0 to 1): where it was being read.
+    as_text: Option<f32>,
+    /// Ctrl+wheel's movement not yet a whole text-size step (data files).
+    text_zoom_acc: f32,
     /// A book's layout (EPUB, MOBI, FB2, TXT); `None` for files with pages.
     book: Option<book::BookState>,
     /// Drawing and markup on the pages.
@@ -357,6 +406,27 @@ pub struct Reader {
     watched: bool,
     /// A footnote shown beside its mark.
     note: Option<footnote::NotePop>,
+    /// A right-clicked link's destination, shown without going (#36).
+    link_preview: Option<link_preview::LinkPreview>,
+    /// Back, floating for a while after a link jumped away.
+    back_hint: Option<link_preview::BackHint>,
+    preview_serial: u64,
+    /// Previews' pictures let go of: their GPU memory is freed next frame.
+    preview_released: Vec<Arc<RenderImage>>,
+    /// The link under the pointer (page, link), for Ctrl+hover.
+    hover_link: Option<(usize, kitab_core::Link)>,
+    /// Bumped by any key, wheel or other modifier: a Ctrl peek waiting to
+    /// open checks it hasn't changed (`link_preview::arm_peek`).
+    peek_serial: u64,
+    /// Bumped when form fields or annotations to take out change: with the
+    /// editor's own count, it tells crash recovery whether to look again.
+    work_serial: u64,
+    /// This frame's settings, taken once as it starts: each page and
+    /// Markdown block drawn in it shares them rather than copying them all
+    /// (a dozen strings and two themes) for itself.
+    frame_style: Option<std::rc::Rc<Style>>,
+    /// The link a Ctrl peek is waiting to open (its page and place).
+    peek_armed: Option<(usize, kitab_core::RectPt)>,
     /// Bumped to end a live-reload loop.
     watch_gen: u64,
     /// Out of sight (another tab shows): it keeps only what it showed, and
@@ -374,8 +444,75 @@ pub struct Reader {
 struct Glide {
     /// Pixels still to scroll (down is positive).
     left: f32,
-    /// When the last step was taken.
-    at: std::time::Instant,
+    /// When the last step was taken; `None` until the first.
+    at: Option<std::time::Instant>,
+}
+
+/// The screen's frame period, learned from the glide's own frames (GPUI
+/// doesn't say what it is on Windows), so each step covers whole frames
+/// of it rather than the time since the last frame was built. That time
+/// wanders a millisecond or two either side of the screen's beat while the
+/// frames are shown on it, so steps of it made the motion shake (most
+/// visible on text). A first step is one frame: it used to count one
+/// 60 Hz frame, and on a faster screen jumped three times too far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GlidePace {
+    /// Seconds.
+    period: f32,
+    /// The last few frame intervals (seconds), oldest first: the period is
+    /// their median, so it settles within a frame or two and a frame built
+    /// early or late doesn't move it.
+    recent: [f32; GlidePace::KEEP],
+    n: usize,
+}
+
+impl Default for GlidePace {
+    fn default() -> Self {
+        GlidePace {
+            period: 1.0 / 60.0,
+            recent: [0.0; GlidePace::KEEP],
+            n: 0,
+        }
+    }
+}
+
+/// What every tab's glide and middle-click scrolling have learned.
+static GLIDE_PACE: std::sync::Mutex<Option<GlidePace>> = std::sync::Mutex::new(None);
+
+impl GlidePace {
+    const KEEP: usize = 9;
+
+    /// What the tabs have learned so far.
+    pub(crate) fn shared() -> Self {
+        GLIDE_PACE.lock().ok().and_then(|g| *g).unwrap_or_default()
+    }
+
+    pub(crate) fn share(self) {
+        if let Ok(mut g) = GLIDE_PACE.lock() {
+            *g = Some(self);
+        }
+    }
+
+    /// The time a step covers when `raw` seconds have gone by since the last
+    /// one (`None`: the first step).
+    pub(crate) fn step_time(&mut self, raw: Option<f32>) -> f32 {
+        let Some(raw) = raw.filter(|r| (0.002..0.1).contains(r)) else {
+            return self.period;
+        };
+        // A frame or more went by: one frame's share of it is a sample.
+        let frames = (raw / self.period).round().max(1.0);
+        if self.n == Self::KEEP {
+            self.recent.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.recent[self.n] = raw / frames;
+        self.n += 1;
+        let mut sorted = self.recent;
+        let sorted = &mut sorted[..self.n];
+        sorted.sort_by(f32::total_cmp);
+        self.period = sorted[self.n / 2].clamp(1.0 / 360.0, 1.0 / 24.0);
+        ((raw / self.period).round().max(1.0) * self.period).min(0.05)
+    }
 }
 
 /// A pinch counts as over when the fingers have been still this long.
@@ -411,7 +548,11 @@ fn mark_soft(detail: &str) {
 const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
 
 /// Smooth scrolling covers 63 % of what is left in this many seconds.
-const GLIDE_TIME: f32 = 0.045;
+const GLIDE_TIME: f32 = 0.07;
+
+/// How far one line of a mouse wheel scrolls the pages, in pixels: a notch
+/// is usually three lines, so about 100 px, as a web browser scrolls.
+const WHEEL_LINE: f32 = 33.0;
 
 /// What a page render is for: the reading view (a quick preview or the sharp
 /// page) or a thumbnail in the Pages pane, with its own test for whether it
@@ -433,6 +574,7 @@ impl Reader {
         window.focus(&focus);
         let page_focus = cx.focus_handle();
         // Clicking away from the page field cancels the edit.
+        let (find_field, find_sub) = find::new_field(window, cx);
         let blur = cx.on_blur(&page_focus, window, |r, _, cx| {
             r.page_edit = None;
             cx.notify();
@@ -473,15 +615,15 @@ impl Reader {
             dragging: false,
             bar: Rc::new(Cell::new(None)),
             bar_grab: None,
+            bar_fade: Default::default(),
             pan_x: 0.0,
             hand: false,
             space_hand: None,
             hand_drag: None,
             autoscroll: None,
-            autoscroll_serial: 0,
             back: Vec::new(),
             forward: Vec::new(),
-            _subs: vec![blur],
+            _subs: vec![blur, find_sub],
             visible: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             trace: std::env::var_os("KITAB_TRACE_RENDER").is_some(),
             blank_since: std::collections::HashMap::new(),
@@ -500,17 +642,20 @@ impl Reader {
             pending_recovery: None,
             last_frame: None,
             unlock: None,
-            find: find::FindState::new(cx.focus_handle()),
+            find: find::FindState::new(find_field),
             layers: layer::Layers::default(),
             select: select::SelectState::default(),
             md_sel: md_select::MdSelect::default(),
             md_hdrag: None,
+            md_coldrag: None,
             md_base: f32::from(Style::get(cx).md_text) / 100.0,
             text_gamma: Style::get(cx).text_gamma,
             text_gain: Style::get(cx).text_gain,
             dock: dock::DockState::default(),
             top_inset: 0.0,
             md: None,
+            as_text: None,
+            text_zoom_acc: 0.0,
             book: None,
             markup: markup::MarkupState::default(),
             form: form::FormState::default(),
@@ -527,6 +672,15 @@ impl Reader {
             present_pending: false,
             watched: false,
             note: None,
+            link_preview: None,
+            back_hint: None,
+            preview_serial: 0,
+            preview_released: Vec::new(),
+            hover_link: None,
+            peek_serial: 0,
+            work_serial: 0,
+            frame_style: None,
+            peek_armed: None,
             watch_gen: 0,
             parked: false,
             shrinking: false,
@@ -542,13 +696,19 @@ impl Reader {
     /// what tabs, the window title and dialogs call the document. The embedded title is often missing, stale ("Microsoft
     /// Word - draft3.doc") or typed in a legacy font, so it only shows as
     /// [`Self::doc_title`].
+    /// A data file (JSON, a log, `.env`…) keeps its extension, as a code
+    /// editor shows it: `settings.ini` and `settings.json` are both open
+    /// often, and `.env` has nothing but.
     pub fn title(&self) -> SharedString {
-        let name = self
-            .path
-            .file_stem()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        SharedString::from(name)
+        let name = if code_lang(&self.path).is_some() {
+            self.path.file_name()
+        } else {
+            self.path.file_stem()
+        };
+        SharedString::from(
+            name.map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        )
     }
 
     /// The document's own title, when it has a readable one that says more
@@ -656,6 +816,14 @@ impl Reader {
 
     fn open(&mut self, password: Option<String>, cx: &mut Context<Self>) {
         self.status = Status::Opening;
+        if let Some(place) = self.as_text {
+            self.open_code(kitab_md::code::Lang::Plain, place, true, cx);
+            return;
+        }
+        if let Some(lang) = code_lang(&self.path) {
+            self.open_code(lang, 0.0, false, cx);
+            return;
+        }
         if is_markdown_path(&self.path) {
             self.open_markdown(cx);
             return;
@@ -693,9 +861,186 @@ impl Reader {
         .detach();
     }
 
-    /// Read and parse a Markdown file off the UI thread.
+    /// Open a data or text file straight into the editor, off the UI thread
+    /// for the reading. Not kept in the library: a `.env` file's secrets
+    /// never show on Home. `place`: how far through to put the caret (0 to
+    /// 1); `from_book`: a `.txt` that was showing as a book.
+    fn open_code(
+        &mut self,
+        lang: kitab_md::code::Lang,
+        place: f32,
+        from_book: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    const MAX_BYTES: u64 = 64 << 20;
+                    let meta = std::fs::metadata(&path).map_err(|_| OpenError::NotFound)?;
+                    if meta.len() > MAX_BYTES {
+                        return Err(OpenError::Unsupported);
+                    }
+                    let mtime = meta.modified().ok();
+                    let bytes = std::fs::read(&path).map_err(|_| OpenError::NotFound)?;
+                    // CRLF files edit as LF lines (the editor's own).
+                    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                    let doc = markdown::code_doc(lang, &text);
+                    let info = DocInfo {
+                        format: kitab_core::Format::Code,
+                        title: None,
+                        author: None,
+                        page_count: 1,
+                        page_sizes: Vec::new(),
+                        outline: Vec::new(),
+                        permissions: Default::default(),
+                        encryption: None,
+                        repaired: false,
+                        reflowable: false,
+                        right_to_left: false,
+                        page_labels: None,
+                    };
+                    Ok((doc, info, text, mtime))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match loaded {
+                Ok((doc, info, source, mtime)) => {
+                    let dir = this
+                        .path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_default();
+                    this.md_sel.reset();
+                    let mut editor = editor::Editor::for_code(source.clone(), lang, cx);
+                    let last = editor.buf.line_count().saturating_sub(1);
+                    let line = ((place.clamp(0.0, 1.0) * last as f32).round() as usize).min(last);
+                    if line > 0 {
+                        let at = editor.buf.offset_at(line, 0);
+                        editor.buf.click(at, false);
+                        editor.scroll_to_line(line);
+                    }
+                    this.md = Some(markdown::MdState {
+                        block_lines: doc.block_lines.clone(),
+                        doc: Arc::new(doc),
+                        dir,
+                        open_details: Default::default(),
+                        source: source.into(),
+                        edit: Some(editor),
+                        mtime,
+                        diagrams: Default::default(),
+                        code_scroll: Default::default(),
+                        col_widths: Default::default(),
+                        col_seen: Default::default(),
+                        hbars: Default::default(),
+                        from_book,
+                    });
+                    this.start_watch(cx);
+                    this.list.reset(1);
+                    this.info = Some(info);
+                    this.status = Status::Open;
+                    this.take_recovery(cx);
+                    cx.emit(ReaderEvent::Opened);
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status = Status::Failed(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether a data or text file is open in the editor (no preview).
+    pub fn is_code(&self) -> bool {
+        self.md
+            .as_ref()
+            .and_then(|m| m.edit.as_ref())
+            .is_some_and(|e| e.lang.is_some())
+    }
+
+    /// A `.txt` file showing as a book (typing turns it into text to edit).
+    pub fn is_text_book(&self) -> bool {
+        self.md.is_none()
+            && self.status == Status::Open
+            && self.doc.is_some()
+            && self
+                .info
+                .as_ref()
+                .is_some_and(|i| i.format == kitab_core::Format::Txt)
+            && self
+                .path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+    }
+
+    /// Whether Edit (Ctrl+E) has something to do: Markdown, AsciiDoc or a
+    /// text book.
+    pub fn can_edit(&self) -> bool {
+        (self.md.is_some() && !self.is_code()) || self.is_text_book()
+    }
+
+    /// The text book becomes its text in the editor, at about the place
+    /// being read. Its place as a book is saved first, and comes back with
+    /// Back to book.
+    pub(super) fn start_text_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.is_text_book() {
+            return;
+        }
+        let progress = self.reading_state().map_or(0.0, |s| s.progress);
+        self.save_now(cx);
+        self.close_book_for_reopen(cx);
+        self.as_text = Some(progress.clamp(0.0, 1.0));
+        self.open(None, cx);
+    }
+
+    /// Back to book: the text file shows as a book again (with any saved
+    /// edits), where it was being read.
+    pub(super) fn back_to_book(&mut self, cx: &mut Context<Self>) {
+        self.md = None;
+        self.as_text = None;
+        self.info = None;
+        self.generation += 1;
+        self.watch_gen += 1;
+        self.open(None, cx);
+        cx.notify();
+    }
+
+    /// The book's document handed back, its pages and caches dropped, ready
+    /// to open again as something else.
+    fn close_book_for_reopen(&mut self, cx: &mut Context<Self>) {
+        if let Some(doc) = self.doc.take() {
+            let engine = self.engine.clone();
+            cx.background_spawn(async move { engine.close(doc) })
+                .detach();
+        }
+        self.form.fields.clear();
+        self.form.typing = None;
+        self.form.choosing = None;
+        self.file_annots = None;
+        self.cache.clear();
+        self.layers = layer::Layers::default();
+        self.generation += 1;
+        self.watch_gen += 1;
+        // Hits were in the book's pages: none in the text yet.
+        self.find.generation += 1;
+        self.find.hits.clear();
+        self.find.total = 0;
+        self.find.current = None;
+    }
+
+    /// A click on a fold arrow (JSON).
+    pub(super) fn toggle_fold_at(&mut self, line: usize, cx: &mut Context<Self>) {
+        if let Some(e) = self.md.as_mut().and_then(|m| m.edit.as_mut()) {
+            e.toggle_fold(line);
+            cx.notify();
+        }
+    }
+
+    /// Read and parse a Markdown (or AsciiDoc) file off the UI thread.
     fn open_markdown(&mut self, cx: &mut Context<Self>) {
         let (library, path) = (self.library.clone(), self.path.clone());
+        let syntax = kitab_md::Syntax::from_path(&path);
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move {
@@ -708,9 +1053,14 @@ impl Reader {
                     let mtime = meta.modified().ok();
                     let bytes = std::fs::read(&path).map_err(|_| OpenError::NotFound)?;
                     let text = String::from_utf8_lossy(&bytes);
-                    let doc = kitab_md::parse(&text);
+                    let doc = syntax.parse(&text);
                     let info = DocInfo {
-                        format: kitab_core::Format::Markdown,
+                        format: match syntax {
+                            kitab_md::Syntax::Markdown | kitab_md::Syntax::Mdx => {
+                                kitab_core::Format::Markdown
+                            }
+                            kitab_md::Syntax::AsciiDoc => kitab_core::Format::AsciiDoc,
+                        },
                         title: doc.title.clone(),
                         author: doc.author.clone(),
                         page_count: doc.blocks.len().max(1) as u32,
@@ -746,6 +1096,10 @@ impl Reader {
                         mtime,
                         diagrams: Default::default(),
                         code_scroll: Default::default(),
+                        col_widths: Default::default(),
+                        col_seen: Default::default(),
+                        hbars: Default::default(),
+                        from_book: false,
                     });
                     this.start_watch(cx);
                     if let Some(state) = this.restore {
@@ -825,7 +1179,9 @@ impl Reader {
 
     /// The reading state to remember for this document.
     pub fn reading_state(&self) -> Option<ReadingState> {
-        if self.status != Status::Open {
+        // A file in the editor keeps no place of its own (a text book's
+        // place as a book was saved when typing began).
+        if self.status != Status::Open || self.is_code() {
             return None;
         }
         let top = self.list.logical_scroll_top();
@@ -935,11 +1291,10 @@ impl Reader {
         self.sheet_top_pad(lead) + tallest + GAP / 2.0
     }
 
-    /// Pages side by side now: a paged document (not a book or Markdown).
-    fn spread_on(&self) -> bool {
-        self.spread != Spread::Single
-            && self.md.is_none()
-            && self.info.as_ref().is_some_and(|i| !i.reflowable)
+    /// Pages side by side now: any document but Markdown. Books are laid
+    /// out at half the width by `book.rs`.
+    pub(super) fn spread_on(&self) -> bool {
+        self.spread != Spread::Single && self.md.is_none() && self.info.is_some()
     }
 
     /// The first page of page `ix`'s row (itself in single-page view).
@@ -964,6 +1319,31 @@ impl Reader {
         (next < self.page_count()).then_some(next)
     }
 
+    /// Which side of its spread page `ix` is on: `Some(true)` on the left,
+    /// `Some(false)` on the right, `None` when it stands alone.
+    fn spread_side(&self, ix: usize) -> Option<bool> {
+        if self.md.is_some() {
+            return None;
+        }
+        let lead = self.row_lead(ix);
+        self.row_partner(lead)?;
+        Some((ix == lead) != self.spread_rtl)
+    }
+
+    /// Page `ix` is in a spread whose two pages stand the same height: they
+    /// cast one shadow together, so none falls across the spine.
+    fn spread_shares_shadow(&self, ix: usize) -> bool {
+        if self.spread_side(ix).is_none() {
+            return false;
+        }
+        let lead = self.row_lead(ix);
+        let Some(partner) = self.row_partner(lead) else {
+            return false;
+        };
+        let h = |p: usize| self.page_size(p).h * self.px_per_pt(p);
+        (h(lead) - h(partner)).abs() < 0.5
+    }
+
     /// Where page `ix`'s sheet was drawn last frame, in window pixels.
     fn sheet_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
         let lead = self.row_lead(ix);
@@ -975,17 +1355,17 @@ impl Reader {
         let x = match self.row_partner(lead) {
             None => item.origin.x + (item.size.width - px(w)) / 2.0,
             Some(partner) => {
-                // Two sheets centred together, GAP apart; the lead on the
-                // left (on the right when pages run right to left).
+                // Two sheets centred together, SPREAD_GAP apart; the lead on
+                // the left (on the right when pages run right to left).
                 let width = |p: usize| self.page_size(p).w * self.px_per_pt(p);
                 let (lw, pw) = (width(lead), width(partner));
-                let left = item.origin.x + (item.size.width - px(lw + GAP + pw)) / 2.0;
+                let left = item.origin.x + (item.size.width - px(lw + SPREAD_GAP + pw)) / 2.0;
                 let first_is_left = !self.spread_rtl;
                 let on_left = (ix == lead) == first_is_left;
                 if on_left {
                     left
                 } else {
-                    left + px(if first_is_left { lw } else { pw } + GAP)
+                    left + px(if first_is_left { lw } else { pw } + SPREAD_GAP)
                 }
             }
         };
@@ -999,7 +1379,7 @@ impl Reader {
         let w = |p: usize| self.page_size(p).w * self.px_per_pt(p);
         match self.row_partner(lead) {
             None => w(lead),
-            Some(p) => w(lead) + GAP + w(p),
+            Some(p) => w(lead) + SPREAD_GAP + w(p),
         }
     }
 
@@ -1013,14 +1393,14 @@ impl Reader {
         let w = |p: usize| self.page_size(p).w * self.px_per_pt(p);
         if ix == lead {
             if self.spread_rtl {
-                w(partner) + GAP
+                w(partner) + SPREAD_GAP
             } else {
                 0.0
             }
         } else if self.spread_rtl {
             0.0
         } else {
-            w(lead) + GAP
+            w(lead) + SPREAD_GAP
         }
     }
 
@@ -1068,7 +1448,7 @@ impl Reader {
     }
 
     /// The hand is out: the hand tool, or Space held.
-    fn hand_on(&self) -> bool {
+    pub fn hand_on(&self) -> bool {
         (self.hand || self.space_hand.is_some()) && self.status == Status::Open
     }
 
@@ -1116,7 +1496,8 @@ impl Reader {
         );
         // Side by side, each page gets half the width.
         let across = if self.spread_on() { 2.0 } else { 1.0 };
-        let fit_w = ((vw - (1.0 + across) * GAP) / across).max(80.0) / s.w.max(1.0);
+        let fit_w =
+            ((vw - 2.0 * GAP - (across - 1.0) * SPREAD_GAP) / across).max(80.0) / s.w.max(1.0);
         let fit_h = ((vh - 2.0 * GAP).max(80.0)) / s.h.max(1.0);
         match self.zoom {
             ZoomMode::FitWidth => fit_w,
@@ -1188,123 +1569,97 @@ impl Reader {
         cx.notify();
     }
 
-    /// Zoom while keeping the document point under the viewport centre in place.
-    ///
-    /// A plain `set_zoom` keeps the list's item offset, so the page grows downward from its
-    /// top edge and the reader appears to zoom to the top-left corner. This remembers the
-    /// page point at the centre and scrolls back to it once the new layout exists.
-    fn set_zoom_anchored(&mut self, zoom: ZoomMode, cx: &mut Context<Self>) {
-        // One anchor per burst: re-deriving it from the list on every notch of a
-        // fast Ctrl+wheel run reads a scroll position the previous notch has not
-        // applied yet, and the page drifts (it used to land on another page).
-        let burst = self
-            .zoom_at
-            .is_some_and(|seen| seen.elapsed() < std::time::Duration::from_millis(300));
-        if !burst {
-            self.pending_anchor = self.anchor_at_centre();
-        }
-        self.zoom_at = Some(std::time::Instant::now());
-        self.set_zoom(zoom, cx);
-    }
-
-    /// The `(item, page, point)` at the middle of the window right now.
-    ///
-    /// The list's scroll offset counts from the top of a row, and a sheet starts
-    /// one [`Self::sheet_top_pad`] below that: 58 px on the first page (22 gap
-    /// plus the 36 px title strip). Dividing the offset by the scale put the
-    /// anchor above the point the user was looking at, by `pad / before` points;
-    /// a run of zoom steps multiplied that error by the zoom range, so the
-    /// content slid and on a big page it even landed on another page.
-    fn anchor_at_centre(&self) -> Option<(usize, usize, f32)> {
-        let viewport = self.viewport.1;
-        let count = self.page_count();
-        if viewport <= 0.0 || count == 0 {
-            return None;
-        }
-        let last = count - 1;
-        let top = self.list.logical_scroll_top();
-        let mut item = top.item_ix.min(last);
-        let mut y = (f32::from(top.offset_in_item) + viewport * 0.5).max(0.0);
-        // The middle of the window may be past this row (a short page in a tall
-        // window, or zoomed out): walk down to the row that holds it.
-        for _ in 0..8 {
-            if item >= last {
-                break;
-            }
-            let height = self.row_height(item);
-            if y < height {
-                break;
-            }
-            y -= height;
-            item += 1;
-        }
-        let lead = self.row_lead(item).min(last);
-        let pad = self.sheet_top_pad(lead);
-        // The pages of a row are top-aligned, so the point is past the lead only
-        // when it is lower than the lead's own sheet.
-        let page = match self.row_partner(lead) {
-            Some(partner) if y - pad > self.page_size(lead).h * self.px_per_pt(lead) => partner,
-            _ => lead,
-        };
-        let ppt = self.px_per_pt(page).max(0.01);
-        let point = geom::point_in_row(y, pad, ppt).clamp(0.0, self.page_size(page).h);
-        kitab_os::trace::mark(&format!(
-            "anchor in: top={}+{:.1} vh={:.1} y={:.1} item={item} pad={pad:.1} \
-             ppt={ppt:.3} point={point:.2}",
-            top.item_ix,
-            f32::from(top.offset_in_item),
-            viewport,
-            y
-        ));
-        Some((item, page, point))
-    }
-
-    /// Scroll back to the anchored page point after a zoom.
+    /// Apply the same page-point anchor before and after the list lays out.
+    /// Reusing it during a burst avoids sampling an unapplied previous offset.
     fn settle_anchor(&mut self) {
-        // Mid-burst the anchor stays put and is re-applied every frame; once the
-        // burst is over it is spent, so a later zoom derives a fresh one.
-        let burst = self
-            .zoom_at
-            .is_some_and(|seen| seen.elapsed() < std::time::Duration::from_millis(300));
-        let anchor = if burst {
-            self.pending_anchor
-        } else {
-            self.pending_anchor.take()
-        };
-        let Some((item_ix, page, point_pt)) = anchor else {
+        let Some(anchor) = self.pending_anchor.take() else {
             return;
         };
-        let viewport = self.viewport.1;
-        if viewport <= 0.0 {
-            self.pending_anchor = Some((item_ix, page, point_pt));
+        if self.viewport.1 <= 0.0 || self.page_count() == 0 {
+            self.pending_anchor = Some(anchor);
             return;
         }
-        let last = self.page_count().saturating_sub(1);
-        let item_ix = item_ix.min(last);
-        let lead = self.row_lead(item_ix).min(last);
-        let page = page.min(last);
-        let pad = self.sheet_top_pad(lead);
-        let after = self.px_per_pt(page).max(0.01);
-        // The sheet's top is `pad` below the item's, so the offset that puts the
-        // point at the middle of the window has to count it in. The clamp is the
-        // item's own height (`row_height`), not the page's plus one gap: it used
-        // to overshoot the end by the other half of the gap and the pad.
-        let height = self.row_height(lead);
-        let offset = geom::offset_for_point(point_pt, viewport, pad, after, height);
-        let applied = self.list.logical_scroll_top();
-        kitab_os::trace::mark(&format!(
-            "anchor item={item_ix} page={page} point_pt={point_pt:.2} after={after:.3} \
-             pad={pad:.1} viewport={viewport:.1} height={height:.1} offset={offset:.1} \
-             applied={}+{:.1}",
-            applied.item_ix,
-            f32::from(applied.offset_in_item)
-        ));
-        self.list.scroll_to(ListOffset {
-            item_ix,
-            offset_in_item: px(offset),
-        });
+        let page = anchor.page.min(self.page_count() - 1);
+        let down = if anchor.viewport.1 > 0.0 {
+            anchor.down * self.viewport.1 / anchor.viewport.1
+        } else {
+            self.viewport.1 * 0.5
+        };
+        let across = if anchor.viewport.0 > 0.0 {
+            anchor.across * self.viewport.0 / anchor.viewport.0
+        } else {
+            0.0
+        };
+        self.pan_x = anchor.x_pt * self.px_per_pt(page) - across;
+        self.put_spot_at((page, anchor.point_pt), down);
+        if self.zoom_at.is_some_and(|seen| seen.elapsed() < Duration::from_millis(300)) {
+            self.pending_anchor = Some(anchor);
+        }
     }
     fn set_zoom(&mut self, zoom: ZoomMode, cx: &mut Context<Self>) {
+        self.set_zoom_at(zoom, None, cx);
+    }
+
+    /// How tall row `ix` is drawn at the current zoom: nothing for the second
+    /// page of a spread, which sits beside its lead.
+    fn row_px(&self, ix: usize) -> f32 {
+        if self.row_lead(ix) != ix {
+            return 0.0;
+        }
+        self.row_height(ix)
+    }
+
+    /// The page point `y` pixels below the view's top. Pads and gaps are
+    /// logical pixels, so a row fraction would drift when the page scales.
+    fn spot_at(&self, y: f32) -> (usize, f32) {
+        let n = self.page_count();
+        if n == 0 {
+            return (0, 0.0);
+        }
+        let top = self.list.logical_scroll_top();
+        let mut ix = self.row_lead(top.item_ix.min(n - 1));
+        let mut left = f32::from(top.offset_in_item) + y.max(0.0);
+        loop {
+            let h = self.row_px(ix);
+            if h > 0.0 && (left < h || ix == self.row_lead(n - 1)) {
+                let pad = self.sheet_top_pad(ix);
+                let page = match self.row_partner(ix) {
+                    Some(other) if left - pad > self.page_size(ix).h * self.px_per_pt(ix) => other,
+                    _ => ix,
+                };
+                return (
+                    page,
+                    geom::point_in_row(left, pad, self.px_per_pt(page))
+                        .clamp(0.0, self.page_size(page).h),
+                );
+            }
+            left -= h;
+            ix += 1;
+        }
+    }
+
+    /// Scroll so that `spot` (from [`Self::spot_at`]) is `y` pixels below
+    /// the top of the view.
+    fn put_spot_at(&mut self, (page, point_pt): (usize, f32), y: f32) {
+        let page = page.min(self.page_count().saturating_sub(1));
+        let y = y.max(0.0);
+        let mut ix = self.row_lead(page);
+        let mut offset = self.sheet_top_pad(ix) + point_pt * self.px_per_pt(page) - y;
+        while offset < 0.0 && ix > 0 {
+            ix = self.row_lead(ix - 1);
+            offset += self.row_px(ix);
+        }
+        let last = (self.row_px(ix) - y).max(0.0);
+        self.list.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(offset.clamp(0.0, last)),
+        });
+    }
+
+    /// Zoom, keeping the part of the page under `at` (the pointer, for
+    /// Ctrl+wheel and a pinch) where it is; without one, the part in the
+    /// middle of the window (GitHub #29: the pages used to slide away).
+    fn set_zoom_at(&mut self, zoom: ZoomMode, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         if self.is_book() {
             // Actual size (Ctrl+0) puts the text size back; a book page
             // otherwise always fits the width.
@@ -1313,28 +1668,50 @@ impl Reader {
             }
             return;
         }
-        // Menu items, shortcuts and the zoom box come straight here: take an
-        // anchor before the layout changes, so every way of zooming centres on
-        // the same point as Ctrl+wheel does.
-        if self.pending_anchor.is_none() {
-            self.pending_anchor = self.anchor_at_centre();
-            self.zoom_at = Some(std::time::Instant::now());
-        }
-        // The part of the page in the middle of the window stays there.
-        let before = self.px_per_pt(self.current_page());
+        // Where the spot to keep is: across from the middle, and down from
+        // the top of the view.
+        let view = self.list.viewport_bounds();
+        let (across, down) = match at {
+            Some(p) if view.contains(&p) => (
+                f32::from(p.x - view.origin.x) - f32::from(view.size.width) / 2.0,
+                f32::from(p.y - view.origin.y),
+            ),
+            _ => (0.0, f32::from(view.size.height) / 2.0),
+        };
+        let burst = self
+            .zoom_at
+            .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300));
+        let anchor = self
+            .pending_anchor
+            .filter(|anchor| {
+                burst
+                    && (anchor.across - across).abs() < 1.0
+                    && (anchor.down - down).abs() < 1.0
+            })
+            .unwrap_or_else(|| {
+                let (page, point_pt) = self.spot_at(down);
+                ZoomAnchor {
+                    page,
+                    point_pt,
+                    x_pt: (self.row_shift(self.row_lead(page)) + across)
+                        / self.px_per_pt(page).max(0.01),
+                    across,
+                    down,
+                    viewport: self.viewport,
+                }
+            });
+        self.pending_anchor = Some(anchor);
+        self.zoom_at = Some(std::time::Instant::now());
         self.zoom = zoom;
-        let after = self.px_per_pt(self.current_page());
-        if before > 0.0 {
-            self.pan_x *= after / before;
-        }
         self.relayout(cx);
+        self.settle_anchor();
         self.schedule_save(cx);
     }
 
     /// A pinch (touch screen or touchpad): zoom by `factor`, continuously.
     /// The pages on screen stretch as the fingers move; the sharp ones are
     /// drawn once the pinch has been still for a moment.
-    fn pinch_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
+    fn pinch_zoom(&mut self, factor: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         // A book's page always fits the window (its zoom is the text size).
         if self.is_book() || !factor.is_finite() || factor <= 0.0 {
             return;
@@ -1347,7 +1724,7 @@ impl Reader {
         self.pinch_until = Some(std::time::Instant::now() + PINCH_SETTLE);
         self.pinch_serial += 1;
         let serial = self.pinch_serial;
-        self.set_zoom_anchored(ZoomMode::Custom(next), cx);
+        self.set_zoom_at(ZoomMode::Custom(next), at, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PINCH_SETTLE).await;
             let _ = this.update(cx, |r, cx| {
@@ -1360,7 +1737,12 @@ impl Reader {
         .detach();
     }
 
-    fn step_zoom(&mut self, up: bool, cx: &mut Context<Self>) {
+    fn step_zoom(&mut self, up: bool, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        // A text or data file in the editor: zoom is its text size.
+        if self.is_code() {
+            cx.emit(ReaderEvent::TextSize(if up { 1.0 } else { -1.0 }));
+            return;
+        }
         // In a book, zoom is the text size: the page always fits the window.
         if self.is_book() {
             self.step_book_text(up, cx);
@@ -1381,10 +1763,12 @@ impl Reader {
                 .find(|z| *z < current - 0.005)
                 .unwrap_or(0.1)
         };
-        self.set_zoom_anchored(ZoomMode::Custom(next), cx);
+        self.set_zoom_at(ZoomMode::Custom(next), at, cx);
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.pending_anchor = None;
+        self.zoom_at = None;
         let page = page.min(self.page_count().saturating_sub(1));
         self.list.scroll_to(ListOffset {
             item_ix: self.row_lead(page),
@@ -1465,7 +1849,14 @@ impl Reader {
         // The next zoom should keep this point; the frame after this scroll
         // takes the anchor and re-applies the same place (a no-op), so even a
         // zoom in the same breath centres on the mark.
-        self.pending_anchor = Some((lead, page, mid_y));
+        self.pending_anchor = Some(ZoomAnchor {
+            page,
+            point_pt: mid_y,
+            x_pt: self.pan_x / ppt,
+            across: 0.0,
+            down: viewport * 0.5,
+            viewport: self.viewport,
+        });
         cx.notify();
     }
 
@@ -1507,6 +1898,15 @@ impl Reader {
                     (None, Some(doc)) => {
                         let mut out = Vec::with_capacity(pages as usize);
                         for p in 0..pages {
+                            // Pages being drawn go first: wait while there
+                            // are any (a second at most, so a long scroll
+                            // can't hold the index back for ever).
+                            for _ in 0..40 {
+                                if !engine.rendering() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
                             match engine.page_text(doc, p) {
                                 Some(t) => out.push(t),
                                 // Closed while reading it (the first page
@@ -1537,6 +1937,7 @@ impl Reader {
     }
 
     pub fn history(&mut self, back: bool, cx: &mut Context<Self>) {
+        self.back_hint = None;
         let here = self.current_page();
         let (from, to) = if back {
             (&mut self.back, &mut self.forward)
@@ -1550,7 +1951,7 @@ impl Reader {
     }
 
     pub fn zoom_step(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
-        self.step_zoom(zoom_in, cx);
+        self.step_zoom(zoom_in, None, cx);
     }
 
     pub fn set_zoom_mode(&mut self, mode: ZoomMode, cx: &mut Context<Self>) {
@@ -1603,6 +2004,20 @@ impl Reader {
         )
     }
 
+    /// The sheet's colour before its picture arrives: white, or what the
+    /// page colour makes of white (no white flash in Dark or Soft grey).
+    pub(crate) fn paper(&self, cx: &gpui::App) -> gpui::Hsla {
+        self.page_tint(cx)
+            .map_or_else(gpui::white, |t| t.paper().into())
+    }
+
+    /// The settings this frame started with (see `frame_style`).
+    pub(super) fn shared_style(&self, cx: &gpui::App) -> std::rc::Rc<Style> {
+        self.frame_style
+            .clone()
+            .unwrap_or_else(|| std::rc::Rc::new(Style::get(cx).clone()))
+    }
+
     pub fn right_to_left(&self, cx: &gpui::App) -> bool {
         self.info.as_ref().is_some_and(|i| {
             i.right_to_left
@@ -1628,11 +2043,21 @@ impl Reader {
 
     /// Ctrl+6 / Ctrl+7 / Ctrl+8: one page across, two, or a book's spreads.
     pub fn set_spread(&mut self, spread: Spread, cx: &mut Context<Self>) {
+        // Markdown flows to fit the window: say so, rather than doing
+        // nothing (the keys and the palette reached here silently).
+        if self.status == Status::Open && !self.can_spread() {
+            cx.emit(ReaderEvent::Note(
+                "Markdown flows to fit the window, one page across. Two pages and book view are for PDFs, books and comics.".into(),
+            ));
+            return;
+        }
         if self.spread == spread {
             return;
         }
         self.spread = spread;
-        if self.md.is_none() && self.info.as_ref().is_some_and(|i| !i.reflowable) {
+        if self.md.is_none() && self.info.is_some() {
+            // A book is laid out again at its new page width, at once.
+            self.book_now();
             self.relayout(cx);
         }
     }
@@ -1641,11 +2066,9 @@ impl Reader {
         self.spread
     }
 
-    /// Whether pages can go side by side here (paged documents).
+    /// Whether pages can go side by side here (all but Markdown).
     pub fn can_spread(&self) -> bool {
-        self.status == Status::Open
-            && self.md.is_none()
-            && self.info.as_ref().is_some_and(|i| !i.reflowable)
+        self.status == Status::Open && self.md.is_none() && self.info.is_some()
     }
 
     // ── page field ──
@@ -1714,11 +2137,10 @@ impl Reader {
     fn glide_by(&mut self, dy: f32, cx: &mut Context<Self>) {
         let st = Style::get(cx);
         if st.smooth_scroll && st.animations {
+            // Its first step, on the very next frame, covers one frame.
             let glide = self.glide.get_or_insert(Glide {
                 left: 0.0,
-                // As if a frame had just gone by, so it moves on the very
-                // next frame.
-                at: std::time::Instant::now() - Duration::from_millis(16),
+                at: None,
             });
             glide.left += dy;
         } else {
@@ -1730,14 +2152,17 @@ impl Reader {
 
     /// One frame of smooth scrolling: cover a share of what is left that
     /// depends only on the time gone by (the same glide at 60 and 144 Hz),
-    /// fast at first and easing out; about 150 ms in all.
+    /// fast at first and easing out; about 250 ms in all. The time is
+    /// counted in the screen's frames ([`GlidePace`]).
     fn glide_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(glide) = self.glide.as_mut() else {
             return;
         };
         let now = std::time::Instant::now();
-        let dt = (now - glide.at).as_secs_f32().min(0.05);
-        glide.at = now;
+        let mut pace = GlidePace::shared();
+        let dt = pace.step_time(glide.at.map(|at| (now - at).as_secs_f32()));
+        pace.share();
+        glide.at = Some(now);
         let mut step = glide.left * (1.0 - (-dt / GLIDE_TIME).exp());
         if step.abs() < 1.0 {
             step = glide.left.signum() * glide.left.abs().min(1.0);
@@ -1773,48 +2198,56 @@ impl Reader {
         .detach();
     }
 
-    /// Start middle-click scrolling at `at`, or end it.
+    /// Start middle-click scrolling at `at`, or end it. It moves a little
+    /// at every frame the screen shows ([`Reader::autoscroll_step`]).
     fn toggle_autoscroll(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.autoscroll.take().is_some() {
-            cx.notify();
+        if self.autoscroll.take().is_none() {
+            self.autoscroll = Some(crate::autoscroll::AutoScroll::new(at));
+        }
+        cx.notify();
+    }
+
+    /// One frame of middle-click scrolling: as far as its speed covers in
+    /// the screen's frames since the last one ([`GlidePace`]). It used to
+    /// move on a 16 ms timer, which Windows fires at 16 or 31 ms: jumps of
+    /// up to 60 px at an uneven beat, a judder on a fast screen.
+    fn autoscroll_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.autoscroll.as_mut() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let (speed, speed_x) = (a.step(), a.step_x());
+        if speed == 0.0 && speed_x == 0.0 {
+            // At the mark: still until the pointer moves (which draws a
+            // frame), so no frames are drawn for nothing.
+            a.last = None;
             return;
         }
-        self.autoscroll = Some(crate::autoscroll::AutoScroll::new(at));
-        self.autoscroll_serial += 1;
-        let serial = self.autoscroll_serial;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(crate::autoscroll::TICK)
-                    .await;
-                let going = this
-                    .update(cx, |r, cx| {
-                        let Some(a) = r
-                            .autoscroll
-                            .as_ref()
-                            .filter(|_| r.autoscroll_serial == serial)
-                        else {
-                            return false;
-                        };
-                        let (step, step_x) = (a.step(), a.step_x());
-                        if step != 0.0 {
-                            r.list.scroll_by(px(step));
-                            r.scrolled = true;
-                            cx.notify();
-                        }
-                        if step_x != 0.0 {
-                            r.pan_by(step_x, cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !going {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let mut pace = GlidePace::shared();
+        let dt = pace.step_time(a.last.map(|at| (now - at).as_secs_f32()));
+        pace.share();
+        a.last = Some(now);
+        let k = dt / crate::autoscroll::STEP_TIME;
+        // A data or text file: its editor moves, not the page list.
+        if let Some(edit) = self
+            .md
+            .as_ref()
+            .and_then(|m| m.edit.as_ref())
+            .filter(|e| e.lang.is_some())
+        {
+            edit.scroll_by(speed * k, speed_x * k);
+        } else if speed != 0.0 {
+            self.list.scroll_by(px(speed * k));
+            self.scrolled = true;
+        }
+        if speed_x != 0.0 && !self.is_code() {
+            self.pan_by(speed_x * k, cx);
+        }
+        if Style::get(cx).scroll_60hz {
+            self.glide_next_frame(cx);
+        } else {
+            window.request_animation_frame();
+        }
     }
 
     /// The password that opened the document, for tools that reopen the file.
@@ -1857,6 +2290,11 @@ impl Reader {
 
     pub fn is_markdown(&self) -> bool {
         self.md.is_some()
+    }
+
+    /// The document has opened (its facts are in): tools can work on it.
+    pub fn info_ready(&self) -> bool {
+        self.info.is_some()
     }
 
     pub fn is_pdf(&self) -> bool {
@@ -2222,7 +2660,7 @@ impl Reader {
         if self.md.is_some() {
             return self.md_element(ix, cx);
         }
-        let st = Style::get(cx).clone();
+        let st = self.shared_style(cx);
         let size = self.page_size(ix);
         let ppt = self.px_per_pt(ix);
         let (w, h) = (size.w * ppt, size.h * ppt);
@@ -2261,6 +2699,8 @@ impl Reader {
         // Corners scale with the page so they look the same at every zoom.
         let zoom = (ppt / PX_PER_PT_AT_100).clamp(0.5, 2.0);
         let radius = px(st.page_corners.radius() * zoom);
+        // In a spread, the corners at the spine stay square: the pages meet there.
+        let side = self.spread_side(ix);
         let pinching = self
             .pinch_until
             .is_some_and(|t| std::time::Instant::now() < t);
@@ -2382,10 +2822,12 @@ impl Reader {
             .bg(if self.is_book() {
                 st.c(|c| c.bg)
             } else {
-                gpui::white()
+                self.paper(cx)
             })
-            .rounded(radius)
-            .shadow(st.sheet())
+            .map(|d| round_outer(d, radius, side))
+            // A spread casts one shadow around both pages (`page_element`):
+            // a sheet's own would fall across its partner at the spine.
+            .when(!self.spread_shares_shadow(ix), |d| d.shadow(st.sheet()))
             .overflow_hidden()
             .relative()
             .cursor(if self.hand_on() {
@@ -2492,7 +2934,7 @@ impl Reader {
             .w_full()
             .flex()
             .justify_center()
-            .gap(px(GAP))
+            .gap(px(SPREAD_GAP))
             .pt(px(self.sheet_top_pad(ix)))
             .pb(px(GAP / 2.0))
             // Zoomed wider than the window: moved sideways (sheet_bounds
@@ -2503,11 +2945,24 @@ impl Reader {
             None => row.child(first),
             Some(p) => {
                 let second = self.page_sheet(p, window, cx);
-                if self.spread_rtl {
-                    row.child(second).child(first)
+                let (left, right) = if self.spread_rtl {
+                    (second, first)
                 } else {
-                    row.child(first).child(second)
-                }
+                    (first, second)
+                };
+                let st = Style::get(cx);
+                let zoom = (self.px_per_pt(ix) / PX_PER_PT_AT_100).clamp(0.5, 2.0);
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_start()
+                        .gap(px(SPREAD_GAP))
+                        .rounded(px(st.page_corners.radius() * zoom))
+                        .when(self.spread_shares_shadow(ix), |d| d.shadow(st.sheet()))
+                        .child(left)
+                        .child(right),
+                )
             }
         };
         // In a plain wrapper: a list item's own root ignores a relative
@@ -2810,6 +3265,7 @@ impl Render for Reader {
 impl Reader {
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = Style::get(cx).clone();
+        self.frame_style = Some(std::rc::Rc::new(st.clone()));
         // Settings › Reading › Text contrast changed: every page drawn with the old curve is
         // stale, and the cache is keyed by page and scale only, so drop them all (D31).
         if (st.text_gamma - self.text_gamma).abs() > 1.0e-3
@@ -2876,11 +3332,15 @@ impl Reader {
         for image in self.cache.take_evicted() {
             let _ = window.drop_image(image);
         }
+        for image in self.preview_released.drain(..) {
+            let _ = window.drop_image(image);
+        }
         if self.present.is_some() {
             self.glide = None;
             return self.present_view(window, cx);
         }
         self.glide_step(window, cx);
+        self.autoscroll_step(window, cx);
         // Markdown's text units are collected afresh as the blocks draw.
         if self.md.is_some() {
             self.md_sel.units.borrow_mut().clear();
@@ -3043,12 +3503,16 @@ impl Reader {
             }))
             .on_action(cx.listener(|r, _: &ToggleEdit, window, cx| r.toggle_edit(window, cx)))
             .on_action(cx.listener(|r, _: &Copy, _, cx| r.copy_selection(cx)))
+            .on_action(cx.listener(|r, _: &SelectAll, window, cx| r.select_all(window, cx)))
+            .on_action(cx.listener(|r, _: &Cut, window, cx| r.editor_cut(window, cx)))
+            .on_action(cx.listener(|r, _: &Paste, window, cx| r.editor_paste(window, cx)))
             .on_action(cx.listener(|r, _: &ClearSelection, _, cx| {
-                // Esc closes a footnote, then puts the pen down, then clears
-                // the selection, then stops reading aloud; with nothing left
-                // here it goes on to the window (which leaves Focus mode).
+                // Esc closes a link's preview or a footnote, then puts the pen
+                // down, then clears the selection, then stops reading aloud;
+                // with nothing left here it goes on to the window (which
+                // leaves Focus mode).
                 let selected = r.select.range().is_some() || r.md_sel.range().is_some();
-                if r.close_note(cx) {
+                if r.close_link_preview(cx) || r.close_note(cx) {
                 } else if r.markup.open {
                     r.toggle_markup(cx)
                 } else if selected {
@@ -3068,6 +3532,15 @@ impl Reader {
             .on_action(cx.listener(|r, _: &MarkupRedo, _, cx| r.markup_redo(cx)))
             .on_action(cx.listener(|r, _: &SaveMarks, _, cx| r.save_marks(cx)))
             .on_action(cx.listener(|r, _: &ToggleBookmark, _, cx| r.toggle_bookmark(cx)))
+            // Del with a mark picked deletes the mark; otherwise the
+            // workspace takes it (the file to the trash, GitHub #17).
+            .on_action(cx.listener(|r, _: &MoveToTrash, _, cx| {
+                if r.markup.selected.is_some() {
+                    r.delete_selected_mark(cx);
+                } else if !r.placing {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|r, _: &ReadAloud, _, cx| r.toggle_read_aloud(cx)))
             .on_action(cx.listener(|r, _: &StopReading, _, cx| r.stop_read_aloud(cx)))
             .on_action(cx.listener(|r, _: &HighlightSelection, _, cx| {
@@ -3077,6 +3550,34 @@ impl Reader {
             }))
             .on_action(cx.listener(|r, _: &FindNext, window, cx| r.find_step(true, window, cx)))
             .on_action(cx.listener(|r, _: &FindPrev, window, cx| r.find_step(false, window, cx)))
+            // Ctrl (Cmd) held while pointing at a link: its card, after a
+            // moment (`arm_peek`), so Ctrl+C or Ctrl+wheel never opens one.
+            .on_modifiers_changed(
+                cx.listener(|r, e: &gpui::ModifiersChangedEvent, window, cx| {
+                    let m = &e.modifiers;
+                    if layer::peek_held(m) && !m.shift && !m.alt {
+                        if let Some((ix, link)) = r.hover_link.clone() {
+                            r.arm_peek(ix, &link, window, cx);
+                        }
+                    } else {
+                        r.disarm_peek();
+                    }
+                }),
+            )
+            .capture_key_down(cx.listener(|r, e: &gpui::KeyDownEvent, _, cx| {
+                r.disarm_peek();
+                // Esc closes a floating card first, wherever focus is (the
+                // find field would otherwise take the first Esc).
+                if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
+                    if r.link_preview.is_some() {
+                        r.close_link_preview(cx);
+                        cx.stop_propagation();
+                    } else if r.note.is_some() {
+                        r.close_note(cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_action(cx.listener(|r, _: &HistoryBack, _, cx| r.history(true, cx)))
             .on_action(cx.listener(|r, _: &HistoryForward, _, cx| r.history(false, cx)))
             .on_mouse_down(
@@ -3096,7 +3597,24 @@ impl Reader {
                 MouseButton::Navigate(gpui::NavigationDirection::Forward),
                 cx.listener(|r, _, _, cx| r.history(false, cx)),
             )
-            .on_key_down(cx.listener(|r, e: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|r, e: &gpui::KeyDownEvent, window, cx| {
+                // A link's or a note's card is open: Enter goes there (unless
+                // one of its buttons has focus from Tab: it takes the Enter).
+                if e.keystroke.key == "enter"
+                    && !e.keystroke.modifiers.modified()
+                    && r.focus.is_focused(window)
+                {
+                    if r.link_preview.is_some() {
+                        r.go_to_preview(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if r.note.is_some() {
+                        r.go_to_note(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if r.placing && e.keystroke.key == "escape" {
                     r.stop_placing(cx);
                     cx.stop_propagation();
@@ -3118,6 +3636,13 @@ impl Reader {
                         }
                         _ => {}
                     }
+                }
+                // A text book: typing (not a shortcut) turns it into text to
+                // edit, where it was being read.
+                if r.is_text_book() && r.focus.is_focused(window) && starts_typing(&e.keystroke) {
+                    r.start_text_edit(cx);
+                    cx.stop_propagation();
+                    return;
                 }
                 r.wake_dock(cx)
             }))
@@ -3160,6 +3685,7 @@ impl Reader {
                 r.editor_mouse_move(e, window, cx);
                 if let Some(a) = r.autoscroll.as_mut() {
                     a.moved(e.position, e.pressed_button == Some(MouseButton::Middle));
+                    cx.notify();
                 }
                 r.wake_dock(cx);
                 if let Some(last) = r.hand_drag {
@@ -3200,6 +3726,14 @@ impl Reader {
                         cx.notify();
                     }
                 }
+                if let Some(g) = r.md_coldrag.clone() {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        r.md_coldrag_to(&g, f32::from(e.position.x), cx);
+                    } else {
+                        r.md_coldrag = None;
+                        cx.notify();
+                    }
+                }
                 if r.md_sel.dragging {
                     if e.pressed_button == Some(MouseButton::Left) {
                         r.md_select_move(e.position, cx);
@@ -3207,13 +3741,8 @@ impl Reader {
                         r.md_sel.dragging = false;
                     }
                 }
-                if r.dragging {
-                    if e.pressed_button == Some(MouseButton::Left) {
-                        r.seek_x(e.position.x, cx);
-                    } else {
-                        r.dragging = false;
-                    }
-                }
+                // The scrubber's drag is followed by the track itself
+                // (`track_element`), wherever the pointer goes.
                 if r.bar_grab.is_some() {
                     if e.pressed_button == Some(MouseButton::Left) {
                         r.bar_drag_to(e.position.y, cx);
@@ -3236,6 +3765,9 @@ impl Reader {
                     r.select_up();
                     r.md_sel.dragging = false;
                     if r.md_hdrag.take().is_some() {
+                        cx.notify();
+                    }
+                    if r.md_coldrag.take().is_some() {
                         cx.notify();
                     }
                     r.markup_up(cx);
@@ -3266,8 +3798,8 @@ impl Reader {
             }))
             .on_action(cx.listener(|r, _: &ToggleHand, _, cx| r.toggle_hand(cx)))
             .on_action(cx.listener(|r, _: &ScreenUp, _, cx| r.glide_by(-r.viewport.1 * 0.9, cx)))
-            .on_action(cx.listener(|r, _: &ZoomIn, _, cx| r.step_zoom(true, cx)))
-            .on_action(cx.listener(|r, _: &ZoomOut, _, cx| r.step_zoom(false, cx)))
+            .on_action(cx.listener(|r, _: &ZoomIn, _, cx| r.step_zoom(true, None, cx)))
+            .on_action(cx.listener(|r, _: &ZoomOut, _, cx| r.step_zoom(false, None, cx)))
             .on_action(cx.listener(|r, _: &FitPage, _, cx| r.set_zoom(ZoomMode::FitPage, cx)))
             .on_action(cx.listener(|r, _: &FitWidth, _, cx| r.set_zoom(ZoomMode::FitWidth, cx)))
             .on_action(cx.listener(|r, _: &ActualSize, _, cx| r.set_zoom(ZoomMode::ActualSize, cx)))
@@ -3282,7 +3814,10 @@ impl Reader {
                 })
                 .size_full();
                 // Editing Markdown: the source beside the live preview.
+                let code = self.is_code();
                 let body = match self.editor_view(&st, window, cx) {
+                    // A data or text file: the editor alone.
+                    Some(editor) if code => editor,
                     Some(editor) => div()
                         .flex()
                         .size_full()
@@ -3316,7 +3851,7 @@ impl Reader {
                         }
                     }))
                     .child(body)
-                    .children(self.scroll_bar(&st, cx))
+                    .children(if code { None } else { self.scroll_bar(&st, cx) })
                     .children(status.map(|s| div().absolute().inset_0().child(s)))
             })
             .children(self.status_bar(&st, cx))
@@ -3329,17 +3864,41 @@ impl Reader {
                     .inset_0()
                     .on_scroll_wheel(cx.listener(|r, e: &ScrollWheelEvent, _, cx| {
                         r.scrolled = true;
+                        // The page moves under the floating cards: they close.
+                        r.disarm_peek();
+                        if r.link_preview.is_some() {
+                            r.close_link_preview(cx);
+                        }
+                        cx.emit(ReaderEvent::CloseLookup);
+                        // A data or text file: the editor scrolls itself. (The
+                        // page list it replaced keeps the bounds it had while
+                        // loading, which would take the wheel for no one.)
+                        // Ctrl+wheel sizes its text, a step per notch (a
+                        // touchpad's fine steps add up to one).
+                        if r.is_code() {
+                            if e.modifiers.control || e.modifiers.platform {
+                                let dy = f32::from(e.delta.pixel_delta(px(40.0)).y);
+                                r.text_zoom_acc += dy;
+                                while r.text_zoom_acc.abs() >= 40.0 {
+                                    let up = r.text_zoom_acc > 0.0;
+                                    r.text_zoom_acc -= if up { 40.0 } else { -40.0 };
+                                    cx.emit(ReaderEvent::TextSize(if up { 1.0 } else { -1.0 }));
+                                }
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
                         if e.modifiers.control || e.modifiers.platform {
                             // A pinch (touch screen, touchpad): fine steps,
                             // 200 px for each e-fold of the zoom.
                             if let gpui::ScrollDelta::Pixels(by) = e.delta {
-                                r.pinch_zoom((f32::from(by.y) / 200.0).exp(), cx);
+                                r.pinch_zoom((f32::from(by.y) / 200.0).exp(), Some(e.position), cx);
                                 cx.stop_propagation();
                                 return;
                             }
                             let dy = f32::from(e.delta.pixel_delta(px(20.0)).y);
                             if dy.abs() > 0.5 {
-                                r.step_zoom(dy > 0.0, cx);
+                                r.step_zoom(dy > 0.0, Some(e.position), cx);
                             }
                             cx.stop_propagation();
                             return;
@@ -3366,20 +3925,19 @@ impl Reader {
                         let gpui::ScrollDelta::Lines(lines) = e.delta else {
                             return;
                         };
-                        let st = Style::get(cx);
-                        if !(st.smooth_scroll && st.animations)
-                            || lines.x != 0.0
+                        if lines.x != 0.0
                             || lines.y == 0.0
                             || r.present.is_some()
                             || !r.list.viewport_bounds().contains(&e.position)
                         {
                             return;
                         }
-                        // The list's own step: 20 px a line.
-                        r.glide_by(-lines.y * 20.0, cx);
+                        // At once when smooth scrolling is off.
+                        r.glide_by(-lines.y * WHEEL_LINE, cx);
                         cx.stop_propagation();
                     })),
             )
+            .children(self.sticky_hbar(&st, cx))
             .children(self.page_nav(&st, window, cx))
             .children(self.dock_view(&st, inset, window, cx))
             .children(self.edit_button(&st, cx))
@@ -3388,6 +3946,8 @@ impl Reader {
             .children(self.markup_bar(&st, window, cx))
             .children(self.writer(&st, cx))
             .children(self.note_view(&st, cx))
+            .children(self.link_preview_view(&st, cx))
+            .children(self.back_hint_view(&st, cx))
             .into_any_element()
     }
 }
@@ -3425,7 +3985,14 @@ impl Reader {
             } else {
                 (fraction * 100.0).round() as u32
             };
-            let read = div().child(format!("{percent} %")).into_any_element();
+            // As wide as "100 %" whatever it says, the number to the right,
+            // so the dock doesn't grow when it reaches 100.
+            let read = div()
+                .min_w(px(40.0))
+                .flex()
+                .justify_end()
+                .child(format!("{percent} %"))
+                .into_any_element();
             // Markdown has no pages: the same styles, in how far through it
             // you are, and the steppers move a screen at a time.
             return Some(match st.page_nav {
@@ -3447,7 +4014,17 @@ impl Reader {
                         .into_any_element(),
                 ],
                 PageNav::Counter => vec![read],
-                _ => vec![self.track_element(st, cx), read],
+                // The track comes first here: room before it, so the knob
+                // at 0 % (it sits half past the track's start) isn't
+                // against the dock's edge.
+                _ => vec![
+                    div()
+                        .pl(px(10.0))
+                        .pr(px(4.0))
+                        .child(self.track_element(st, cx))
+                        .into_any_element(),
+                    read,
+                ],
             });
         }
         let field = self.page_field(st, window, cx);
@@ -3526,7 +4103,7 @@ impl Reader {
                 place.right(px(22.0)).child(body)
             } else {
                 // Editing Markdown: centred on the preview, off the source.
-                dock::over_preview(place, self.is_editing())
+                dock::over_preview(place, self.is_editing() && !self.is_code())
                     .right_0()
                     .flex()
                     .justify_center()
@@ -3630,11 +4207,49 @@ impl Reader {
                 }),
             )
             .child(
-                canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                canvas(move |bounds, _, _| cell.set(Some(bounds)), {
+                    // A drag that starts on the track follows the pointer
+                    // anywhere in the window: the dock floats over the pages,
+                    // so the page area never saw the pointer move over it
+                    // and a drag did nothing (only clicks jumped).
+                    let this = cx.entity().downgrade();
+                    move |_, _, window, _| {
+                        let reader = this.clone();
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx: &mut App| {
+                            if phase != gpui::DispatchPhase::Bubble {
+                                return;
+                            }
+                            let Some(r) = reader.upgrade() else { return };
+                            if !r.read(cx).dragging {
+                                return;
+                            }
+                            r.update(cx, |r, cx| {
+                                if e.pressed_button == Some(MouseButton::Left) {
+                                    r.seek_x(e.position.x, cx);
+                                } else {
+                                    r.dragging = false;
+                                }
+                            });
+                        });
+                        let reader = this.clone();
+                        window.on_mouse_event(
+                            move |_: &gpui::MouseUpEvent, phase, _, cx: &mut App| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                if let Some(r) = reader.upgrade()
+                                    && r.read(cx).dragging
+                                {
+                                    r.update(cx, |r, _| r.dragging = false);
+                                }
+                            },
+                        );
+                    }
+                })
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
             .child(
                 div()
@@ -3735,11 +4350,57 @@ pub fn code_color(st: &Style, kind: kitab_md::TokenKind) -> gpui::Hsla {
 }
 
 /// Files Kitab reads as Markdown.
+/// Round `el`'s corners, but not those at the spine of a spread: the left
+/// page keeps its left corners round, the right page its right ones.
+fn round_outer<E: Styled>(el: E, radius: Pixels, side: Option<bool>) -> E {
+    match side {
+        None => el.rounded(radius),
+        Some(true) => el.rounded_tl(radius).rounded_bl(radius),
+        Some(false) => el.rounded_tr(radius).rounded_br(radius),
+    }
+}
+
+/// A key that starts editing a text book: a printable character with no
+/// Ctrl, Alt or Cmd, and not one of the reader's own one-key shortcuts
+/// (j, k, n, p, h, /, space…), which keep working.
+fn starts_typing(k: &gpui::Keystroke) -> bool {
+    let m = &k.modifiers;
+    if m.control || m.alt || m.platform || m.function {
+        return false;
+    }
+    let Some(ch) = k.key_char.as_deref() else {
+        return false;
+    };
+    let mut chars = ch.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !c.is_control()
+        && !c.is_whitespace()
+        && !matches!(k.key.as_str(), "j" | "k" | "n" | "p" | "h" | "/")
+}
+
+/// The language of a data file that opens straight into the editor
+/// (`.json`, `.ini`, `.env`, `.log`…). A `.txt` opens as a book.
+pub fn code_lang(path: &std::path::Path) -> Option<kitab_md::code::Lang> {
+    let book = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+    kitab_md::code::Lang::from_path(path).filter(|_| !book)
+}
+
+/// Whether the file opens in Kitab's own flowing reader: Markdown, or
+/// AsciiDoc ([`kitab_md::Syntax`] picks the parser).
 pub fn is_markdown_path(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
-        .is_some_and(|e| matches!(e.as_str(), "md" | "markdown" | "mdown" | "mkd" | "mkdn"))
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx"
+            ) || kitab_md::ASCIIDOC_EXTENSIONS.contains(&e.as_str())
+        })
 }
 
 #[cfg(test)]
@@ -3760,6 +4421,75 @@ mod page_field_tests {
 /// Whether an arrow key moves forward through the book.
 fn page_arrow_goes_forward(right: bool, right_to_left: bool) -> bool {
     right != right_to_left
+}
+
+#[cfg(test)]
+mod glide_pace_tests {
+    use super::GlidePace;
+
+    /// Frames built a little early or late around a 160 Hz beat (as
+    /// measured while scrolling: 7.8 ms, then 4.5 ms, ...).
+    fn jittery(n: usize) -> Vec<f32> {
+        let p = 1.0 / 160.0;
+        (0..n)
+            .map(|i| p + [0.0015, -0.0015, 0.0008, -0.0008, 0.0][i % 5])
+            .collect()
+    }
+
+    #[test]
+    fn it_learns_the_screen_and_steps_whole_frames_of_it() {
+        let mut pace = GlidePace::default();
+        for raw in jittery(60) {
+            pace.step_time(Some(raw));
+        }
+        assert!(
+            (pace.period - 1.0 / 160.0).abs() < 0.0003,
+            "{}",
+            pace.period
+        );
+        // Learned, every frame steps the same time however early or late it
+        // was built: the motion keeps to the screen's beat.
+        let steps: Vec<f32> = jittery(10)
+            .into_iter()
+            .map(|raw| pace.step_time(Some(raw)))
+            .collect();
+        let (lo, hi) = steps
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
+        assert!(hi - lo < 0.0003, "{steps:?}");
+        // A missed frame counts as two.
+        let two = pace.step_time(Some(2.0 / 160.0 + 0.001));
+        assert!((two - 2.0 / 160.0).abs() < 0.0005, "{two}");
+    }
+
+    #[test]
+    fn it_settles_on_a_fast_screen_within_a_few_frames() {
+        // From the 60 Hz guess: the first jittery 160 Hz frames put it close.
+        let mut pace = GlidePace::default();
+        for raw in jittery(3) {
+            pace.step_time(Some(raw));
+        }
+        let off = (pace.period * 160.0 - 1.0).abs();
+        assert!(off < 0.15, "{}", pace.period);
+        // At 60 frames a second on a 160 Hz screen (every third frame).
+        let mut pace = GlidePace::default();
+        for _ in 0..5 {
+            pace.step_time(Some(3.0 / 160.0));
+        }
+        let step = pace.step_time(Some(3.0 / 160.0 + 0.0008));
+        assert!((step - 3.0 / 160.0).abs() < 0.001, "{step}");
+    }
+
+    #[test]
+    fn the_first_step_is_one_frame() {
+        let mut pace = GlidePace {
+            period: 1.0 / 160.0,
+            ..GlidePace::default()
+        };
+        assert_eq!(pace.step_time(None), 1.0 / 160.0);
+        // A long pause (the window was hidden) is capped, not a jump.
+        assert!(pace.step_time(Some(5.0)) <= 0.05);
+    }
 }
 
 #[cfg(test)]

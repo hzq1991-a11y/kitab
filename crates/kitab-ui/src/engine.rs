@@ -68,6 +68,9 @@ pub enum PageOp {
     Move(Vec<u32>, u32),
     /// Pages and degrees clockwise.
     Rotate(Vec<u32>, i32),
+    /// The new PDF's pages, in order: each an original page and the degrees
+    /// to turn it clockwise. Pages left out are deleted.
+    Arrange(Vec<(u32, i32)>),
     /// A smaller copy: pictures scaled down as much as this says.
     Compress(Shrink),
     /// Page numbers, starting at this one.
@@ -306,5 +309,10 @@ pub trait DocEngine: Send + Sync + 'static {
     /// The document's tab went out of sight: close any extra handles kept
     /// to render it faster (they open again on the next render).
     fn release_extra(&self, _doc: DocHandle) {}
+    /// Whether pages are being drawn right now: background work (library
+    /// search's text) waits, so it never slows scrolling.
+    fn rendering(&self) -> bool {
+        false
+    }
     fn close(&self, doc: DocHandle);
 }

@@ -118,7 +118,7 @@ impl Reader {
                 div()
                     .w(px(THUMB_W))
                     .h(px(h.min(THUMB_W * 1.45)))
-                    .bg(gpui::white())
+                    .bg(self.paper(cx))
                     .rounded(px(3.0))
                     .overflow_hidden()
                     .border_2()

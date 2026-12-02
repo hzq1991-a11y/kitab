@@ -7,6 +7,238 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-01
+
+Home's shelves sort the way you want, by title, file name or date, and cards can show file names. A collection made from a folder now keeps in step with it. And Settings › Advanced backs up your settings and library to one file, ready to restore after a reinstall or on a new computer.
+
+### Added
+- **Sort any shelf** ([#39](https://github.com/t21dev/kitab/issues/39)): All, Favourites, In progress, Finished and each collection have a sort button on the right of Home's shelf row: Recently opened, Title, File name, Recently added or Recently changed. Each shelf remembers its own; numbers sort as numbers ("Part 2" before "Part 10").
+- **Show file names** (Settings › Home): cards on Home name each book by its file name instead of the title inside it, in Covers and List.
+- **Collections that follow their folder** ([#38](https://github.com/t21dev/kitab/issues/38)): a collection made with + From folder, or given one with Add a folder…, keeps in step with it. New files join it and files gone from the folder leave it (the collection, never the library or the disk). Such collections wear a link on their chip. They sync a moment after start-up, and **Sync folders** on Home (or the collection's right-click menu) syncs them now. A folder on a drive that isn't connected is left alone. Stop following its folder ends it; the documents stay. Collections made from a folder before this version can follow it again with Add a folder….
+- **Back up and restore** ([#40](https://github.com/t21dev/kitab/issues/40)), in Settings › Advanced › Backup: one `.zip` with your settings, shortcuts, library, collections, reading places, bookmarks, notes and trusted certificates (not the documents themselves). Restore checks the file and swaps it in the next time Kitab opens, keeping what it replaced in `before-restore/` in the data folder. A backup from another user folder (a new computer, a new user name) has its paths moved to this one.
+- **A moved folder follows in one go**: after Locate… finds a missing book somewhere new, Kitab offers to update the other missing books that moved the same way (a drive with a new letter, a renamed folder), with their watched folders and collections.
+
+## [1.9.0] - 2026-12-01
+
+Kitab reads more than books and PDFs now. AsciiDoc and MDX open like Markdown; JSON, logs, settings files, `.env`, CSV, subtitles and two dozen other text formats open straight into an editor with syntax colours, folding, find and a minimap; and a `.txt` book turns into its text when you start typing. Every new type has its own document icon and its place in Settings › File types.
+
+### Added
+
+#### New document formats
+- **AsciiDoc** (`.adoc`, `.asciidoc`) opens like Markdown, with the outline, find, print, read aloud, the editor beside a live preview, live reload and file-manager thumbnails. Kitab reads the document header (title, authors, revision), sections (with Asciidoctor's ids and `:sectnums:`), admonitions, tables (PSV, CSV and DSV, with `cols`, header rows and column spans), bullet, numbered, check and description lists with `+` continuations, listings with syntax colours, literal, quote, verse, sidebar, example and collapsible blocks, images, footnotes, links and cross references, `kbd:`, `btn:` and `menu:`, attributes and `ifdef`/`ifndef`/`ifeval`, STEM (LaTeX) math and Mermaid diagrams. `include::` shows as a link to the file and is never read, and AsciiDoc's raw HTML goes through the same allow-list as Markdown's.
+- **MDX** (`.mdx`) opens like Markdown, with the outline, editor and live reload. Imports, exports and `{/* comments */}` are left out, the Markdown inside components shows as written, and a component with nothing inside (`<Chart />`) shows as its name. Nothing in the file runs.
+
+#### Text and data files, in an editor
+- **JSON, logs, settings files, `.env` and more open straight into an editor**, with no Edit button: line numbers, syntax colours, undo, Ctrl+S to save, find (Ctrl+F), a right-click menu (undo, redo, cut, copy, paste, select all, save, the file's path and folder) and a dot on the tab while something is unsaved.
+- The formats, each named in the tab, the toolbar and the status bar ("TOML", "Git ignore list", "systemd service", "Subtitles"…) and coloured by what it is:
+  - JSON and its relatives: `.json`, `.jsonc`, `.json5`, `.geojson`, `.webmanifest`, `.har`, `.code-workspace`, `.jsonl` and `.ndjson`, and `.babelrc`, `.eslintrc`, `.prettierrc` and the like;
+  - settings: `.ini`, `.cfg`, `.conf`, `.toml`, `.properties`, `.editorconfig`, `.gitconfig`, `.gitmodules`, `.npmrc`; Linux `.desktop` files and systemd `.service`, `.timer`, `.socket` and `.mount` units; Windows `.inf`, `.url` and `.reg` files;
+  - `.env` files (`.env`, `.env.local`, `prod.env`), logs, CSV and TSV (separators, numbers and quoted fields coloured), `.srt` and `.vtt` subtitles, `.gitignore`-style lists, and files with no extension such as `LICENSE`, `hosts` and `fstab`.
+- **JSON folds**: objects and arrays fold and unfold from the arrows beside the line numbers (or Fold all from the right-click menu), and a note says where JSON stops being valid (it still saves as written).
+- **A minimap** down the right edge shows the whole file in its colours, with a box around what's on screen: click or drag it to jump. A long file is drawn as a sample, so a 100,000-line log draws no more than a short one.
+- **Logs follow the file**: a file being written to updates on its own while nothing in it is unsaved.
+- **Its own font and size**: the dock's typography button and Settings › Reading › Text file font choose the typeface (until then, the code font) and the size; Ctrl+wheel, Ctrl+= and Ctrl+- make the text bigger or smaller.
+- The sidebar and the dock's page slider, zoom and back/forward stay out of the way for these files, the status bar shows the caret's line and column, and the tab shows the whole file name (`settings.json`, `.env`).
+- **Private by default**: these files are never added to Home or to folder scans, and `.env` files never get a thumbnail, in Kitab or in a file manager, so their secrets stay out of sight.
+- **Edit a text file you're reading**: a `.txt` still opens as a book. Start typing (or press Ctrl+E) and it turns into its text, ready to edit near where you were reading; Back to book (or Esc) returns to the book at the same place, with your saved changes.
+
+#### Everywhere
+- **Document icons and file types for every new format**: AsciiDoc, MDX, JSON, JSON Lines, GeoJSON, logs, settings files, TOML, properties, `.env`, CSV, TSV, systemd units, `.desktop` entries, `.inf`, `.url` and `.reg` files, ignore lists and subtitles each have their own document icon and a row in Settings › File types. Kitab can be the app for AsciiDoc; for the text and data files it is offered under Open with, and never takes them over. The Microsoft Store package leaves out `.url`, `.reg` and `.inf`, which Windows keeps for itself.
+- **Select all**: Ctrl+A (Cmd+A on a Mac), or Edit › Select all, selects all the text of a PDF, book, Markdown document or file being edited, and Ctrl+C then copies all of it (up to 5,000 pages), including Markdown not scrolled to yet.
+- **Unsaved changes show on the tab** as a dot where its close button sits (the close button comes back under the pointer), for every kind of document: text and data files, Markdown and AsciiDoc being edited, filled-in PDF forms and removed annotations.
+
+### Changed
+- Edit › Edit Markdown is now Edit text, for Markdown, AsciiDoc and text files alike, and the editor's tooltips say "file" rather than "Markdown".
+- Tables without a header row (common in AsciiDoc) draw and print without an empty first row.
+
+### Fixed
+- Editing Markdown on a Mac, Cmd+A, C, X, V, Z, Y and S work in the editor (they needed Ctrl).
+- Ctrl+X and Ctrl+V reach the Markdown editor after a click on its toolbar.
+- The dock's hide arrow, and its handle, work while a file is being edited.
+
+## [1.8.3] - 2026-11-30
+
+### Changed
+- **Smoother scrolling**: the mouse wheel's glide keeps to your screen's refresh rate (60, 120, 144, 165 Hz and so on), so pages and Markdown move evenly instead of with a slight shake, and the first turn of the wheel no longer jumps further than the rest.
+- **Middle-click scrolling** moves a little on every frame instead of in jumps of up to 60 pixels at an uneven beat, at the same speeds as before.
+- **Tab bar:** the arrows for tabs hidden past an edge sit beside the tabs instead of over them, as plain chevrons that dim when there's nothing more that way, so pointing at one no longer lights up a tab. Settings › Appearance › Tabs › Show arrows when tabs don't fit hides them (on by default). The arrows and the mouse wheel over the tabs glide the row instead of jumping, and pinned tabs show a pin.
+- The slider in the dock can be dragged as well as clicked, it has room at both ends, and the percentage beside it no longer makes the dock wider when it reaches 100 %.
+- Form fields have a faint outline in your accent colour, so a form that draws no boxes of its own still shows where to fill in.
+
+### Fixed
+- Markdown editor: a click a few hundred lines down a file placed the caret on the line above the one clicked.
+
+## [1.8.2] - 2026-11-30
+
+### Changed
+- **Tab bar:** when tabs are hidden past an edge, an arrow there brings them into view. Picking a tab that is already in full view no longer moves the row of tabs.
+- **Look up:** a word with several Wikipedia meanings ("Preview may refer to:") lists them, grouped as on Wikipedia, rather than only that first line, whether the word was found by its exact title or by Wikipedia's search. Click a meaning to read its article in the card; the arrow at its top goes back to the list.
+- Floating cards: Esc closes a card first, even while the find field has focus. Up and Down scroll the Look up card's text (the other page keys still go to the page), and the cards' buttons can be reached with Tab.
+- The keyboard's row in menus, the menu bar and the command palette, and picked toggles (markup tools and sizes, print options), stand out more, in dark themes especially.
+- Markdown editor: the caret's line stays clear of the sideways scroll bar at the bottom.
+- Library search reads a new document's text only while no pages are being drawn, so it never slows scrolling just after a large document opens.
+- Crash recovery no longer copies an edited Markdown file's text every three seconds while nothing has changed, and drawing pages, Markdown and pen strokes copies less on every frame.
+
+## [1.8.1] - 2026-11-30
+
+### Changed
+- Scrolling with the contents list open is much lighter: the list draws only the entries in view, and is built again only when the highlighted entry changes, not on every page. Scrolling a large Markdown file or a long book with the sidebar open takes about half the CPU it did.
+- **Link previews** open once Ctrl (Cmd on a Mac) has been held over a link for a moment, so Ctrl+C, Ctrl+F or Ctrl+wheel over a link no longer opens a card, and pointing at a link no longer takes focus from the find field.
+- Floating cards: scrolling or zooming closes a link's preview or the Look up card, and only one is open at a time. Enter follows the card (Go there, Go to note, Open in browser). A footnote's card looks like a link's preview. Buttons on the cards look like buttons, and a long title shows in full on hover. The Look up card opens below the selected text rather than over it, a failed lookup has **Try again**, and the keys that move through a document (arrows, Page Up and Down, Space, Home, End) close the card and go on to the page.
+- While **Private reading** is on, an icon in the title bar says so; click it to turn Private reading off. The command palette has Private reading on or off, and library search says documents opened meanwhile aren't added.
+- The tab close button is a larger target, and on a narrow tab it no longer shows a square of a different shade.
+- With animations off, a setting found by search is marked without fading.
+
+### Fixed
+- The Markdown editor's undo history kept a full copy of the file for every Backspace, Delete or Enter (up to 200 of them): in a 1 MB file, 200 Backspaces took about 200 MB. It now keeps only what changed, a few bytes each, and a key press no longer copies or rescans the whole file.
+- The Markdown editor no longer jumps a whole screen when the caret moves past the bottom edge (Enter or Down on the last line in view); it scrolls just enough.
+- A failed Markdown save showed in green and disappeared after three seconds. It now shows in red until the next edit or save.
+- Pages no longer flash white before they are drawn in the Dark, Soft grey and theme page colours.
+- The keyboard highlight in menus, the menu bar and the command palette is visible in dark themes.
+- Graphics memory kept after use is freed: deep zoom's tiles in a hidden or closed tab (up to 128 MB a tab), Mermaid diagrams drawn at earlier zoom levels, and the page previews of Page tools and Combine once they close.
+- Back to page N no longer covers the markup toolbar.
+- Mac: shortcuts in Settings' descriptions say Cmd, not Ctrl.
+- Markdown: a picture's file is looked for at most every two seconds and math is read once, not on every frame.
+
+## [1.8.0] - 2026-11-30
+
+### Added
+- **Look up** selected text from the right-click menu: Wikipedia, Wiktionary, Google, DuckDuckGo, Bing, and translation with Google Translate or DeepL, each with its logo, opening in your browser ([#35](https://github.com/t21dev/kitab/issues/35), [#33](https://github.com/t21dev/kitab/issues/33)). Settings › Reading › Look up chooses which sites are listed, the language for Wikipedia, Wiktionary and translations (your computer's by default), or turns it off. Not offered where a document forbids copying its text.
+- **Wikipedia and Wiktionary inside Kitab**: turn on Settings › Reading › Look up › Show Wikipedia and Wiktionary inside Kitab, and they open in a card beside the page instead of the browser: the article's summary, or the word's meanings, pronunciation and origin. While it loads, the card shows the shape of the text to come. Off by default, since Kitab then asks the wiki itself.
+- Flatpak: network access, for the Wikipedia and Wiktionary card (and remote images you allow in a file).
+- **Private reading**, in Settings › Reading: Kitab doesn't remember what you read. Tabs aren't reopened (it starts on Home), files you open stay out of Recent and the library, and no reading position, reading time or search index is saved. Bookmarks and highlights last until the file closes; in a PDF, Save writes highlights into the file, and Kitab asks before closing one with unsaved highlights. Off by default; turning it on explains all this first. History from before stays until you clear it (Settings › Advanced).
+
+- **See where a link goes without going** ([#36](https://github.com/t21dev/kitab/issues/36)): hold Ctrl (Cmd on a Mac) and point at a link to another place in a PDF, or Ctrl+click or right-click it, and a small card shows where it goes: a citation's reference as text, or a figure, a table or a section as that part of its page (trimmed to what's on it, in your page colour, with a mark where the link lands), with **Go there**. Esc closes it. On by default; Settings › Reading › Link previews turns it off. A link's tooltip says how to preview it.
+- After following a link within a PDF, **Back to page N** floats at the top for a few seconds (Alt+Left works too).
+
+### Changed
+- Editing Markdown, the source and the preview scroll together ([#37](https://github.com/t21dev/kitab/issues/37)): scroll either side and the other shows the same place, matched through each block's source lines, and both reach the end together. The preview shades the block with the caret's line, as the editor shades the line, and clicking a block in the preview puts the source's caret on it.
+
+### Fixed
+- macOS: Kitab no longer takes `.cbz`, `.cbr` and `.cb7` files over from other comic readers, which cost them their cover thumbnails in Finder. Kitab now uses the identifiers those apps share for comic archives ([#34](https://github.com/t21dev/kitab/issues/34)).
+
+## [1.7.1] - 2026-11-28
+
+### Added
+- Markdown in any font on your computer: Settings › Reading › Markdown typeface › **Other font**. The dock's Aa button goes round System, Serif, Mono and your font, and the font is remembered when you switch back to a preset.
+- **Show all fonts** at the end of the Code font list, for a monospace font whose name doesn't say so.
+
+- Scoop: when Kitab installed with Scoop has an update, the Update dialog and Settings › About offer **Copy update command** (`scoop update kitab`) instead of the download page.
+
+### Changed
+- Markdown's **Mono** typeface uses your code font, so text and code match.
+- Scoop: the `kitab` command is the terminal program, so `kitab help` and the tools print their output, and `kitab report.pdf` still opens Kitab. `scoop uninstall kitab` takes off the file types and right-click tools that open that copy. A new Scoop version reaches `scoop update` within minutes of the release.
+- Newer libraries: SQLite (library database), the DjVu and 7-Zip readers and the XML parser.
+
+### Fixed
+- Uninstalling on Windows takes away Kitab's right-click tools too. Removing a copy (the setup's uninstaller, or Scoop) leaves the file types and right-click tools of another Kitab on the computer alone, rather than removing them.
+
+## [1.7.0] - 2026-11-28
+
+### Added
+- **Edit the text of annotations a PDF already has**: notes, text boxes and highlight comments, including ones made in another app. Click one with the Select tool, or the edit button on its row in the Marks panel, and change the text where it opens. Save (Ctrl+S) writes it into the annotation itself, keeping its author, date and replies. Until then the Marks panel says "Text changed", and **Keep its own text** takes the change back.
+- Long text in the Marks panel shows its first three lines, with **Show more** for the rest.
+- **Soft grey** in Settings › Reading › Page colour turns white paper light grey and keeps text and pictures as they are, for less glare ([#30](https://github.com/t21dev/kitab/issues/30)).
+
+### Changed
+- One notch of the mouse wheel scrolls the pages further (about 100 pixels, as a web browser does), and smooth scrolling glides for longer, easing out instead of stopping short ([#30](https://github.com/t21dev/kitab/issues/30)). With smooth scrolling off, the wheel moves the same distance at once.
+- On Windows, Kitab installs to Program Files for everyone on the computer, so Setup and updates ask for administrator permission. A copy installed by 1.6.3 or older (in your AppData folder) moves there by itself. Your file types, thumbnails, right-click tools, the `kitab` command, desktop icon and taskbar pin carry over. Settings, the library and reading positions stay where they are.
+
+## [1.6.3] - 2026-11-27
+
+### Added
+- **Pin tabs.** Right-click a tab and choose **Pin tab** (or Pin or unpin tab in the command palette) to keep it at the front of the tab bar, always in view however many tabs are open. Up to 3 tabs can be pinned. Pinned tabs come back pinned the next time Kitab opens, Close other tabs and Close tabs to the right leave them open, and with the tabs in the sidebar they're listed first with a pin.
+
+## [1.6.2] - 2026-11-27
+
+### Added
+- A Markdown table (or code block) wider than the page and taller than the window gets its sideways scroll bar pinned to the bottom of the reading area, above the dock, while its own bar is out of sight. No more scrolling to the end of a long table to scroll it sideways.
+- Pointing at a Markdown table's header shows every column edge, so it's clear where to drag to resize a column.
+
+## [1.6.1] - 2026-11-27
+
+### Added
+- Markdown tables: drag the right edge of a column's header to make it wider or narrower (the pointer turns into the column-resize arrows). The other columns keep their width, and a table wider than the page scrolls sideways. Double-click an edge for the widths Kitab chose. The widths stay while the file is open.
+- When there are more tabs than fit, the tab bar's edge fades out with a thin divider on whichever side has tabs scrolled out of view, instead of the last tab looking cut off.
+- A thin divider between tabs, as in a web browser, so it's clear where one title ends and the next begins. It hides beside the open tab and under the pointer.
+
+### Fixed
+- Selecting text in a Markdown table cell reaches its last character. The selection now ends at the character boundary nearest the pointer, instead of at the start of the character under it.
+
+## [1.6.0] - 2026-11-27
+
+### Added
+- **Two pages** and **Book view** for EPUB, MOBI, FB2 and other books: each page is laid out at half the width, side by side ([#32](https://github.com/t21dev/kitab/issues/32)). Ctrl+7, Ctrl+8, the dock and the View menu all work; Ctrl+6 goes back to one page.
+- The AppImage carries update information, and each release has its `.zsync` file, so AppImageUpdate, Gear Lever and AppImageLauncher update it by downloading only what changed.
+
+### Changed
+- Settings › Appearance › Toolbar says which buttons show only for some files (the hand tool only for PDFs, comics, XPS and DjVu, for example), instead of leaving them out of the dock without a word ([#32](https://github.com/t21dev/kitab/issues/32)).
+
+### Fixed
+- On Windows, pen and highlighter strokes are smooth and anti-aliased while you draw them, instead of jagged until saved ([#31](https://github.com/t21dev/kitab/issues/31)). A fast stroke curves instead of turning sharp corners, and is saved into the PDF the same way.
+- On Linux (X11), Kitab opens maximized again when it was maximized when you closed it.
+
+## [1.5.1] - 2026-11-24
+
+### Fixed
+- **+ From folder** on Home takes comics kept as `.zip` ([#10](https://github.com/t21dev/kitab/issues/10)). A zip counts as a book when most of its files are pictures; a zip of anything else is still left out.
+- Zooming with Ctrl+wheel, or a pinch, keeps the part of the page under the pointer where it is, instead of the pages also scrolling ([#29](https://github.com/t21dev/kitab/issues/29)). Ctrl+Plus and Ctrl+Minus keep the middle of the window in place.
+- On Windows, a maximized Kitab fills the whole screen when the taskbar hides itself, with no row of desktop showing along the bottom ([#28](https://github.com/t21dev/kitab/issues/28)). The taskbar still slides in when you point at that edge.
+
+## [1.5.0] - 2026-11-24
+
+### Added
+- **Arrange pages**: remove, reorder and rotate a PDF's pages in one grid of page previews. Drag pages to move them (the grid scrolls when you drag to its edge), turn or delete them with the buttons on each page, select several with Ctrl or Shift, and undo with Ctrl+Z. It replaces Remove pages, Reorder pages and Rotate pages in Page tools and on the right-click menu, and saves a new file.
+- **Save as PDF** for Markdown files (⋯ › Save as PDF…, or the toolbar): Mermaid diagrams print as diagrams, local pictures are included, and math is written out as text. Printing a Markdown file gets the same.
+- Make a PDF from pictures shows the pictures in a list first, to put them in order, as Combine into one PDF does.
+- Make a smaller copy shows about how much smaller each quality makes the file.
+
+### Changed
+- A right-click tool opens just that tool, on the file it was given, instead of every page tool.
+- Dragging pages, and the dock's hand tool, show the system's hand cursor.
+
+### Fixed
+- A right-click page tool no longer says "Page tools work on PDFs" when Kitab restores tabs from before.
+- Markdown tables in a printout keep each row whole across a page break, and bold text in a cell lines up with the rest.
+
+## [1.4.0] - 2026-11-23
+
+### Added
+- Kitab's PDF tools on your file manager's right-click menu, under **Kitab**: **Combine into one PDF** (two or more PDFs), **Make a PDF from pictures**, **Remove pages**, **Reorder pages**, **Rotate pages**, **Make a smaller copy**, **Export as Markdown** and **Export as text**. Kitab opens with the tool on the files you picked; the page tools open Page tools on that PDF, and every tool saves a new file, leaving the original as it is. On Windows they're a Kitab submenu in File Explorer, in Dolphin a Kitab submenu, in Nautilus Scripts › Kitab; on macOS they're Quick Actions in Finder, and in Nemo and Thunar actions named "Kitab: …". They're on by default, and Settings › File types › Right-click tools turns them off. The Store and Flatpak versions bring them with the package.
+- Combine into one PDF shows the PDFs in a list first, to put them in order: drag a row, use its arrows (or Alt+↑ and Alt+↓), take one out, add more or sort them by name. Each row shows the first page and the page count, and a PDF with a password says so. Merge with other PDFs… in Kitab opens the same list, with the open PDF first.
+- `kitab --tool merge a.pdf b.pdf` (also `pictures`, `delete-pages`, `move-pages`, `rotate-pages`, `compress`, `export` and `export-text`) opens one of those tools on files from a terminal or a script.
+
+### Fixed
+- Markdown tables wider than the page show a sideways scroll bar, so their last columns can be reached without a trackpad (Shift and the wheel scroll them too).
+- A portable copy of Kitab (one with a `portable` file beside it) runs as its own app instead of handing its files to an installed Kitab that's already open.
+
+## [1.3.0] - 2026-11-23
+
+### Added
+- Put any button in the title bar or the dock, in any order ([#25](https://github.com/t21dev/kitab/issues/25)). Settings › Appearance › Toolbar now shows your title bar and dock as they look: drag a button along its bar or onto the other one, click it for Earlier, Later, Move and Take away, or press the + at the end of a bar to add one. Two pages, Book view, Rotate left, the hand tool, Present, Print, Export as Markdown and Open file can be buttons now too, and the dock's buttons can sit on the left, in the middle or on the right. Your buttons from 1.2 stay where they were.
+- A scroll bar that shows only while you scroll ([#22](https://github.com/t21dev/kitab/issues/22)): Settings › Reading › Scroll bar › While scrolling. It appears as the pages move, fades out a second after they stop, and comes back when you point at the right edge.
+
+### Fixed
+- Kitab no longer crashes on Linux when you close several tabs quickly ([#19](https://github.com/t21dev/kitab/issues/19)). A page picture freed before the next frame left the frame looking for it.
+- Kitab opens on Linux desktops whose Wayland compositor is too old for it (WSL's, for one), by using X11 there instead of quitting at start-up.
+
+## [1.2.0] - 2026-11-23
+
+### Added
+- Move a book's file to the Recycle Bin (Trash on macOS and Linux) without leaving Kitab ([#17](https://github.com/t21dev/kitab/issues/17)): "Move to Recycle Bin" on Home's card menu, in the File menu and the command palette (they ask first), and Del while reading or presenting: the first press says what a second will do, and the second opens the next file in the folder (still presenting, if you were) and sends this one to the bin.
+- Read aloud can sit in the title bar ([#24](https://github.com/t21dev/kitab/issues/24)): Settings › Appearance › Toolbar gives it the same Title bar, Dock or Off choice as the other buttons. Stop sits beside it while reading.
+
+### Changed
+- Two pages and Book view put the facing pages side by side with no gap between them, like an open book ([#26](https://github.com/t21dev/kitab/issues/26)), with square corners where they meet and one shadow around the pair.
+- Ctrl+6, Ctrl+7 and Ctrl+8 in a book (EPUB, MOBI, FB2, TXT, Markdown) say why two pages doesn't apply instead of doing nothing: books flow to fit the window. The View menu greys them out there.
+
+### Fixed
+- The caret moves in the find field ([#27](https://github.com/t21dev/kitab/issues/27)): arrows, Home and End, Shift to select, Ctrl for words, a click to put it anywhere, a double-click for a word, and the clipboard. Fixing one word of a phrase no longer means deleting back to it. Notes, text boxes, form fields and the library search take clicks to place the caret too.
+- ZIP comics with WebP pages show every page ([#18](https://github.com/t21dev/kitab/issues/18)); only their JPEG or PNG pages showed before. Their thumbnails too.
+- Presentation mode no longer flashes empty white frames when you hold PgDn or PgUp to skim ([#20](https://github.com/t21dev/kitab/issues/20)): the last page stays up until the next one is ready, and the pages either side are rendered ahead, so going back is as quick as going on.
+- With every dock button turned off or moved to the title bar, the dock goes away instead of leaving its Hide button behind ([#23](https://github.com/t21dev/kitab/issues/23)).
+- A crash's note (`crash/last-panic.txt` in Kitab's data folder) now keeps the error that started it, with a backtrace, instead of only the last message ("panic in a destructor during cleanup", [#19](https://github.com/t21dev/kitab/issues/19)). If Kitab crashes when you close tabs, please attach this file to #19.
+
 ## [1.1.1] - 2026-11-21
 
 ### Changed

@@ -7,6 +7,9 @@
 
 use crate::settings::PageColour;
 
+/// Page colour › Soft grey: the paper white becomes.
+pub(crate) const SOFT_GREY: [u8; 3] = [0xDE, 0xDE, 0xDC];
+
 /// How a rendered page is recoloured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Tint {
@@ -22,9 +25,21 @@ impl Tint {
     pub(crate) fn from_setting(c: PageColour, paper: [u8; 3], ink: [u8; 3]) -> Option<Tint> {
         match c {
             PageColour::Original => None,
+            PageColour::Grey => Some(Tint::Theme {
+                paper: SOFT_GREY,
+                ink: [0, 0, 0],
+            }),
             PageColour::Dark => Some(Tint::Dark),
             PageColour::Theme => Some(Tint::Theme { paper, ink }),
         }
+    }
+
+    /// What white paper becomes: the sheet's colour before its picture
+    /// arrives, so a Dark or Soft grey page doesn't flash white.
+    pub(crate) fn paper(self) -> gpui::Rgba {
+        let mut p = [255, 255, 255, 255];
+        self.apply(&mut p);
+        gpui::rgb(u32::from(p[2]) << 16 | u32::from(p[1]) << 8 | u32::from(p[0]))
     }
 
     /// Recolour BGRA pixels in place.
@@ -88,5 +103,34 @@ mod tests {
         let mut alpha = [0, 0, 0, 128];
         t.apply(&mut alpha);
         assert_eq!(alpha[3], 128);
+    }
+
+    #[test]
+    fn soft_grey_dims_paper_and_keeps_ink() {
+        let t = Tint::from_setting(PageColour::Grey, [9, 9, 9], [200, 200, 200]).unwrap();
+        assert_eq!(px(t, [255, 255, 255]), SOFT_GREY);
+        assert_eq!(px(t, [0, 0, 0]), [0, 0, 0]);
+        let red = px(t, [220, 30, 30]);
+        assert!(red[0] > red[1] + 100, "red stays red: {red:?}");
+    }
+
+    #[test]
+    fn the_sheet_before_its_picture_is_the_tinted_paper() {
+        let rgb = |t: Tint| {
+            let c = t.paper();
+            [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8)
+        };
+        // Soft grey: its grey, not white.
+        let grey = Tint::from_setting(PageColour::Grey, [0; 3], [0; 3]).unwrap();
+        assert_eq!(rgb(grey), SOFT_GREY);
+        // Dark: near black.
+        let dark = rgb(Tint::Dark);
+        assert!(dark.iter().all(|&v| v < 40), "{dark:?}");
+        // Theme: the theme's paper.
+        let theme = Tint::Theme {
+            paper: [40, 44, 52],
+            ink: [220, 220, 220],
+        };
+        assert_eq!(rgb(theme), [40, 44, 52]);
     }
 }

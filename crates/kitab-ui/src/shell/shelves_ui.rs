@@ -7,7 +7,7 @@
 
 use super::Workspace;
 use super::tools_ui::dialog_button;
-use crate::library::{CollectionInfo, RecentItem, ShelfKind};
+use crate::library::{CollectionInfo, RecentItem, ShelfKind, ShelfSort};
 use crate::menu::MenuItem;
 use crate::style::Style;
 use crate::text_field::{FieldEvent, TextField};
@@ -31,6 +31,8 @@ pub(super) struct ShelfState {
     pub library_size: usize,
     /// The watched folders are being looked through.
     pub scanning: bool,
+    /// The collections that follow folders are being synced (GitHub #38).
+    pub syncing: bool,
     /// Each shelf as last loaded: going back to one shows it at once, and
     /// the fresh copy replaces it when it comes.
     pub cache: std::collections::HashMap<ShelfKind, Vec<RecentItem>>,
@@ -55,6 +57,7 @@ impl Workspace {
     pub(crate) fn refresh_shelves(&mut self, cx: &mut Context<Self>) {
         let library = self.library.clone();
         let kind = self.shelves.kind;
+        let sort = Style::get(cx).shelf_sort(kind);
         self.shelves.load += 1;
         let load = self.shelves.load;
         cx.spawn(async move |this, cx| {
@@ -64,7 +67,7 @@ impl Workspace {
                     let size = library.library_size();
                     let items = match kind {
                         ShelfKind::Recent => None,
-                        _ => Some(library.shelf(kind)),
+                        _ => Some(library.shelf(kind, sort)),
                     };
                     (library.collections(), items, size)
                 })
@@ -153,9 +156,76 @@ impl Workspace {
         .detach();
     }
 
-    /// Look in the watched folders, then refresh what Home shows.
+    /// Look in the watched folders and sync the collections that follow
+    /// folders, then refresh what Home shows.
     pub(crate) fn scan_watched(&mut self, cx: &mut Context<Self>) {
         self.scan_watched_then(false, cx);
+        self.sync_collections_then(false, cx);
+    }
+
+    /// Bring the collections that follow folders in step with them (GitHub
+    /// #38); `say` reports the outcome even when nothing changed (Sync
+    /// folders). Quiet otherwise, unless something changed or a folder
+    /// couldn't be seen.
+    pub(crate) fn sync_collections_then(&mut self, say: bool, cx: &mut Context<Self>) {
+        if self.shelves.syncing {
+            return;
+        }
+        self.shelves.syncing = true;
+        cx.notify();
+        let library = self.library.clone();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_spawn(async move { library.sync_collections() })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.shelves.syncing = false;
+                let changed = report.added > 0 || report.removed > 0;
+                if changed {
+                    ws.refresh_shelves(cx);
+                }
+                if report.collections == 0 {
+                    if say {
+                        ws.toast("No collections follow a folder.", false, None, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let mut text = match (report.added, report.removed) {
+                    (0, 0) => "Collections are up to date with their folders.".to_string(),
+                    (a, 0) => format!("Synced folders: {}.", count(a, "new document", "new documents")),
+                    (0, r) => format!(
+                        "Synced folders: {} gone from their folders.",
+                        count(r, "document", "documents")
+                    ),
+                    (a, r) => format!(
+                        "Synced folders: {}, {} gone.",
+                        count(a, "new document", "new documents"),
+                        count(r, "document", "documents")
+                    ),
+                };
+                if let Some(folder) = report.offline.first() {
+                    let name = folder
+                        .file_name()
+                        .map_or_else(|| folder.display().to_string(), |n| {
+                            n.to_string_lossy().into_owned()
+                        });
+                    text = if report.offline.len() == 1 {
+                        format!("{text} {name} can't be seen right now (a drive or share that isn't connected?), so its collection was left as it was.")
+                    } else {
+                        format!(
+                            "{text} {name} and {} more folders can't be seen right now, so their collections were left as they were.",
+                            report.offline.len() - 1
+                        )
+                    };
+                }
+                if changed || say || !report.offline.is_empty() {
+                    ws.toast(text, false, None, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Look through the watched folders; `say` reports the outcome even
@@ -236,6 +306,8 @@ impl Workspace {
             .pt(px(18.0));
         for (i, (kind, label)) in kinds.into_iter().enumerate() {
             let on = self.shelves.kind == kind;
+            let synced = matches!(kind, ShelfKind::Collection(id)
+                if self.shelves.collections.iter().any(|c| c.id == id && c.synced));
             let mut chip = div()
                 .id(("shelf", i))
                 .h(px(28.0))
@@ -258,6 +330,18 @@ impl Workspace {
                         .hover(|d| d.bg(st.hover_bg()))
                 })
                 .on_click(cx.listener(move |ws, _, _, cx| ws.show_shelf(kind, cx)))
+                // A collection that follows a folder wears a link (GitHub #38).
+                .when(synced, |d| {
+                    d.gap(px(5.0))
+                        .child(
+                            gpui::svg()
+                                .size(px(12.0))
+                                .flex_none()
+                                .path(crate::icons::icon("link"))
+                                .text_color(st.c(|c| c.muted)),
+                        )
+                        .tip("Follows a folder: new files join it, files gone from the folder leave it")
+                })
                 .child(div().min_w_0().truncate().child(label));
             if let ShelfKind::Collection(id) = kind {
                 chip = chip.on_mouse_down(
@@ -298,16 +382,87 @@ impl Workspace {
                 .text_color(st.c(|c| c.faint))
                 .cursor_pointer()
                 .hover(|d| d.bg(st.hover_bg()).text_color(st.c(|c| c.text)))
-                .tip("A new collection with every document in a folder")
+                .tip("A new collection with every document in a folder, kept in step with it")
                 .on_click(cx.listener(|ws, _, _, cx| ws.collect_folder(None, cx)))
                 .child("+ From folder"),
         );
+        if self.shelves.collections.iter().any(|c| c.synced) {
+            let syncing = self.shelves.syncing;
+            row = row.child(
+                div()
+                    .id("shelf-sync")
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .text_size(px(12.5))
+                    .text_color(st.c(|c| c.faint))
+                    .when(!syncing, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(st.hover_bg()).text_color(st.c(|c| c.text)))
+                            .on_click(
+                                cx.listener(|ws, _, _, cx| ws.sync_collections_then(true, cx)),
+                            )
+                    })
+                    .tip("Bring every collection that follows a folder up to date")
+                    .child(
+                        gpui::svg()
+                            .size(px(12.0))
+                            .flex_none()
+                            .path(crate::icons::icon("refresh"))
+                            .text_color(st.c(|c| c.faint)),
+                    )
+                    .child(if syncing {
+                        "Syncing…"
+                    } else {
+                        "Sync folders"
+                    }),
+            );
+        }
+        let sorting = self.shelves.kind != ShelfKind::Recent;
+        if sorting {
+            let kind = self.shelves.kind;
+            let sort = st.shelf_sort(kind);
+            row = row.child(
+                div()
+                    .id("shelf-sort")
+                    .ml_auto()
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .text_size(px(12.5))
+                    .text_color(st.c(|c| c.muted))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(st.hover_bg()).text_color(st.c(|c| c.text)))
+                    .tip("How this shelf is ordered")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            ws.sort_menu(kind, e.position, window, cx)
+                        }),
+                    )
+                    .child(
+                        gpui::svg()
+                            .size(px(13.0))
+                            .flex_none()
+                            .path(crate::icons::icon("sort"))
+                            .text_color(st.c(|c| c.muted)),
+                    )
+                    .child(sort.label()),
+            );
+        }
         let missing = self.shown_missing().len();
         if missing > 0 {
             row = row.child(
                 div()
                     .id("shelf-clear-missing")
-                    .ml_auto()
+                    .when(!sorting, |d| d.ml_auto())
                     .h(px(28.0))
                     .px(px(12.0))
                     .flex()
@@ -326,6 +481,47 @@ impl Workspace {
             );
         }
         row.into_any_element()
+    }
+
+    /// The shelf's orders, the current one ticked (GitHub #39).
+    fn sort_menu(
+        &mut self,
+        kind: ShelfKind,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = kind.sort_key() else { return };
+        let now = Style::get(cx).shelf_sort(kind);
+        let items = ShelfSort::ALL
+            .into_iter()
+            .map(|sort| {
+                let key = key.clone();
+                MenuItem::new(
+                    sort.label(),
+                    self.on_ws(cx, move |ws, _, cx| {
+                        let key = key.clone();
+                        ws.change_style(
+                            &move |s: &mut Style| {
+                                let mut map = (*s.shelf_sort).clone();
+                                if sort == ShelfSort::default() {
+                                    map.remove(&key);
+                                } else {
+                                    map.insert(key.clone(), sort.id().to_string());
+                                }
+                                s.shelf_sort = std::sync::Arc::new(map);
+                            },
+                            cx,
+                        );
+                        // The cached copy is in the old order.
+                        ws.shelves.cache.remove(&kind);
+                        ws.refresh_shelves(cx);
+                    }),
+                )
+                .checked(sort == now)
+            })
+            .collect();
+        self.open_menu(at, true, 200.0, items, window, cx);
     }
 
     /// The books on the shelf Home shows whose files couldn't be found.
@@ -568,12 +764,51 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items = vec![
+        let synced = self
+            .shelves
+            .collections
+            .iter()
+            .any(|c| c.id == id && c.synced);
+        let mut items = vec![
             MenuItem::new(
                 "Add a folder…",
                 self.on_ws(cx, move |ws, _, cx| ws.collect_folder(Some(id), cx)),
             )
             .icon("folder-open"),
+        ];
+        if synced {
+            items.push(
+                MenuItem::new(
+                    "Sync folders now",
+                    self.on_ws(cx, |ws, _, cx| ws.sync_collections_then(true, cx)),
+                )
+                .icon("refresh"),
+            );
+            items.push(
+                MenuItem::new(
+                    "Stop following its folder",
+                    self.on_ws(cx, move |ws, _, cx| {
+                        let library = ws.library.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_spawn(async move { library.unfollow_folders(id) })
+                                .await;
+                            let _ = this.update(cx, |ws, cx| {
+                                ws.toast(
+                                    "The collection keeps its documents but no longer follows its folder.",
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                ws.refresh_shelves(cx);
+                            });
+                        })
+                        .detach();
+                    }),
+                )
+                .icon("link"),
+            );
+        }
+        items.extend([
             MenuItem::new(
                 "Rename…",
                 self.on_ws(cx, move |ws, window, cx| {
@@ -589,6 +824,18 @@ impl Workspace {
                         cx.background_spawn(async move { library.delete_collection(id) })
                             .await;
                         let _ = this.update(cx, |ws, cx| {
+                            if let Some(key) = ShelfKind::Collection(id).sort_key()
+                                && Style::get(cx).shelf_sort.contains_key(&key)
+                            {
+                                ws.change_style(
+                                    &move |s: &mut Style| {
+                                        let mut map = (*s.shelf_sort).clone();
+                                        map.remove(&key);
+                                        s.shelf_sort = std::sync::Arc::new(map);
+                                    },
+                                    cx,
+                                );
+                            }
                             ws.toast(
                                 "Collection deleted. Its documents stay in your library.",
                                 false,
@@ -602,13 +849,14 @@ impl Workspace {
                 }),
             )
             .icon("trash"),
-        ];
+        ]);
         self.open_menu(at, false, 220.0, items, window, cx);
     }
 
     /// GitHub #10: pick a folder and put every document in it in a
-    /// collection: `into`, or a new one named after the folder. The folder
-    /// isn't watched; its documents join the library like opened ones.
+    /// collection: `into`, or a new one named after the folder. The
+    /// collection follows the folder from then on (GitHub #38); the folder
+    /// isn't watched, its documents join the library like opened ones.
     pub(crate) fn collect_folder(&mut self, into: Option<i64>, cx: &mut Context<Self>) {
         self.menu = None;
         self.menu_closing = None;
@@ -831,5 +1079,14 @@ impl Workspace {
             Self::close_naming,
             cx,
         ))
+    }
+}
+
+/// "1 thing" or "n things".
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
     }
 }

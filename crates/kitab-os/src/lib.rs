@@ -5,10 +5,13 @@
 
 pub mod assoc;
 pub mod cli_path;
+pub mod context_menu;
 pub mod instance;
 #[cfg(windows)]
 pub mod splash;
 pub mod trace;
+pub mod trash;
+pub mod wiki;
 pub mod xdg;
 
 /// The upstream project's page: linked from About and Help › Kitab on GitHub.
@@ -29,6 +32,26 @@ pub fn managed_by() -> Option<&'static str> {
         return Some("the Microsoft Store");
     }
     std::env::var_os("FLATPAK_ID").map(|_| "Flatpak")
+}
+
+/// The system curl used by explicit lookups, independent of release updates.
+/// Prefer its absolute system path so the working directory cannot shadow it.
+pub(crate) fn curl() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let path = PathBuf::from(root).join("System32").join("curl.exe");
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "/usr/bin/curl".into();
+    }
+    #[allow(unreachable_code)]
+    "curl".into()
 }
 
 #[cfg(all(windows, feature = "input"))]
@@ -169,14 +192,32 @@ fn wait_for_exit(pid: u32, limit: std::time::Duration) {
     }
 }
 
+/// The folder of a portable Kitab (a `portable` file next to the
+/// executable), or None for an installed one.
+pub fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join("portable").is_file().then(|| dir.to_path_buf())
+}
+
+/// Whether two paths name the same file. Links and junctions are resolved
+/// first, so Scoop's `apps\kitab\current\kitab.exe` matches the version folder it
+/// points at. When a path can't be resolved, its text is compared
+/// ignoring case.
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
 /// Kitab's data folder (PRIVACY.md): `%APPDATA%\t21\Kitab`,
 /// `~/Library/Application Support/dev.t21.kitab`, `$XDG_DATA_HOME/kitab`.
 /// A `portable` file next to the executable puts it in `data/` beside it.
 pub fn data_dir() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && dir.join("portable").is_file()
-    {
+    if let Some(dir) = portable_dir() {
         return Some(dir.join("data"));
     }
     #[cfg(windows)]

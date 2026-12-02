@@ -62,6 +62,15 @@ pub const FILE_TYPES: &[FileType] = &[
         claim_default: true,
     },
     FileType {
+        extensions: &["adoc", "asciidoc"],
+        prog_id: "Kitab.AsciiDoc",
+        description: "AsciiDoc document",
+        icon_id: 112,
+        mime: "text/x-asciidoc",
+        uti: "dev.t21.kitab.asciidoc",
+        claim_default: true,
+    },
+    FileType {
         extensions: &["mobi", "azw"],
         prog_id: "Kitab.MOBI",
         description: "MOBI book",
@@ -85,7 +94,7 @@ pub const FILE_TYPES: &[FileType] = &[
         description: "Comic book archive",
         icon_id: 106,
         mime: "application/vnd.comicbook+zip",
-        uti: "dev.t21.kitab.cbz",
+        uti: "cx.c3.cbz-archive",
         claim_default: true,
     },
     FileType {
@@ -94,7 +103,7 @@ pub const FILE_TYPES: &[FileType] = &[
         description: "Comic book archive (RAR)",
         icon_id: 109,
         mime: "application/vnd.comicbook-rar",
-        uti: "dev.t21.kitab.cbr",
+        uti: "cx.c3.cbr-archive",
         claim_default: true,
     },
     FileType {
@@ -103,7 +112,7 @@ pub const FILE_TYPES: &[FileType] = &[
         description: "Comic book archive (7z)",
         icon_id: 110,
         mime: "application/x-cb7",
-        uti: "dev.t21.kitab.cb7",
+        uti: "cx.c3.cb7-archive",
         claim_default: true,
     },
     FileType {
@@ -131,6 +140,190 @@ pub const FILE_TYPES: &[FileType] = &[
         icon_id: 108,
         mime: "text/plain",
         uti: "public.plain-text",
+        claim_default: false,
+    },
+    // Data and config files open in Kitab's editor. Listed under Open with,
+    // never made the default: they belong to whatever edits them already.
+    FileType {
+        extensions: &[
+            "json",
+            "jsonc",
+            "webmanifest",
+            "har",
+            "code-workspace",
+            "babelrc",
+            "eslintrc",
+            "prettierrc",
+            "jshintrc",
+            "swcrc",
+            "stylelintrc",
+        ],
+        prog_id: "Kitab.JSON",
+        description: "JSON file",
+        icon_id: 113,
+        mime: "application/json",
+        uti: "public.json",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["log"],
+        prog_id: "Kitab.Log",
+        description: "Log file",
+        icon_id: 114,
+        mime: "text/x-log",
+        uti: "dev.t21.kitab.log",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &[
+            "ini",
+            "cfg",
+            "conf",
+            "editorconfig",
+            "gitconfig",
+            "gitmodules",
+            "npmrc",
+        ],
+        prog_id: "Kitab.INI",
+        description: "Settings file",
+        icon_id: 115,
+        mime: "text/x-ini",
+        uti: "dev.t21.kitab.ini",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["env"],
+        prog_id: "Kitab.Env",
+        description: "Environment file",
+        icon_id: 116,
+        mime: "text/x-dotenv",
+        uti: "dev.t21.kitab.env",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["mdx"],
+        prog_id: "Kitab.MDX",
+        description: "MDX document",
+        icon_id: 117,
+        mime: "text/mdx",
+        uti: "dev.t21.kitab.mdx",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["csv"],
+        prog_id: "Kitab.CSV",
+        description: "CSV file",
+        icon_id: 118,
+        mime: "text/csv",
+        uti: "public.comma-separated-values-text",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["tsv"],
+        prog_id: "Kitab.TSV",
+        description: "TSV file",
+        icon_id: 119,
+        mime: "text/tab-separated-values",
+        uti: "public.tab-separated-values-text",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["jsonl", "ndjson"],
+        prog_id: "Kitab.JSONLines",
+        description: "JSON Lines file",
+        icon_id: 120,
+        mime: "application/x-ndjson",
+        uti: "dev.t21.kitab.jsonl",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["geojson"],
+        prog_id: "Kitab.GeoJSON",
+        description: "GeoJSON file",
+        icon_id: 121,
+        mime: "application/geo+json",
+        uti: "dev.t21.kitab.geojson",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["toml"],
+        prog_id: "Kitab.TOML",
+        description: "TOML file",
+        icon_id: 122,
+        mime: "application/toml",
+        uti: "dev.t21.kitab.toml",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["properties"],
+        prog_id: "Kitab.Properties",
+        description: "Properties file",
+        icon_id: 123,
+        mime: "text/x-java-properties",
+        uti: "dev.t21.kitab.properties",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["service", "timer", "socket", "mount"],
+        prog_id: "Kitab.Systemd",
+        description: "systemd unit",
+        icon_id: 124,
+        mime: "text/x-systemd-unit",
+        uti: "dev.t21.kitab.systemd",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["desktop"],
+        prog_id: "Kitab.Desktop",
+        description: "Desktop entry",
+        icon_id: 125,
+        mime: "application/x-desktop",
+        uti: "dev.t21.kitab.desktop",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["inf"],
+        prog_id: "Kitab.INF",
+        description: "Setup information",
+        icon_id: 126,
+        mime: "text/x-inf",
+        uti: "dev.t21.kitab.inf",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["url"],
+        prog_id: "Kitab.URL",
+        description: "Internet shortcut",
+        icon_id: 127,
+        mime: "application/x-mswinurl",
+        uti: "dev.t21.kitab.url",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["reg"],
+        prog_id: "Kitab.REG",
+        description: "Registry file",
+        icon_id: 128,
+        mime: "text/x-ms-regedit",
+        uti: "dev.t21.kitab.reg",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["gitignore", "dockerignore", "npmignore", "gitattributes"],
+        prog_id: "Kitab.Ignore",
+        description: "Ignore list",
+        icon_id: 129,
+        mime: "text/x-gitignore",
+        uti: "dev.t21.kitab.ignore",
+        claim_default: false,
+    },
+    FileType {
+        extensions: &["srt", "vtt"],
+        prog_id: "Kitab.Subtitles",
+        description: "Subtitles",
+        icon_id: 130,
+        mime: "application/x-subrip",
+        uti: "dev.t21.kitab.subtitles",
         claim_default: false,
     },
 ];
@@ -280,9 +473,10 @@ mod imp {
                 &format!("\"{exe}\",-{}", t.icon_id),
             )?;
             set(&format!(r"{classes}\shell\open\command"), None, &open)?;
-            // Explorer's Print: printed without opening a window (not Markdown,
-            // which prints from a later version, nor plain text).
-            if !matches!(t.prog_id, "Kitab.Text" | "Kitab.Markdown") {
+            // Explorer's Print: printed without opening a window. Not Markdown
+            // or AsciiDoc (which print from a later version), nor text and
+            // data files (which Kitab doesn't claim).
+            if t.claim_default && !matches!(t.prog_id, "Kitab.Markdown" | "Kitab.AsciiDoc") {
                 set(
                     &format!(r"{classes}\shell\print\command"),
                     None,
@@ -432,6 +626,55 @@ mod imp {
             }
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
+    }
+
+    /// Point the file types this user registered at this kitab.exe when the
+    /// one they name is gone: Kitab moved (1.6 and older installed per user
+    /// in %LOCALAPPDATA%\Programs\Kitab, later versions in Program Files).
+    /// Only types already registered are touched, and only when their
+    /// program no longer exists, so a portable copy run beside an installed
+    /// one never takes the types over. Returns whether anything was written.
+    /// Whether Kitab's file types are `exe`'s to remove: they open it, or a
+    /// Kitab that's gone. Not when they open another Kitab that's still there.
+    pub fn removable_by(exe: &std::path::Path) -> bool {
+        FILE_TYPES.iter().any(|t| {
+            let command = format!(r"Software\Classes\{}\shell\open\command", t.prog_id);
+            get(&command, None)
+                .as_deref()
+                .and_then(super::command_exe)
+                .is_some_and(|old| {
+                    let old = std::path::Path::new(old);
+                    !old.is_file() || crate::same_file(old, exe)
+                })
+        })
+    }
+
+    pub fn relink() -> Result<bool, String> {
+        if crate::packaged() {
+            return Ok(false);
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let stale: Vec<&super::FileType> = FILE_TYPES
+            .iter()
+            .filter(|t| {
+                let command = format!(r"Software\Classes\{}\shell\open\command", t.prog_id);
+                get(&command, None)
+                    .as_deref()
+                    .and_then(super::command_exe)
+                    .is_some_and(|old| {
+                        let old = std::path::Path::new(old);
+                        !old.is_file()
+                            && !old
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&exe.to_string_lossy())
+                    })
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(false);
+        }
+        register_types(&stale)?;
+        Ok(true)
     }
 
     /// Where the user picks the default (Windows 10+ asks the user).
@@ -776,7 +1019,7 @@ mod imp {
             let system = match t.mime {
                 "application/pdf" => "com.apple.Preview",
                 "application/epub+zip" => "com.apple.iBooksX",
-                "text/markdown" | "text/plain" => "com.apple.TextEdit",
+                "text/markdown" | "text/x-asciidoc" | "text/plain" => "com.apple.TextEdit",
                 _ => continue,
             };
             let _ = set_handler(t.uti, system);
@@ -800,6 +1043,69 @@ pub fn defaults_page() -> &'static str {
 }
 #[cfg(windows)]
 pub use imp::{register_thumbnails, unregister_thumbnails};
+
+/// Uninstalling (`kitab.exe --unregister`, from the Windows uninstaller or
+/// Scoop): take Kitab's file types off this account when they open this copy
+/// (or a Kitab that's gone), so removing one copy leaves another's alone.
+pub fn unregister_on_uninstall() {
+    #[cfg(windows)]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        if !imp::removable_by(&exe) {
+            return;
+        }
+    }
+    unregister();
+}
+
+/// Re-point registered file types at this Kitab when the program they name
+/// was moved or removed (Windows; elsewhere nothing to do). The installer
+/// runs it (`kitab.exe --relink`) and so does every start-up, off the UI
+/// thread.
+pub fn relink() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        imp::relink()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// The program in an open command: `"C:\…\kitab.exe" "%1"` (quoted, as
+/// Kitab writes it) or `C:\…\kitab.exe %1`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn command_exe(command: &str) -> Option<&str> {
+    let command = command.trim();
+    let exe = match command.strip_prefix('"') {
+        Some(rest) => &rest[..rest.find('"')?],
+        None => command.split_whitespace().next()?,
+    };
+    (!exe.is_empty()).then_some(exe)
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::command_exe;
+
+    #[test]
+    fn finds_the_program_in_an_open_command() {
+        assert_eq!(
+            command_exe(r#""C:\Users\a\AppData\Local\Programs\Kitab\kitab.exe" "%1""#),
+            Some(r"C:\Users\a\AppData\Local\Programs\Kitab\kitab.exe")
+        );
+        assert_eq!(
+            command_exe(r"C:\Kitab\kitab.exe %1"),
+            Some(r"C:\Kitab\kitab.exe")
+        );
+        assert_eq!(command_exe(r#""unclosed"#), None);
+        assert_eq!(command_exe(r#""" "%1""#), None);
+        assert_eq!(command_exe("  "), None);
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {

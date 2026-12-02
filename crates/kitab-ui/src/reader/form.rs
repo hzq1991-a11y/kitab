@@ -177,6 +177,7 @@ impl Reader {
         // Counted at once (a save right after this includes it); taken back
         // if the document refuses it.
         self.form.edits.push(edit.clone());
+        self.work_serial += 1;
         let engine = self.engine.clone();
         let sent = edit.clone();
         cx.spawn(async move |this, cx| {
@@ -197,6 +198,7 @@ impl Reader {
                     log::warn!("filling in a field failed: {e}");
                     if let Some(i) = r.form.edits.iter().rposition(|x| *x == edit) {
                         r.form.edits.remove(i);
+                        r.work_serial += 1;
                     }
                     r.markup.note = Some(format!("Couldn't fill in the field: {e}").into());
                     cx.notify();
@@ -405,8 +407,14 @@ impl Reader {
                     .w(px(r.w))
                     .h(px(r.h))
                     .rounded(px(2.0))
-                    .bg(accent.opacity(0.07))
-                    .hover(|d| d.bg(accent.opacity(0.16)))
+                    // A faint outline as well as the tint: a form that
+                    // draws no boxes of its own (plain white where its
+                    // fields are) still shows where to fill in, and one
+                    // that does barely changes.
+                    .border_1()
+                    .border_color(accent.opacity(0.28))
+                    .bg(accent.opacity(0.06))
+                    .hover(|d| d.bg(accent.opacity(0.14)).border_color(accent.opacity(0.5)))
                     .cursor(if text {
                         CursorStyle::IBeam
                     } else {

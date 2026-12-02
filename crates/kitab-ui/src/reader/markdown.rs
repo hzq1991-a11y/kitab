@@ -50,6 +50,46 @@ pub(super) struct MdState {
     /// Each wide code block's sideways scroll, by block and position.
     pub code_scroll:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, gpui::ScrollHandle>>>,
+    /// Column widths the reader set by dragging a table's column edges, by
+    /// table (as `code_scroll`), at 100 % (they scale with the text).
+    pub col_widths: std::collections::HashMap<u64, Vec<f32>>,
+    /// Each table's column widths as last drawn, in window pixels: where a
+    /// drag starts from.
+    pub col_seen: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, Vec<f32>>>>,
+    /// The wide tables and code blocks drawn (their `code_scroll` keys), for
+    /// the scroll bar pinned to the bottom of the window (`sticky_hbar`).
+    pub hbars: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+    /// A text file that was showing as a book: Back to book (or Esc)
+    /// shows it as one again.
+    pub from_book: bool,
+}
+
+/// A data or text file as a document of one code block: what print, Save as
+/// PDF and the outline see (the editor draws the text itself).
+pub(super) fn code_doc(lang: kitab_md::code::Lang, text: &str) -> MdDoc {
+    use kitab_md::code::Lang;
+    let name = match lang {
+        Lang::Json | Lang::JsonLines => "json",
+        Lang::Ini => "ini",
+        Lang::Env => "bash",
+        Lang::Log | Lang::Lines | Lang::Csv | Lang::Tsv | Lang::Plain => "",
+    };
+    // Syntax colours for print only while they're quick to make.
+    let tokens = if text.len() <= 256 * 1024 {
+        kitab_md::highlight(name, text)
+    } else {
+        Vec::new()
+    };
+    MdDoc {
+        blocks: vec![kitab_md::Block::Code {
+            lang: name.into(),
+            text: text.to_string(),
+            tokens,
+        }],
+        block_lines: vec![0],
+        aligns: vec![kitab_md::Align::None],
+        ..Default::default()
+    }
 }
 
 /// What a block needs while it draws.
@@ -76,6 +116,11 @@ struct Draw<'a> {
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, gpui::ScrollHandle>>>,
     /// The code block whose scroll bar is being dragged.
     hdrag: Option<u64>,
+    col_widths: &'a std::collections::HashMap<u64, Vec<f32>>,
+    col_seen: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, Vec<f32>>>>,
+    /// The table column whose edge is being dragged.
+    coldrag: Option<(u64, usize)>,
+    hbars: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
 }
 
 impl Draw<'_> {
@@ -205,6 +250,63 @@ impl Reader {
     /// Text scale for Markdown (zoom changes the type size). A file without
     /// a zoom of its own, or put back to the default size (Ctrl+2), reads at
     /// the Markdown text size from Settings; Actual size (Ctrl+0) is 100 %.
+    /// A wide table (or code block) runs past the bottom of the window: its
+    /// sideways scroll bar, pinned to the bottom of the reading area (above
+    /// a dock there) while its own is out of sight. The same bar on the same
+    /// scroll, so either moves the table. From where things were last frame:
+    /// the list lays its blocks out after this.
+    pub(super) fn sticky_hbar(&self, st: &Style, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let md = self.md.as_ref()?;
+        if md.edit.is_some() || self.status != super::Status::Open {
+            md.hbars.borrow_mut().clear();
+            return None;
+        }
+        let drawn = std::mem::take(&mut *md.hbars.borrow_mut());
+        let view = self.list.viewport_bounds();
+        if view.size.height < px(1.0) {
+            return None;
+        }
+        // Above a dock along the bottom (it floats over the page there).
+        let dock = st.shows_dock() && !st.dock_hidden && st.dock == crate::settings::DockAt::Bottom;
+        let floor = view.bottom() - px(if dock { 84.0 } else { 14.0 });
+        let scrolls = md.code_scroll.borrow();
+        // The first (topmost) one that needs it.
+        let (key, scroll) = drawn.iter().find_map(|k| {
+            let s = scrolls.get(k)?;
+            let b = s.bounds();
+            let wide = s.max_offset().width > px(1.0);
+            // Its top is on screen with some rows to scroll, and its own bar
+            // (just under it) is below the floor.
+            let pinned = b.top() < floor - px(60.0) && b.bottom() + px(14.0) > floor;
+            (wide && pinned).then(|| (*k, s.clone()))
+        })?;
+        drop(scrolls);
+        let b = scroll.bounds();
+        let bar = code_hbar(
+            key,
+            &scroll,
+            self.md_hdrag.map(|g| g.key) == Some(key),
+            st,
+            cx,
+        )?;
+        Some(
+            gpui::anchored()
+                .position(gpui::point(b.left(), floor - px(18.0)))
+                .child(
+                    div()
+                        .id("md-sticky-hbar")
+                        .occlude()
+                        .w(b.size.width)
+                        .pt(px(6.0))
+                        .rounded(px(9.0))
+                        .bg(st.c(|c| c.raised).opacity(0.92))
+                        .shadow(st.well())
+                        .child(bar),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn md_scale(&self) -> f32 {
         match self.zoom {
             kitab_core::ZoomMode::Custom(z) => z,
@@ -255,7 +357,7 @@ impl Reader {
     }
 
     pub(super) fn md_element(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let st = Style::get(cx).clone();
+        let st = self.shared_style(cx);
         let scale = self.md_scale();
         let Some(md) = self.md.as_ref() else {
             return div().into_any_element();
@@ -268,7 +370,7 @@ impl Reader {
                 .flex()
                 .justify_center()
                 .text_color(st.c(|c| c.faint))
-                .child("This Markdown file is empty.")
+                .child("This file is empty.")
                 .into_any_element();
         };
         // Diagrams in this block are asked for before it draws.
@@ -300,6 +402,10 @@ impl Reader {
             unit: Cell::new(0),
             code_scroll: md.code_scroll.clone(),
             hdrag: self.md_hdrag.map(|g| g.key),
+            col_widths: &md.col_widths,
+            col_seen: md.col_seen.clone(),
+            coldrag: self.md_coldrag.as_ref().map(|g| (g.key, g.col)),
+            hbars: md.hbars.clone(),
         };
         let el = block_el(&d, block, 0, cx);
         // HTML around it can centre or right-align it (a README's top, as
@@ -326,9 +432,24 @@ impl Reader {
         let last = ix + 1 == md.doc.blocks.len();
         // Read aloud: the block being read is shaded, with a rule beside it.
         let reading = self.speech_block() == Some(ix);
+        // Editing: the block with the caret's line is shaded, as the editor
+        // shades the line, a little wider than the text.
+        let caret = !reading && self.caret_block() == Some(ix);
         let column = div()
             .w_full()
             .max_w(px(COLUMN * scale.max(0.5)))
+            .when(caret, |d| {
+                d.relative().child(
+                    div()
+                        .absolute()
+                        .top(px(-2.0))
+                        .bottom(px(-2.0))
+                        .left(px(-10.0))
+                        .right(px(-10.0))
+                        .rounded(px(4.0))
+                        .bg(st.c(|c| c.hover).opacity(0.6)),
+                )
+            })
             .when(reading, |d| {
                 d.bg(st.c(|c| c.accent).opacity(0.10))
                     .border_l_2()
@@ -345,11 +466,19 @@ impl Reader {
             .px(px(28.0))
             .pt(px(if ix == 0 { 40.0 + self.top_inset } else { 0.0 }))
             .pb(px(if last { 120.0 } else { 0.0 }))
+            // Dragging a table's column edge: the resize cursor all the way.
+            .when(self.md_coldrag.is_some(), |d| {
+                d.cursor(gpui::CursorStyle::ResizeColumn)
+            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|r, e: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(move |r, e: &gpui::MouseDownEvent, window, cx| {
                     // Keys (Ctrl+C, Ctrl+D, …) go to this tab after a click.
                     window.focus(&r.focus);
+                    // Editing: the source's caret comes to this block (#37).
+                    if r.is_editing() {
+                        r.caret_to_block(ix, cx);
+                    }
                     r.md_select_down(e, cx)
                 }),
             )
@@ -416,8 +545,8 @@ fn block_el(d: &Draw, block: &Block, depth: usize, cx: &mut Context<Reader>) -> 
             .into_any_element(),
         Block::Code { lang, text, tokens } => code_el(d, lang, text, tokens, cx),
         Block::Mermaid(src) => mermaid_el(d, src),
-        Block::Math(src) => match kitab_md::math::parse(src) {
-            Ok(node) => super::math_view::display(d.st, &node, BODY * d.scale * 1.15),
+        Block::Math(src) => match &*parsed_math(src) {
+            Ok(node) => super::math_view::display(d.st, node, BODY * d.scale * 1.15),
             Err(e) => source_box(d, "Math", &format!("Can't read this TeX: {e}"), src),
         },
         Block::Table { aligns, head, rows } => table_el(d, aligns, head, rows, cx),
@@ -704,6 +833,9 @@ fn code_el(
         .or_default()
         .clone();
     let bar = code_hbar(code_key, &scroll, d.hdrag == Some(code_key), st, cx);
+    if bar.is_some() {
+        d.hbars.borrow_mut().push(code_key);
+    }
     div()
         .mb(d.px(16.0))
         .rounded(px(10.0))
@@ -839,7 +971,7 @@ fn code_el(
         .into_any_element()
 }
 
-/// The sideways scroll bar under a code block, when its lines are wider
+/// The sideways scroll bar under a code block or a table, when it's wider
 /// than the column: drag the thumb, or click the track to jump.
 fn code_hbar(
     key: u64,
@@ -1044,6 +1176,16 @@ fn table_el(
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
         .max(1);
+    // This table's key (its scroll, its column widths), taken before its
+    // cells so it stays the same however many links they hold.
+    let key = ((d.block as u64) << 20) | d.seq.get();
+    d.seq.set(d.seq.get() + 1);
+    // Widths the reader dragged the columns to, scaled with the text.
+    let user: Option<Vec<f32>> = d
+        .col_widths
+        .get(&key)
+        .filter(|w| w.len() == cols)
+        .map(|w| w.iter().map(|x| x * d.scale).collect());
     let base = Base {
         size: BODY * 0.92,
         bold: false,
@@ -1105,7 +1247,7 @@ fn table_el(
             (chars * char_w + 20.0 * d.scale).clamp(90.0 * d.scale, 440.0 * d.scale)
         })
         .collect();
-    let wide = shares.is_none();
+    let wide = shares.is_none() || user.is_some();
     // Each column's least width in pixels: a narrower window scrolls the
     // table rather than breaking short words.
     let mins: Vec<f32> = word
@@ -1113,25 +1255,104 @@ fn table_el(
         .map(|&w| col_need(w) * char_w + 20.0 * d.scale)
         .collect();
     let min_total: f32 = mins.iter().sum();
-    let sized = |c: gpui::Div, i: usize| match &shares {
+    let sized = |c: gpui::Div, i: usize| match (&user, &shares) {
+        // As wide as the reader made it.
+        (Some(u), _) => c.w(px(u.get(i).copied().unwrap_or(160.0))).flex_none(),
         // Its share of the row to start from; it gives way when the row is
         // tight, but never below what its longest word needs.
-        Some(s) => c
+        (None, Some(s)) => c
             .flex_basis(gpui::relative(s.get(i).copied().unwrap_or(0.0)))
             .flex_grow()
             .flex_shrink()
             .min_w(px(mins.get(i).copied().unwrap_or(60.0))),
-        None => c.w(px(fixed.get(i).copied().unwrap_or(160.0))).flex_none(),
+        (None, None) => c.w(px(fixed.get(i).copied().unwrap_or(160.0))).flex_none(),
+    };
+    // The right edge of each header cell: drag it to make the column wider
+    // or narrower, double-click it for the widths Kitab chose.
+    let accent = st.c(|c| c.accent);
+    let edge = |i: usize, cx: &mut Context<Reader>| {
+        let held = d.coldrag == Some((key, i));
+        let seen = d.col_seen.clone();
+        div()
+            .id(gpui::ElementId::Name(
+                format!("md-col-edge-{key}-{i}").into(),
+            ))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(6.0))
+            .cursor(gpui::CursorStyle::ResizeColumn)
+            .when(held, |e| e.bg(accent.opacity(0.6)))
+            .when(!held, |e| e.hover(|h| h.bg(accent.opacity(0.35))))
+            .tip("Drag to resize the column. Double-click for the automatic widths")
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |r, e: &gpui::MouseDownEvent, _, cx| {
+                    // Not the start of a text selection.
+                    cx.stop_propagation();
+                    if e.click_count >= 2 {
+                        r.md_coldrag = None;
+                        if let Some(md) = r.md.as_mut() {
+                            md.col_widths.remove(&key);
+                        }
+                    } else if let Some(from) = seen.borrow().get(&key).cloned() {
+                        r.md_coldrag = Some(super::ColDrag {
+                            key,
+                            col: i,
+                            from_x: f32::from(e.position.x),
+                            from,
+                        });
+                    }
+                    cx.notify();
+                }),
+            )
     };
     let mut table = div()
         .flex()
         .flex_col()
-        .when(wide, |t| t.w(px(fixed.iter().sum::<f32>())))
+        .when(wide, |t| {
+            let w: f32 = user.as_ref().unwrap_or(&fixed).iter().sum();
+            t.w(px(w))
+        })
         .when(!wide, |t| t.w_full().min_w(px(min_total)));
-    let mut head_row = div().flex().w_full();
+    // The header's cells as drawn: where a column drag starts from.
+    let seen = d.col_seen.clone();
+    let mut head_row = div()
+        .group("md-thead")
+        .flex()
+        .w_full()
+        .on_children_prepainted(move |b, _, _| {
+            let w: Vec<f32> = b.iter().map(|b| f32::from(b.size.width)).collect();
+            seen.borrow_mut().insert(key, w);
+        });
     for i in 0..cols {
         let empty = Vec::new();
-        head_row = head_row.child(sized(cell(head.get(i).unwrap_or(&empty), i, true, cx), i));
+        let c = cell(head.get(i).unwrap_or(&empty), i, true, cx)
+            .relative()
+            // The edge before it, shown while the pointer is over the header
+            // so it's plain where to grab. Drawn at this cell's left (over
+            // its background, which would hide a line at the last one's right).
+            .when(i > 0, |c| {
+                c.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .w(px(1.0))
+                        .bg(st.c(|c| c.muted).opacity(0.45))
+                        .invisible()
+                        .group_hover("md-thead", |d| d.visible()),
+                )
+            })
+            .child(edge(i, cx));
+        head_row = head_row.child(sized(c, i));
+    }
+    // A table without a header row (AsciiDoc's often are) keeps the row for
+    // its column widths, drawn with no height.
+    if head.is_empty() {
+        head_row = head_row.h(px(0.0)).overflow_hidden();
     }
     table = table.child(head_row);
     for (r, row) in rows.iter().enumerate() {
@@ -1148,20 +1369,60 @@ fn table_el(
         table = table.child(line);
     }
     let grid = table;
-    div()
-        .id(d.id("md-table"))
+    // Wider than the column: it scrolls sideways, with a bar under it to
+    // show there's more and to drag (as code blocks do).
+    let scroll = d.code_scroll.borrow_mut().entry(key).or_default().clone();
+    // A little air between the last row and the bar.
+    let bar = code_hbar(key, &scroll, d.hdrag == Some(key), st, cx)
+        .map(|b| div().pt(px(6.0)).child(b).into_any_element());
+    if bar.is_some() {
+        d.hbars.borrow_mut().push(key);
+    }
+    let boxed = div()
         .mb(d.px(16.0))
         .rounded(px(8.0))
         .border_1()
         .border_color(st.c(|c| c.line))
-        .overflow_x_scroll()
-        // The wheel scrolls the page; Shift+wheel or a sideways swipe this box.
-        .map(|mut el| {
-            el.style().restrict_scroll_to_axis = Some(true);
-            el
-        })
-        .child(grid)
-        .into_any_element()
+        .overflow_hidden()
+        // Columns the reader sized: the box fits the table (up to the page's
+        // width, then it scrolls), with no empty strip beside a narrower one.
+        .when(user.is_some(), |b| b.max_w_full())
+        .child(
+            div()
+                .id(gpui::ElementId::NamedInteger("md-table".into(), key))
+                .overflow_x_scroll()
+                .track_scroll(&scroll)
+                // The wheel scrolls the page; Shift+wheel or a sideways swipe this box.
+                .map(|mut el| {
+                    el.style().restrict_scroll_to_axis = Some(true);
+                    el
+                })
+                .on_scroll_wheel({
+                    let scroll = scroll.clone();
+                    move |e: &gpui::ScrollWheelEvent, window, cx| {
+                        if !e.modifiers.shift {
+                            return;
+                        }
+                        let delta = e.delta.pixel_delta(window.line_height());
+                        if delta.x.abs() > px(0.0) {
+                            return;
+                        }
+                        let max = scroll.max_offset().width;
+                        let mut at = scroll.offset();
+                        at.x = (at.x + delta.y).clamp(-max, px(0.0));
+                        scroll.set_offset(at);
+                        cx.stop_propagation();
+                        window.refresh();
+                    }
+                })
+                .child(grid),
+        )
+        .children(bar);
+    if user.is_some() {
+        div().flex().child(boxed).into_any_element()
+    } else {
+        boxed.into_any_element()
+    }
 }
 
 fn details_el(
@@ -1326,7 +1587,7 @@ fn image_el(d: &Draw, src: &str, alt: &str, size: (Option<f32>, Option<f32>)) ->
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let exists = path.is_file();
+        let exists = is_file(&path);
         return div()
             .id(d.id("md-media"))
             .my(d.px(6.0))
@@ -1362,7 +1623,7 @@ fn image_el(d: &Draw, src: &str, alt: &str, size: (Option<f32>, Option<f32>)) ->
             .when(!exists, |el| el.child("(not found)"))
             .into_any_element();
     }
-    if path.is_file() {
+    if is_file(&path) {
         let (w, h) = size;
         img(path)
             .max_w_full()
@@ -1376,6 +1637,54 @@ fn image_el(d: &Draw, src: &str, alt: &str, size: (Option<f32>, Option<f32>)) ->
             if alt.is_empty() { src } else { alt }
         ))
     }
+}
+
+/// TeX parsed once, not every frame a block is on screen (the cache is
+/// small and starts over when full).
+fn parsed_math(src: &str) -> std::rc::Rc<Result<kitab_md::math::Node, String>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    thread_local! {
+        static MATH: RefCell<HashMap<String, Rc<Result<kitab_md::math::Node, String>>>> =
+            RefCell::new(HashMap::new());
+    }
+    MATH.with_borrow_mut(|m| {
+        if let Some(hit) = m.get(src) {
+            return hit.clone();
+        }
+        if m.len() >= 1024 {
+            m.clear();
+        }
+        let parsed = Rc::new(kitab_md::math::parse(src));
+        m.insert(src.to_string(), parsed.clone());
+        parsed
+    })
+}
+
+/// Whether a picture's file is there, asked of the disk at most every two
+/// seconds per file rather than every frame (a slow or network drive would
+/// stall scrolling).
+fn is_file(path: &Path) -> bool {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SEEN: RefCell<HashMap<PathBuf, (bool, Instant)>> = RefCell::new(HashMap::new());
+    }
+    SEEN.with_borrow_mut(|m| {
+        if let Some(&(there, at)) = m.get(path)
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return there;
+        }
+        if m.len() >= 512 {
+            m.clear();
+        }
+        let there = path.is_file();
+        m.insert(path.to_path_buf(), (there, Instant::now()));
+        there
+    })
 }
 
 fn text_el(d: &Draw, inlines: &[Inline], base: Base, _cx: &mut Context<Reader>) -> AnyElement {
@@ -1392,8 +1701,8 @@ fn text_el(d: &Draw, inlines: &[Inline], base: Base, _cx: &mut Context<Reader>) 
         // read stays as its source, marked.
         let mut bad_math = false;
         let piece: String = if style.math {
-            match kitab_md::math::parse(piece) {
-                Ok(node) => kitab_md::math::to_line(&node),
+            match &*parsed_math(piece) {
+                Ok(node) => kitab_md::math::to_line(node),
                 Err(_) => {
                     bad_math = true;
                     format!("${piece}$ ⚠")
@@ -1412,7 +1721,7 @@ fn text_el(d: &Draw, inlines: &[Inline], base: Base, _cx: &mut Context<Reader>) 
         } else if style.math {
             crate::style::math_font().into()
         } else {
-            st.md_face.family().into()
+            st.md_family()
         };
         let color = if bad_math {
             st.c(|c| c.bad)
@@ -1500,7 +1809,7 @@ fn text_el(d: &Draw, inlines: &[Inline], base: Base, _cx: &mut Context<Reader>) 
         .cursor(gpui::CursorStyle::IBeam)
         .text_size(d.px(base.size))
         .line_height(relative(1.6))
-        .font_family(d.st.md_face.family())
+        .font_family(d.st.md_family())
         // A paragraph whose first strong letter is Arabic or Hebrew reads from the right.
         .when(rtl, |c| c.text_right());
     if links.is_empty() {
@@ -1541,6 +1850,9 @@ impl Reader {
         }
         md.doc = Arc::new(doc);
         md.block_lines = lines;
+        if let Some(edit) = md.edit.as_ref() {
+            edit.preview_changed();
+        }
         self.list.reset(count);
         self.list.scroll_to(ListOffset {
             item_ix: top.item_ix.min(count - 1),
@@ -1577,7 +1889,7 @@ impl Reader {
                         .text_color(st.c(|c| c.text))
                         .cursor_pointer()
                         .hover(|b| b.bg(st.raised_hover()))
-                        .tip("Edit this Markdown  Ctrl+E")
+                        .tip("Edit this file  Ctrl+E")
                         .on_click(cx.listener(|r, _, window, cx| r.toggle_edit(window, cx)))
                         .child(
                             svg()

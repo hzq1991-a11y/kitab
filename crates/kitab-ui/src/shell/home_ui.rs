@@ -74,8 +74,10 @@ pub(super) struct HomeView {
     queue: VecDeque<PathBuf>,
     /// Covers being drawn now.
     busy: usize,
-    /// Dropped covers, freed from the GPU on the next frame.
-    evicted: Vec<Arc<RenderImage>>,
+    /// Dropped covers (and other pictures the workspace let go of: the
+    /// page organizer's thumbnails, Combine's covers), freed from the GPU
+    /// on the next frame.
+    pub(super) evicted: Vec<Arc<RenderImage>>,
     /// Covers painted from pixels in memory last frame: on the GPU now, so
     /// the copy in memory goes (as pages do); up to 20 MB on a big shelf.
     painted: Rc<std::cell::RefCell<Vec<PathBuf>>>,

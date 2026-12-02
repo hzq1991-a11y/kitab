@@ -12,8 +12,8 @@ an environment switch to turn it off so it can still be benchmarked:
           Source: stofu5678/ume_editor#23.
   Adapter No throwaway probe device per adapter. KITAB_GPU=low-power|high-performance|warp
           picks by preference (warp = software Direct3D); default is the first adapter.
-  Lean    Single-sampled path texture instead of a window-sized 4x MSAA one, and 2
-          swap-chain buffers instead of 3. Off: KITAB_GPUI_FULL=1.
+  Lean    2 swap-chain buffers instead of 3. Off: KITAB_GPUI_FULL=1. (Paths kept
+          their 4x MSAA from 1.5.2: single-sampled, pen ink was jagged, #31.)
   Heap    The manifest enables the Windows segment heap.
   Fallback When Direct3D 11 fails on the chosen adapter, every other one is tried,
           then WARP (software). KITAB_GPU=test-fallback goes straight to WARP.
@@ -28,13 +28,24 @@ an environment switch to turn it off so it can still be benchmarked:
           origin and advance leftwards, instead of left to right.
   Paths   The two window-sized textures paths are drawn through are 1x1 until
           a frame has a path to draw (ink, a drawn shape), and go back after 30
-          frames without one. They were 8 bytes per window pixel, always: 29 MB
-          in a 2400x1500 window, 66 MB at 4K.
+          frames without one. With 4x MSAA they are 20 bytes per window pixel
+          (72 MB in a 2400x1500 window), paid only while ink or a shape that
+          isn't saved yet is on screen; saved marks are drawn by MuPDF.
   Touch   Windows touch screens. A finger pans (WM_GESTURE GID_PAN, with inertia)
           as fine scroll steps; a pinch (GID_ZOOM) arrives as a scroll with Ctrl
           held whose y is 200 x ln(ratio), which the app reads as a zoom factor.
           A wheel message's own Ctrl and Shift flags decide (a touchpad pinch says
           Ctrl; a key let go in another window can't leave Kitab zooming).
+  X11Max  Linux X11: a window opened maximised sets _NET_WM_STATE itself before
+          it's mapped (the message gpui sent was ignored), so Kitab reopens
+          maximised.
+  Atlas   Linux: a texture freed before the frame that would fill it (a tab
+          closed just after its pages were drawn) takes its queued upload and
+          start-up with it. The frame looked the texture up afterwards and
+          panicked, which took Kitab down (GitHub #19).
+  Wayland A Wayland compositor without what gpui needs (xdg_wm_base 2+,
+          wl_compositor 3+, wl_shm, wl_seat; WSLg's is too old) is passed over
+          for X11 when there's a DISPLAY, instead of panicking at start-up.
   MenuKey macOS's menu bar shows a command's key only when it has Ctrl or Cmd
           in it. A key equivalent there is live: with a plain one (N for the
           next page) the menu could take the letter while it is being typed.
@@ -45,6 +56,14 @@ an environment switch to turn it off so it can still be benchmarked:
           size, no bytes) stands in for it. Painting a husk whose texture is
           gone (device lost) paints nothing and counts in gpui::kitab_image_misses,
           so the app renders the page again.
+  Hands   Windows: CursorStyle::OpenHand and ClosedHand (the hand tool, dragging
+          a page or a row) were the arrow, Windows having no grab cursors.
+          They are the system's hand now.
+  Taskbar Windows: a maximised window with the taskbar set to hide itself
+          filled the screen less one row of pixels at the taskbar's edge, so
+          the taskbar could still slide in, and the desktop showed through
+          that row (GitHub #28). The window now says it's no full-screen app
+          (the NonRudeHWND property) and fills the whole screen.
 
 Run `python tools/patch_gpui.py` once after cloning (and after a gpui version bump).
 
@@ -1234,12 +1253,12 @@ def main() -> None:
     }
     for adapter_index in 0.. {""",
     )])
-    # 3. Lean GPU memory (KITAB_LEAN=1): a single-sampled path texture instead of a
-    #    full-window 4x MSAA one (resolved with a plain copy), and 2 swap-chain
-    #    buffers instead of 3. A reader draws few vector paths in its chrome.
+    # 3. Lean GPU memory: 2 swap-chain buffers instead of 3. Paths keep gpui's 4x
+    #    MSAA: single-sampled, pen ink was jagged (GitHub #31), and the Paths
+    #    patch already keeps the path textures 1x1 while nothing draws a path.
     lean_fn = """
 
-/// Kitab patch (ADR 0002): lean mode (default; KITAB_GPUI_FULL=1 turns it off) trades path anti-aliasing quality and one
+/// Kitab patch (ADR 0002): lean mode (default; KITAB_GPUI_FULL=1 turns it off) trades one
 /// back buffer for less GPU memory.
 fn kitab_lean() -> bool {
     std::env::var_os("KITAB_GPUI_FULL").is_none()
@@ -1255,33 +1274,6 @@ fn kitab_buffer_count() -> u32 {
         sys.exit("directx_renderer.rs: expected 3 uses of BUFFER_COUNT as u32")
     s = s.replace("BUFFER_COUNT as u32", "kitab_buffer_count()")
     p.write_text(s + lean_fn, encoding="utf8")
-    edit("src/platform/windows/directx_renderer.rs", [
-        ("""            self.devices.device_context.ResolveSubresource(
-                &self.resources.path_intermediate_texture,
-                0,
-                &self.resources.path_intermediate_msaa_texture,
-                0,
-                RENDER_TARGET_FORMAT,
-            );""",
-         """            if kitab_lean() {
-                self.devices.device_context.CopyResource(
-                    &self.resources.path_intermediate_texture,
-                    &self.resources.path_intermediate_msaa_texture,
-                );
-            } else {
-                self.devices.device_context.ResolveSubresource(
-                    &self.resources.path_intermediate_texture,
-                    0,
-                    &self.resources.path_intermediate_msaa_texture,
-                    0,
-                    RENDER_TARGET_FORMAT,
-                );
-            }"""),
-        ("""                Count: PATH_MULTISAMPLE_COUNT,
-                Quality: D3D11_STANDARD_MULTISAMPLE_PATTERN.0 as u32,""",
-         """                Count: if kitab_lean() { 1 } else { PATH_MULTISAMPLE_COUNT },
-                Quality: if kitab_lean() { 0 } else { D3D11_STANDARD_MULTISAMPLE_PATTERN.0 as u32 },"""),
-    ])
     # 4. Segment heap (Windows 10 2004+): the process heap (Rust's System allocator)
     #    commits less and fragments less. zed#54538 measured 124 -> 91 MB.
     edit("resources/windows/gpui.manifest.xml", [(
@@ -1736,17 +1728,161 @@ struct WindowInvalidatorInner {"""),
     husk_patch()
     path_patch()
     touch_patch()
+    blade_atlas_pending_fix()
+    wayland_fallback_patch()
     menu_key_patch()
     aligned_hit_test_patch()
     zed_backports()
+    # Local page pipeline: native alignment uses mask fields, and frame trimming
+    # uses the shared-texture budget and usage accounting installed before it.
     shared_texture_patch()
     mask_page_patch()
     native_image_patch()
     atlas_budget_patch()
     atlas_usage_patch()
     atlas_frame_patch()
+    hand_cursor_patch()
+    taskbar_patch()
+    x11_maximize_patch()
     print(f"patched gpui copy: {DEST}")
     xim_ctext_fix()
+
+
+def x11_maximize_patch() -> None:
+    """X11: a window opened maximised (or full screen) is. gpui asks for it with
+    a _NET_WM_STATE message before the window is mapped, and window managers
+    ignore that for an unmapped window (EWMH: the client sets the property
+    itself then), so Kitab reopened at its normal size every time."""
+    rel = "src/platform/linux/x11/window.rs"
+    edit(rel, [
+        ("""    maximized_horizontal: bool,
+    hidden: bool,
+""",
+         """    maximized_horizontal: bool,
+    hidden: bool,
+    // Kitab patch: mapped yet (until then, state is set as a property).
+    kitab_mapped: bool,
+"""),
+        ("""                maximized_horizontal: false,
+                hidden: false,
+""",
+         """                maximized_horizontal: false,
+                hidden: false,
+                kitab_mapped: false,
+"""),
+        ("""    fn zoom(&self) {
+        let state = self.0.state.borrow();
+        self.set_wm_hints(""",
+         """    fn zoom(&self) {
+        // Kitab patch: not mapped yet, the window manager ignores the message.
+        if self.kitab_preset_state(&[
+            self.0.state.borrow().atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            self.0.state.borrow().atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+        ]) {
+            return;
+        }
+        let state = self.0.state.borrow();
+        self.set_wm_hints("""),
+        ("""    fn toggle_fullscreen(&self) {
+        let state = self.0.state.borrow();
+        self.set_wm_hints(""",
+         """    fn toggle_fullscreen(&self) {
+        // Kitab patch: as zoom.
+        if self.kitab_preset_state(&[self.0.state.borrow().atoms._NET_WM_STATE_FULLSCREEN]) {
+            return;
+        }
+        let state = self.0.state.borrow();
+        self.set_wm_hints("""),
+        ("""    fn map_window(&mut self) -> anyhow::Result<()> {
+        check_reply(
+            || "X11 MapWindow failed.",
+            self.0.xcb.map_window(self.0.x_window),
+        )?;
+        Ok(())
+    }""",
+         """    fn map_window(&mut self) -> anyhow::Result<()> {
+        check_reply(
+            || "X11 MapWindow failed.",
+            self.0.xcb.map_window(self.0.x_window),
+        )?;
+        self.0.state.borrow_mut().kitab_mapped = true;
+        Ok(())
+    }"""),
+        ("""    fn set_wm_hints<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(""",
+         """    /// Kitab patch: before the window is mapped, add `atoms` to its
+    /// _NET_WM_STATE property (the window manager reads it on mapping).
+    /// False once it's mapped: then only a message to the root window works.
+    fn kitab_preset_state(&self, atoms: &[u32]) -> bool {
+        let state = self.0.state.borrow();
+        if state.kitab_mapped {
+            return false;
+        }
+        check_reply(
+            || "X11 ChangeProperty32 presetting _NET_WM_STATE failed.",
+            self.0.xcb.change_property32(
+                xproto::PropMode::APPEND,
+                self.0.x_window,
+                state.atoms._NET_WM_STATE,
+                xproto::AtomEnum::ATOM,
+                atoms,
+            ),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
+        true
+    }
+
+    fn set_wm_hints<C: Display + Send + Sync + 'static, F: FnOnce() -> C>("""),
+    ])
+
+
+def hand_cursor_patch() -> None:
+    """Hands: Windows has no open or closed hand cursor, so gpui showed the
+    arrow for both. They take the system's hand, as links do."""
+    edit("src/platform/windows/util.rs", [
+        ("""        CursorStyle::PointingHand | CursorStyle::DragLink => (&HAND, IDC_HAND),""",
+         """        // Kitab: the open and closed hands too (Windows has neither).
+        CursorStyle::PointingHand
+        | CursorStyle::DragLink
+        | CursorStyle::OpenHand
+        | CursorStyle::ClosedHand => (&HAND, IDC_HAND),"""),
+    ])
+
+
+def taskbar_patch() -> None:
+    """Taskbar: a maximised window and a taskbar that hides itself (GitHub #28).
+
+    gpui left a row of pixels out of a maximised window at the taskbar's edge,
+    as Chrome does, so Windows wouldn't take the window for a full-screen app
+    and keep the taskbar from sliding in. Nothing is drawn in that row (the
+    window has no redirection surface), so the desktop showed through. The
+    window says it's no full-screen app instead, with the NonRudeHWND property
+    set before it's first shown, and fills the screen."""
+    edit("src/platform/windows/events.rs", [
+        ("""const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
+""",
+         """const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
+// Kitab patch: the window sets NonRudeHWND instead of leaving a row out.
+const KITAB_TASKBAR_ROW: bool = false;
+"""),
+        ("""        if is_maximized
+            && let Some(ref taskbar_position) =""",
+         """        if KITAB_TASKBAR_ROW
+            && is_maximized
+            && let Some(ref taskbar_position) ="""),
+    ])
+    edit("src/platform/windows/window.rs", [
+        ("""        configure_dwm_dark_mode(hwnd, appearance);
+""",
+         """        configure_dwm_dark_mode(hwnd, appearance);
+        // Kitab patch: never a full-screen app to the taskbar, so one that
+        // hides itself still slides in over a maximised window. Read when
+        // the window is first shown, so it's set before that.
+        unsafe {
+            SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(1 as _))).log_err();
+        }
+"""),
+    ])
 
 
 def aligned_hit_test_patch() -> None:
@@ -2651,7 +2787,7 @@ def path_patch() -> None:
     }
 
     /// Kitab patch: the path textures at window size while frames draw
-    /// paths, 1x1 otherwise (they cost 8 bytes per window pixel).
+    /// paths, 1x1 otherwise (they cost 20 bytes per window pixel).
     fn kitab_fit_path_textures(
         &mut self,
         devices: &DirectXRendererDevices,
@@ -2720,6 +2856,103 @@ def menu_key_patch() -> None:
                                 || keystrokes[0].modifiers().platform)
                         {
 """),
+    ])
+
+
+def blade_atlas_pending_fix() -> None:
+    """18. Atlas: GitHub #19, a crash closing tabs quickly on Linux.
+
+    The Blade atlas (Linux) queues a new texture's start-up and its pixel
+    uploads for the next frame. `remove` destroys a texture as soon as its
+    last picture goes and empties its slot, but left what was queued for it:
+    a tab closed before the next frame (several closed in a row) left the
+    frame to look up an empty slot, which panicked ("unwrap on None" in
+    flush_initializations), and the panic while unwinding aborted Kitab.
+    Now the queued work for a texture goes with it."""
+    edit("src/platform/blade/blade_atlas.rs", [
+        ("""            if texture.is_unreferenced() {
+                lock.storage[id.kind]
+                    .free_list
+                    .push(texture.id.index as usize);
+                texture.destroy(&lock.gpu);""",
+         """            if texture.is_unreferenced() {
+                // Kitab patch (GitHub #19): what was queued for it this frame
+                // goes too, or the frame finds its slot empty and panics.
+                let gone = texture.id;
+                lock.initializations.retain(|queued| *queued != gone);
+                lock.uploads.retain(|upload| upload.id != gone);
+                lock.storage[id.kind]
+                    .free_list
+                    .push(texture.id.index as usize);
+                texture.destroy(&lock.gpu);"""),
+    ])
+
+
+def wayland_fallback_patch() -> None:
+    """19. Wayland: an old compositor falls back to X11.
+
+    gpui picks Wayland whenever WAYLAND_DISPLAY is set, then unwraps the
+    globals it needs; a compositor without them (WSLg's has xdg_wm_base 1)
+    panicked before the window opened. The compositor is asked first, and
+    without them Kitab uses X11 (XWayland) when there's a DISPLAY."""
+    edit("src/platform.rs", [
+        ("""        #[cfg(feature = "wayland")]
+        "Wayland" => Rc::new(WaylandClient::new()),
+""",
+         """        #[cfg(feature = "wayland")]
+        "Wayland" if kitab_wayland_usable() => Rc::new(WaylandClient::new()),
+
+        // Kitab patch: a compositor without what gpui needs; X11 instead.
+        #[cfg(all(feature = "wayland", feature = "x11"))]
+        "Wayland" if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) => {
+            log::warn!("the Wayland compositor lacks what Kitab needs; using X11");
+            Rc::new(
+                X11Client::new()
+                    .context("Failed to initialize X11 client.")
+                    .unwrap(),
+            )
+        }
+
+        #[cfg(feature = "wayland")]
+        "Wayland" => Rc::new(WaylandClient::new()),
+"""),
+        ("""/// Return which compositor we're guessing we'll use.""",
+         """/// Kitab patch: the Wayland compositor offers what gpui's client binds
+/// without fallback: xdg_wm_base 2+, wl_compositor 3+, wl_shm and wl_seat.
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+fn kitab_wayland_usable() -> bool {
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::wl_registry,
+    };
+    struct Probe;
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Probe {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    let Ok(conn) = Connection::connect_to_env() else {
+        return false;
+    };
+    let Ok((globals, _queue)) = registry_queue_init::<Probe>(&conn) else {
+        return false;
+    };
+    globals.contents().with_list(|list| {
+        let has = |name: &str, version: u32| {
+            list.iter().any(|g| g.interface == name && g.version >= version)
+        };
+        has("xdg_wm_base", 2) && has("wl_compositor", 3) && has("wl_shm", 1) && has("wl_seat", 1)
+    })
+}
+
+/// Return which compositor we're guessing we'll use."""),
     ])
 
 

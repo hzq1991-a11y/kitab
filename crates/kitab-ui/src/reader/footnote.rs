@@ -74,20 +74,131 @@ impl Reader {
         open
     }
 
-    fn go_to_note(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn go_to_note(&mut self, cx: &mut Context<Self>) {
         if let Some(n) = self.note.take() {
             self.follow(&n.target, cx);
             cx.notify();
         }
     }
 
-    /// The open note, by the mark it came from.
+    /// The open note, by the mark it came from: laid out as a link's
+    /// preview card (`link_preview.rs`), so the two read as one thing.
     pub(super) fn note_view(&self, st: &Style, cx: &mut Context<Self>) -> Option<AnyElement> {
         let n = self.note.as_ref()?;
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .pt(px(14.0))
+            .pb(px(10.0))
+            .child(
+                gpui::svg()
+                    .path(crate::icons::icon("link"))
+                    .size(px(18.0))
+                    .flex_none()
+                    .text_color(st.c(|c| c.accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(st.c(|c| c.faint))
+                            .child("Note"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(15.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(st.c(|c| c.text))
+                            .child(n.mark.clone()),
+                    ),
+            )
+            .child(
+                crate::kbd::stop(div().id("footnote-close"), st)
+                    .size(px(26.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(st.hover_bg()))
+                    .tip("Close  Esc")
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        r.close_note(cx);
+                    }))
+                    .child(
+                        gpui::svg()
+                            .path(crate::icons::icon("close"))
+                            .size(px(14.0))
+                            .text_color(st.c(|c| c.muted)),
+                    ),
+            );
+        let body = div()
+            .id("footnote-body")
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .px(px(16.0))
+            .pb(px(12.0))
+            .text_size(px(13.5))
+            .line_height(px(21.0))
+            .text_color(st.c(|c| c.text))
+            .child(n.text.clone());
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(st.c(|c| c.line))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(st.c(|c| c.faint))
+                    .child("In this document"),
+            )
+            .child(
+                crate::kbd::stop_solid(div().id("footnote-go"), st)
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(st.c(|c| c.line))
+                    .bg(st.c(|c| c.raised))
+                    .hover(|d| d.bg(st.raised_hover()))
+                    .text_size(px(12.5))
+                    .text_color(st.c(|c| c.text))
+                    .tip("Enter · Alt+Left comes back")
+                    .on_click(cx.listener(|r, _, _, cx| r.go_to_note(cx)))
+                    .child("Go to note")
+                    .child(
+                        gpui::svg()
+                            .path(crate::icons::icon("arrow-right"))
+                            .size(px(13.0))
+                            .text_color(st.c(|c| c.muted)),
+                    ),
+            );
         Some(
             gpui::deferred(
                 gpui::anchored()
-                    .position(n.at + gpui::point(px(-12.0), px(14.0)))
+                    // Where a link's card opens: below the pointer.
+                    .position(n.at + gpui::point(px(-12.0), px(30.0)))
                     .snap_to_window_with_margin(px(12.0))
                     .child(crate::motion::enter(
                         div()
@@ -96,50 +207,17 @@ impl Reader {
                             .on_mouse_down_out(cx.listener(|r, _, _, cx| {
                                 r.close_note(cx);
                             }))
-                            .w(px(360.0))
-                            .max_h(px(320.0))
-                            .overflow_y_scroll()
-                            .p(px(14.0))
+                            .w(px(400.0))
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
                             .rounded(px(12.0))
                             .bg(st.c(|c| c.raised))
                             .shadow(st.float())
                             .border_1()
                             .border_color(st.c(|c| c.line))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(11.5))
-                                    .text_color(st.c(|c| c.faint))
-                                    .child(format!("Note {}", n.mark))
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .id("footnote-go")
-                                            .px(px(8.0))
-                                            .h(px(24.0))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(6.0))
-                                            .text_color(st.c(|c| c.accent))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(st.hover_bg()))
-                                            .tip("Jump to the note; Alt+Left comes back")
-                                            .on_click(cx.listener(|r, _, _, cx| r.go_to_note(cx)))
-                                            .child("Go to note"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .line_height(px(20.0))
-                                    .text_color(st.c(|c| c.text))
-                                    .child(n.text.clone()),
-                            ),
+                            .child(header)
+                            .child(body)
+                            .child(footer),
                         // Each note opens with a short drop from its mark.
                         ElementId::NamedInteger(
                             "footnote-in".into(),

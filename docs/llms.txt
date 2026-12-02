@@ -1,7 +1,7 @@
 # Kitab Reader
 
 > Kitab Reader is a fast, private, open-source (AGPL-3.0) document reader for Windows, macOS and
-> Linux that opens PDF, EPUB, MOBI, FB2, XPS, CBZ/CBR/CB7, DjVu and Markdown. Its `kitab` command
+> Linux that opens PDF, EPUB, MOBI, FB2, XPS, CBZ/CBR/CB7, DjVu, Markdown and AsciiDoc. Its `kitab` command
 > reads, searches, converts (to Markdown or text) and edits documents from a terminal, a script
 > or an AI agent, with `--json` output and stable exit codes. Inputs are never overwritten.
 

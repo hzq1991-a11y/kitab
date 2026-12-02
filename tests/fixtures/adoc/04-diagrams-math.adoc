@@ -1,0 +1,39 @@
+= Diagrams and Math
+:stem: latexmath
+
+[mermaid]
+....
+graph TD
+  A[AsciiDoc] --> B[Kitab]
+....
+
+[source,mermaid]
+----
+sequenceDiagram
+  Reader->>Kitab: open .adoc
+----
+
+[stem]
+++++
+\int_0^1 x^2 \, dx = \frac{1}{3}
+++++
+
+[latexmath]
+++++
+e^{i\pi} + 1 = 0
+++++
+
+Inline math stem:[a^2 + b^2 = c^2] and latexmath:[\sqrt{2}],
+with AsciiMath asciimath:[sqrt(4) = 2] shown as code.
+
+[asciimath]
+++++
+sum_(i=1)^n i = (n(n+1))/2
+++++
+
+[plantuml]
+----
+@startuml
+Alice -> Bob: hello
+@enduml
+----

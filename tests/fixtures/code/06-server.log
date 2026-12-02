@@ -1,0 +1,5 @@
+2026-12-01T10:00:00Z INFO server: listening on :3000
+2026-12-01T10:00:01Z DEBUG cache: warm 120 entries
+2026-12-01T10:00:02Z WARN db: slow query took 812ms
+2026-12-01T10:00:03Z ERROR db: "connection reset" after 30s
+[2026-12-01 10:00:04] FATAL kitab-code-needle-log

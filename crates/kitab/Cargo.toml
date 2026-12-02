@@ -24,6 +24,9 @@ kitab-ui = { path = "../kitab-ui" }
 kitab-os = { path = "../kitab-os" }
 # `kitab --thumbnail`: file-manager thumbnails, sharing kitab.exe's MuPDF.
 kitab-thumb = { path = "../kitab-thumb" }
+# Already in the tree (kitab-mupdf): deflates Settings › Advanced › Back up's ZIP.
+flate2 = "1"
+serde_json = { workspace = true }
 
 # `kitab markdown a.pdf` and the other commands on macOS and Linux, where the
 # main binary is the one on PATH. Windows ships the console bin\kitab.exe

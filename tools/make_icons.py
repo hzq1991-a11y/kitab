@@ -38,6 +38,25 @@ DOCS = {
     "pdf": ("PDF", "#C8402A"),
     "epub": ("EPUB", "#2E8B57"),
     "md": ("MD", "#3D6FD1"),
+    "adoc": ("ADOC", "#B0396E"),
+    "json": ("JSON", "#B8860B"),
+    "log": ("LOG", "#6B4226"),
+    "ini": ("INI", "#6B7A2A"),
+    "env": ("ENV", "#7A4E8C"),
+    "mdx": ("MDX", "#1E5BB0"),
+    "csv": ("CSV", "#217346"),
+    "tsv": ("TSV", "#2E6B4F"),
+    "jsonl": ("JSONL", "#9A7209"),
+    "geojson": ("GEO", "#3C8D2F"),
+    "toml": ("TOML", "#9C4221"),
+    "properties": ("PROP", "#4E5D8C"),
+    "unit": ("UNIT", "#3B4B5C"),
+    "desktop": ("DESK", "#4A6FA5"),
+    "inf": ("INF", "#5A5A8A"),
+    "url": ("URL", "#2F6FB0"),
+    "reg": ("REG", "#8A3A3A"),
+    "ignore": ("IGN", "#7A5C3E"),
+    "subtitles": ("SUB", "#A0428A"),
     "mobi": ("MOBI", "#8B5A2B"),
     "fb2": ("FB2", "#C2702A"),
     "cbz": ("CBZ", "#7B4FD6"),
@@ -83,7 +102,7 @@ def doc_svg(label: str, color: str, with_text: bool) -> str:
     band = f'<rect x="{x0}" y="{band_y}" width="{x1 - x0}" height="230" fill="{color}"/>'
     text = ""
     if with_text:
-        size = 190 if len(label) <= 3 else 150
+        size = 190 if len(label) <= 3 else 150 if len(label) == 4 else 122
         text = (f'<text x="512" y="{band_y + 115 + size * 0.36:.0f}" font-family="Helvetica" font-weight="bold" '
                 f'font-size="{size}" text-anchor="middle" fill="#FFFFFF">{label}</text>')
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">

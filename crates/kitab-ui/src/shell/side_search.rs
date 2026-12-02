@@ -129,10 +129,7 @@ pub(super) fn filter_outline(
                 at,
                 TocRow {
                     depth,
-                    item: OutlineItem {
-                        children: Vec::new(),
-                        ..it.clone()
-                    },
+                    item: super::shallow(it),
                     key: key.clone(),
                     // Shown open, and not foldable while searching.
                     kids: false,

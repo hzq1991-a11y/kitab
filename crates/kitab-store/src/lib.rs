@@ -32,6 +32,7 @@ mod error;
 mod identity;
 mod marks;
 mod migrate;
+mod moves;
 mod search;
 mod session;
 mod stats;
@@ -39,7 +40,7 @@ mod store;
 mod upkeep;
 
 pub use bookmarks::{Bookmark, BookmarkId};
-pub use collections::{Collection, CollectionId, MAX_SHELF, Shelf};
+pub use collections::{Collection, CollectionId, MAX_SHELF, Shelf, ShelfOrder, natural_cmp};
 pub use documents::{DocMeta, DocumentId, DocumentRecord, RecentEntry};
 pub use error::{Error, Result};
 pub use identity::{FileIdentity, QUICK_HASH_SPAN, identify};

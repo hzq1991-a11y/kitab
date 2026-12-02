@@ -17,6 +17,11 @@ use kitab_core::{RectPt, TextChar};
 
 /// Pages a copy may span (a drag from page 1 to 900 copies the first 300).
 const MAX_COPY_PAGES: u32 = 300;
+/// Pages Select all copies (read off the UI thread).
+const MAX_COPY_ALL_PAGES: u32 = 5000;
+
+/// A selection end past the last character of its page: Select all's.
+pub(super) const PAGE_END: usize = usize::MAX;
 
 pub(super) type End = (u32, usize);
 
@@ -28,6 +33,13 @@ pub(super) struct SelectState {
 }
 
 impl SelectState {
+    /// Whether the selection is Select all's (it runs to the end of the last
+    /// page).
+    pub fn is_all(&self) -> bool {
+        self.range()
+            .is_some_and(|((p, i), (_, end))| p == 0 && i == 0 && end == PAGE_END)
+    }
+
     /// (start, end) in document order, or `None` when nothing is selected.
     pub fn range(&self) -> Option<(End, End)> {
         let (a, h) = (self.anchor?, self.head?);
@@ -259,12 +271,29 @@ impl Reader {
     /// The selected text, from pages whose characters are in (all of them,
     /// after a drag over each).
     fn selected_text_cached(&self) -> Option<String> {
-        if self.md.is_some() {
+        if let Some(md) = self.md.as_ref() {
+            // Select all: the whole document, drawn yet or not.
+            if self.md_sel.is_all() {
+                let text = md
+                    .doc
+                    .blocks
+                    .iter()
+                    .map(kitab_md::plain_text)
+                    .filter(|t| !t.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                return Some(text).filter(|t| !t.trim().is_empty());
+            }
             return self.md_sel.text();
         }
         let ((p0, i0), (p1, i1)) = self.select.range()?;
+        let cap = if self.select.is_all() {
+            MAX_COPY_ALL_PAGES
+        } else {
+            MAX_COPY_PAGES
+        };
         let mut out = String::new();
-        for page in p0..=p1.min(p0 + MAX_COPY_PAGES) {
+        for page in p0..=p1.min(p0 + cap) {
             let chars = self.layers.chars.get(&page)?;
             let a = if page == p0 { i0 } else { 0 };
             let b = if page == p1 { i1 } else { chars.len() };
@@ -274,6 +303,25 @@ impl Reader {
             text_of(chars, a, b, &mut out);
         }
         Some(out.trim().to_string()).filter(|t| !t.is_empty())
+    }
+
+    /// Select all in Markdown: every block, shown as selected and copied whole.
+    pub(super) fn md_select_all(&mut self, cx: &mut Context<Self>) {
+        let blocks = self.md.as_ref().map_or(0, |m| m.doc.blocks.len());
+        self.md_sel.select_all(blocks);
+        cx.notify();
+    }
+
+    /// Select all: every page's text, first character to last.
+    pub(super) fn pages_select_all(&mut self, cx: &mut Context<Self>) {
+        let pages = self.page_count();
+        if self.doc.is_none() || pages == 0 {
+            return;
+        }
+        self.select.anchor = Some((0, 0));
+        self.select.head = Some(((pages - 1) as u32, PAGE_END));
+        self.select.dragging = false;
+        cx.notify();
     }
 
     /// Ctrl+C: copy the selection. Pages the drag skipped over are read off
@@ -292,12 +340,17 @@ impl Reader {
         let (Some(((p0, i0), (p1, i1))), Some(doc)) = (self.select.range(), self.doc) else {
             return;
         };
+        let cap = if self.select.is_all() {
+            MAX_COPY_ALL_PAGES
+        } else {
+            MAX_COPY_PAGES
+        };
         let engine = self.engine.clone();
         cx.spawn(async move |_, cx| {
             let text = cx
                 .background_spawn(async move {
                     let mut out = String::new();
-                    for page in p0..=p1.min(p0 + MAX_COPY_PAGES) {
+                    for page in p0..=p1.min(p0 + cap) {
                         let chars = engine.page_chars(doc, page);
                         let a = if page == p0 { i0 } else { 0 };
                         let b = if page == p1 { i1 } else { chars.len() };
@@ -329,9 +382,16 @@ impl Reader {
         };
         let query: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         self.find.query = query.chars().take(256).collect();
+        let text = self.find.query.clone();
+        self.find.field.update(cx, |f, cx| f.set_text(&text, cx));
         self.open_find(window, cx);
-        self.find.all_selected = true;
         self.search(cx);
+    }
+
+    /// The selected text, as far as it has been read (Look up in the page
+    /// menu).
+    pub fn selection_text(&self) -> Option<String> {
+        self.selected_text_cached()
     }
 
     /// Characters selected (0 with nothing selected, or text not read yet).
@@ -414,6 +474,28 @@ pub(super) fn union(a: RectPt, b: RectPt) -> RectPt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_all_runs_to_the_last_page_end() {
+        let s = SelectState {
+            anchor: Some((0, 0)),
+            head: Some((41, PAGE_END)),
+            dragging: false,
+        };
+        assert!(s.is_all());
+        // Copy clamps the end to the page's characters.
+        let mut out = String::new();
+        text_of(&sample(), 0, PAGE_END, &mut out);
+        assert_eq!(out, "ab cd\nef");
+        // A drag from the top to part-way down isn't Select all.
+        let s = SelectState {
+            anchor: Some((0, 0)),
+            head: Some((41, 3)),
+            dragging: false,
+        };
+        assert!(!s.is_all());
+        assert!(!SelectState::default().is_all());
+    }
 
     /// "ab cd" on line 0 and "ef" on line 1, 10 pt wide characters.
     fn sample() -> Vec<TextChar> {

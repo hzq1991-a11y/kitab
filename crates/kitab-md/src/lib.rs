@@ -8,10 +8,13 @@
 //! formatting); everything else is dropped, and `<script>`, `<style>`,
 //! `<iframe>`, `<svg>` and friends lose their content too (AGENTS.md rule 11).
 
+mod adoc;
+pub mod code;
 mod front;
 mod highlight;
 mod html;
 pub mod math;
+pub mod mdx;
 mod model;
 mod parse;
 pub mod print;
@@ -20,6 +23,59 @@ mod slug;
 pub use highlight::highlight;
 pub use model::*;
 pub use slug::slugify;
+
+/// The light markup languages Kitab reads into the same block tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Syntax {
+    #[default]
+    Markdown,
+    AsciiDoc,
+    /// Markdown with JSX (`.mdx`): read as its Markdown ([`mdx`]).
+    Mdx,
+}
+
+/// AsciiDoc's file extensions. Not `.asc`: that is far more often a PGP
+/// signature or key than a document.
+pub const ASCIIDOC_EXTENSIONS: &[&str] = &["adoc", "asciidoc"];
+
+impl Syntax {
+    /// The syntax a file is written in, by its extension (Markdown unless
+    /// it's AsciiDoc's).
+    pub fn from_path(path: &std::path::Path) -> Syntax {
+        let adoc = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ASCIIDOC_EXTENSIONS
+                .iter()
+                .any(|a| e.eq_ignore_ascii_case(a))
+        });
+        let mdx = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mdx"));
+        if adoc {
+            Syntax::AsciiDoc
+        } else if mdx {
+            Syntax::Mdx
+        } else {
+            Syntax::Markdown
+        }
+    }
+
+    /// Parse `source` as this syntax. Never fails.
+    pub fn parse(self, source: &str) -> MdDoc {
+        match self {
+            Syntax::Markdown => parse(source),
+            Syntax::AsciiDoc => parse_asciidoc(source),
+            Syntax::Mdx => parse(&mdx::to_markdown(source)),
+        }
+    }
+}
+
+/// Parse an AsciiDoc document into the same tree as Markdown. Never fails:
+/// anything odd becomes text. Covers the common Asciidoctor syntax; see
+/// [`adoc`] for what is and isn't read.
+pub fn parse_asciidoc(source: &str) -> MdDoc {
+    adoc::parse(source)
+}
 
 /// Parse a Markdown document. Never fails: anything odd becomes text.
 pub fn parse(source: &str) -> MdDoc {

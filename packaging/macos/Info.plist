@@ -16,6 +16,16 @@
   <key>CFBundleVersion</key><string>@VERSION@</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- kitab://tool/WORD?list=FILE: Finder's Quick Actions (Settings ›
+       File types › Right-click tools) hand their files to the running app. -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.t21.kitab.tool</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>kitab</string></array>
+    </dict>
+  </array>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
@@ -31,6 +41,139 @@
       <key>CFBundleTypeIconFile</key><string>doc-md</string>
       <key>LSHandlerRank</key><string>Alternate</string>
       <key>LSItemContentTypes</key><array><string>net.daringfireball.markdown</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>AsciiDoc document</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-adoc</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.asciidoc</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>JSON file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-json</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.json</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Log file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-log</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.log</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Settings file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-ini</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.ini</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Environment file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-env</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.env</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>MDX document</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-mdx</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.mdx</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>CSV file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-csv</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.comma-separated-values-text</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>TSV file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-tsv</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.tab-separated-values-text</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>JSON Lines file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-jsonl</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.jsonl</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>GeoJSON file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-geojson</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.geojson</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>TOML file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-toml</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.toml</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Properties file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-properties</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.properties</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>systemd unit</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-unit</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.systemd</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Desktop entry</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-desktop</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.desktop</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Setup information</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-inf</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.inf</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Internet shortcut</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-url</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.url</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Registry file</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-reg</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.reg</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Ignore list</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-ignore</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.ignore</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Subtitles</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleTypeIconFile</key><string>doc-subtitles</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.subtitles</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>EPUB book</string>
@@ -58,21 +201,21 @@
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>CFBundleTypeIconFile</key><string>doc-cbz</string>
       <key>LSHandlerRank</key><string>Alternate</string>
-      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.cbz</string></array>
+      <key>LSItemContentTypes</key><array><string>cx.c3.cbz-archive</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>Comic book archive (RAR)</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>CFBundleTypeIconFile</key><string>doc-cbr</string>
       <key>LSHandlerRank</key><string>Alternate</string>
-      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.cbr</string></array>
+      <key>LSItemContentTypes</key><array><string>cx.c3.cbr-archive</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>Comic book archive (7z)</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>CFBundleTypeIconFile</key><string>doc-cb7</string>
       <key>LSHandlerRank</key><string>Alternate</string>
-      <key>LSItemContentTypes</key><array><string>dev.t21.kitab.cb7</string></array>
+      <key>LSItemContentTypes</key><array><string>cx.c3.cb7-archive</string></array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>DjVu document</string>
@@ -96,8 +239,11 @@
       <key>LSItemContentTypes</key><array><string>public.plain-text</string></array>
     </dict>
   </array>
-  <!-- macOS has no system UTI for Markdown, MOBI, FB2, comics, DjVu or XPS: declare them.
-       EPUB (org.idpf.epub-container) and plain text are system types. -->
+  <!-- macOS has no system UTI for Markdown, AsciiDoc, MOBI, FB2, comics, DjVu or XPS: declare them.
+       EPUB (org.idpf.epub-container) and plain text are system types.
+       Comics use the identifiers other comic readers (Simple Comic and others) export,
+       cx.c3.cbz-archive and so on, not Kitab's own: a second identifier for .cbz took
+       the extension from them and Finder lost their cover thumbnails (GitHub #34). -->
   <key>UTImportedTypeDeclarations</key>
   <array>
     <dict>
@@ -110,6 +256,198 @@
         <key>public.filename-extension</key>
         <array><string>md</string><string>markdown</string><string>mdown</string><string>mkd</string></array>
         <key>public.mime-type</key><array><string>text/markdown</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.asciidoc</string>
+      <key>UTTypeDescription</key><string>AsciiDoc document</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-adoc</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>adoc</string><string>asciidoc</string></array>
+        <key>public.mime-type</key><array><string>text/x-asciidoc</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.log</string>
+      <key>UTTypeDescription</key><string>Log file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-log</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>log</string></array>
+        <key>public.mime-type</key><array><string>text/x-log</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.ini</string>
+      <key>UTTypeDescription</key><string>Settings file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-ini</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>ini</string><string>cfg</string><string>conf</string><string>editorconfig</string><string>gitconfig</string><string>gitmodules</string><string>npmrc</string></array>
+        <key>public.mime-type</key><array><string>text/x-ini</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.env</string>
+      <key>UTTypeDescription</key><string>Environment file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-env</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>env</string></array>
+        <key>public.mime-type</key><array><string>text/x-dotenv</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.mdx</string>
+      <key>UTTypeDescription</key><string>MDX document</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-mdx</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>mdx</string></array>
+        <key>public.mime-type</key><array><string>text/mdx</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.jsonl</string>
+      <key>UTTypeDescription</key><string>JSON Lines file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-jsonl</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>jsonl</string><string>ndjson</string></array>
+        <key>public.mime-type</key><array><string>application/x-ndjson</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.geojson</string>
+      <key>UTTypeDescription</key><string>GeoJSON file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-geojson</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>geojson</string></array>
+        <key>public.mime-type</key><array><string>application/geo+json</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.toml</string>
+      <key>UTTypeDescription</key><string>TOML file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-toml</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>toml</string></array>
+        <key>public.mime-type</key><array><string>application/toml</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.properties</string>
+      <key>UTTypeDescription</key><string>Properties file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-properties</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>properties</string></array>
+        <key>public.mime-type</key><array><string>text/x-java-properties</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.systemd</string>
+      <key>UTTypeDescription</key><string>systemd unit</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-unit</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>service</string><string>timer</string><string>socket</string><string>mount</string></array>
+        <key>public.mime-type</key><array><string>text/x-systemd-unit</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.desktop</string>
+      <key>UTTypeDescription</key><string>Desktop entry</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-desktop</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>desktop</string></array>
+        <key>public.mime-type</key><array><string>application/x-desktop</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.inf</string>
+      <key>UTTypeDescription</key><string>Setup information</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-inf</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>inf</string></array>
+        <key>public.mime-type</key><array><string>text/x-inf</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.url</string>
+      <key>UTTypeDescription</key><string>Internet shortcut</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-url</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>url</string></array>
+        <key>public.mime-type</key><array><string>application/x-mswinurl</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.reg</string>
+      <key>UTTypeDescription</key><string>Registry file</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-reg</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>reg</string></array>
+        <key>public.mime-type</key><array><string>text/x-ms-regedit</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.ignore</string>
+      <key>UTTypeDescription</key><string>Ignore list</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-ignore</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>gitignore</string><string>dockerignore</string><string>npmignore</string><string>gitattributes</string></array>
+        <key>public.mime-type</key><array><string>text/x-gitignore</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>dev.t21.kitab.subtitles</string>
+      <key>UTTypeDescription</key><string>Subtitles</string>
+      <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+      <key>UTTypeIconFile</key><string>doc-subtitles</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>srt</string><string>vtt</string></array>
+        <key>public.mime-type</key><array><string>application/x-subrip</string></array>
       </dict>
     </dict>
     <dict>
@@ -137,7 +475,7 @@
       </dict>
     </dict>
     <dict>
-      <key>UTTypeIdentifier</key><string>dev.t21.kitab.cbz</string>
+      <key>UTTypeIdentifier</key><string>cx.c3.cbz-archive</string>
       <key>UTTypeDescription</key><string>Comic book archive</string>
       <key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
       <key>UTTypeIconFile</key><string>doc-cbz</string>
@@ -149,7 +487,7 @@
       </dict>
     </dict>
     <dict>
-      <key>UTTypeIdentifier</key><string>dev.t21.kitab.cbr</string>
+      <key>UTTypeIdentifier</key><string>cx.c3.cbr-archive</string>
       <key>UTTypeDescription</key><string>Comic book archive (RAR)</string>
       <key>UTTypeConformsTo</key><array><string>public.data</string></array>
       <key>UTTypeIconFile</key><string>doc-cbr</string>
@@ -161,7 +499,7 @@
       </dict>
     </dict>
     <dict>
-      <key>UTTypeIdentifier</key><string>dev.t21.kitab.cb7</string>
+      <key>UTTypeIdentifier</key><string>cx.c3.cb7-archive</string>
       <key>UTTypeDescription</key><string>Comic book archive (7z)</string>
       <key>UTTypeConformsTo</key><array><string>public.data</string></array>
       <key>UTTypeIconFile</key><string>doc-cb7</string>

@@ -73,6 +73,41 @@ Page counts in `expected.json` are at a 400 × 600 px layout with 11 pt text. Th
 | `10-large.md` | About 1.2 MB, 400 sections, code, tables, Mermaid every 100 sections, `kitab-md-needle-NNN` | Opens without blocking the UI. Outline has 401 entries. Search finds `kitab-md-needle-400`. |
 | `assets/sample.png` | Image used by 01 and 08 | |
 
+## AsciiDoc (`adoc/`)
+
+Written by hand (not by `generate_fixtures.py`). `verify_fixtures.py` counts their headings and Mermaid blocks into `expected.json` › `adoc`, with the text each must show (`needles`) and must not (`absent`).
+
+| File | Covers | Expect |
+|---|---|---|
+| `01-kitchen-sink.adoc` | Header (title, two authors, revision, attributes), every inline style, URLs, `link:`, `mailto:`, `<<xref>>`, `kbd:`/`btn:`/`menu:`, footnotes, bullets, numbers, checklists, description lists, `+` continuation, admonitions, PSV and CSV tables, listings, fences, literal, quote, verse, sidebar, collapsible example, open block, block image, `include::`, discrete heading, `kitab-adoc-needle-1…3` | Byline under the title. Outline has 9 entries (not the discrete one). Admonitions show as labelled quotes. The include shows as a link and is never read. |
+| `02-attributes-conditionals.adoc` | `:sectnums:`, `:idprefix:`/`:idseparator:`, attribute references, escapes and built-ins, `ifdef`/`ifndef` (any, all, one-line), `ifeval`, unsetting | Sections numbered 1, 1.1, 2, 3. Only the `shown` and `eval-true` needles appear. |
+| `03-hostile.adoc` | `javascript:`, `data:` and `file:` links, remote image, `++++` with script, style, iframe and a fixed overlay, `pass:[<script>]`, unclosed marks, nested example blocks, an unclosed literal block | Nothing runs or overlays; unsafe links are plain text; the comment block's needle never shows. |
+| `04-diagrams-math.adoc` | `[mermaid]` and `[source,mermaid]`, `[stem]` with `:stem: latexmath`, `[latexmath]`, inline `stem:`/`latexmath:`/`asciimath:`, `[asciimath]`, `[plantuml]` | Two diagrams drawn, TeX typeset; AsciiMath and PlantUML show as code. |
+
+## MDX (`mdx/`)
+
+| File | Covers | Expect |
+|---|---|---|
+| `01-components.mdx` | Frontmatter, imports (one line and several), an export, an MDX comment, inline and block components, a self-closing component, nested tabs, a fenced code block with JSX, plain HTML | Title from frontmatter; outline "MDX Fixture", "Tab Heading"; `<Chart />` shows as code; no import, export or comment text; the fence unchanged. |
+
+## Data and text files (`code/`)
+
+Written by hand. They open in the editor; the tests in `kitab-md/src/code.rs` check each one's colours, JSON's folds and validity.
+
+| File | Covers | Expect |
+|---|---|---|
+| `01-nested.json` | Nested objects and arrays, one-line arrays, numbers, `true`/`false`/`null`, Bangla and Chinese, a string holding brackets, `kitab-code-needle-json` | Folds on lines 1, 9, 10, 14, 20 and 22 (as numbered in the editor); no JSON error. |
+| `02-comments.jsonc` | JSONC: line and block comments, trailing commas | Valid; comments in the comment colour. |
+| `03-invalid.json` | A missing comma | "Not valid JSON at Ln 3, Col 3"; still saves. |
+| `04-settings.ini` | Comments (`;` and `#`), sections, `=` and `:` | Sections, keys and values coloured. |
+| `05-sample.env` | `export`, quoted value with `#` inside, trailing comment, empty value. Fixture values only | The quoted `#` stays text. No thumbnail anywhere. |
+| `06-server.log` | ISO and bracketed timestamps, INFO/DEBUG/WARN/ERROR/FATAL | Each level in its own colour. |
+| `07-config.toml` | TOML tables, keys, strings, an inline table | Coloured as Settings (INI). |
+| `08-events.jsonl` | One JSON record per line | JSON colours, no "not valid JSON" note, no folds. |
+| `09-backup.service` | A systemd unit | Sections and keys coloured as Settings. |
+| `10-sample.gitignore` | An ignore list | Comment lines coloured; the rest plain. |
+| `11-table.csv` | A small CSV with a quoted comma | Opens as plain text in the editor. |
+
 ## Other formats (`other/`)
 
 Built by `generate_fixtures.py --only-other`. Reflowable files are counted at the EPUB layout (400 × 600 pt, 11 pt, Kitab's Times face) in `expected.json` › `other`.

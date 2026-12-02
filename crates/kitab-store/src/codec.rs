@@ -25,6 +25,8 @@ pub(crate) fn format_to_str(f: Format) -> &'static str {
         Format::Image => "image",
         Format::Txt => "txt",
         Format::Markdown => "markdown",
+        Format::AsciiDoc => "asciidoc",
+        Format::Code => "code",
     }
 }
 
@@ -42,6 +44,8 @@ pub(crate) fn format_from_str(s: &str) -> Result<Format> {
         "image" => Format::Image,
         "txt" => Format::Txt,
         "markdown" => Format::Markdown,
+        "asciidoc" => Format::AsciiDoc,
+        "code" => Format::Code,
         _ => return Err(Error::Corrupt("format")),
     })
 }
@@ -168,7 +172,7 @@ pub(crate) fn decode_state(s: &str) -> Result<ReadingState> {
 mod tests {
     use super::*;
 
-    const ALL_FORMATS: [Format; 12] = [
+    const ALL_FORMATS: [Format; 14] = [
         Format::Pdf,
         Format::Xps,
         Format::Epub,
@@ -181,6 +185,8 @@ mod tests {
         Format::Image,
         Format::Txt,
         Format::Markdown,
+        Format::AsciiDoc,
+        Format::Code,
     ];
 
     #[test]

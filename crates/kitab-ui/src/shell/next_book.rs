@@ -115,7 +115,7 @@ fn readable(path: &Path, archives: bool) -> bool {
     if kitab_core::Format::is_plain_archive(&ext) && !archives {
         return false;
     }
-    kitab_core::Format::from_extension(&ext).is_some_and(|f| f != kitab_core::Format::Image)
+    kitab_core::Format::from_extension(&ext).is_some_and(kitab_core::Format::is_book)
 }
 
 /// The file after `current` in its folder, in name order.

@@ -23,6 +23,14 @@ pub const GROUPS: &[Group] = &[
             ("Go to tab 1–8", "Alt+1–8"),
             ("Go to the last tab", "Alt+9"),
             ("Home", "Ctrl+Shift+H"),
+            (
+                if cfg!(windows) {
+                    "Move the file to the Recycle Bin (press twice)"
+                } else {
+                    "Move the file to the Trash (press twice)"
+                },
+                "Del",
+            ),
             ("Quit Kitab", "Ctrl+Q"),
         ],
     },
@@ -84,7 +92,9 @@ pub const GROUPS: &[Group] = &[
             ("Select text", "Drag on the page"),
             ("Select a word / line", "Double-click / triple-click"),
             ("Extend the selection", "Shift+click"),
+            ("Select all", "Ctrl+A"),
             ("Copy the selection", "Ctrl+C"),
+            ("Cut / paste (editing)", "Ctrl+X / Ctrl+V"),
             ("Clear the selection", "Esc"),
         ],
     },
@@ -319,6 +329,7 @@ mod tests {
                 .map(|p| match p {
                     "pagedown" => "pgdn".to_string(),
                     "pageup" => "pgup".to_string(),
+                    "delete" => "del".to_string(),
                     other => other.to_string(),
                 })
                 .collect();
