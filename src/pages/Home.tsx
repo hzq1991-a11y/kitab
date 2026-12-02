@@ -9,6 +9,7 @@ import { HERO, SCENES } from "../mock/scenes";
 import type { PageData } from "../data";
 import { FEATURE_ICONS, Icon } from "../components/Icon";
 import { pick, size, useSystem } from "../components/GetKitab";
+import { StarCount, repoLabel, useStars } from "../components/Stars";
 
 function Hero({ data }: { data: PageData }) {
   return (
@@ -49,9 +50,15 @@ function Hero({ data }: { data: PageData }) {
 function HeroCtas({ data }: { data: PageData }) {
   const seen = useSystem();
   const p = data.release && seen ? pick(data.release, seen) : null;
+  const stars = useStars();
   const github = (primary: boolean) => (
-    <a className={`btn ${primary ? "btn--primary" : "btn--raised"}`} href={SITE.repo}>
+    <a
+      className={`btn ${primary ? "btn--primary" : "btn--raised"}`}
+      href={SITE.repo}
+      aria-label={repoLabel("Kitab", stars)}
+    >
       <Icon name="github" size={16} /> Follow on GitHub
+      <StarCount stars={stars} />
     </a>
   );
   return (

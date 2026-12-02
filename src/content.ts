@@ -97,7 +97,7 @@ export const STEPS: Step[] = [
     id: "privacy",
     title: "Your files stay where they are",
     body: [
-      "There is no telemetry and no account. The only request Kitab makes on its own is the update check, which asks GitHub for the latest version number and nothing else, and one switch in Settings turns it off. Your library, highlights and settings live in one folder. Delete it and they are gone.",
+      "There is no telemetry and no account. The only requests Kitab makes on its own are the update check, which asks GitHub for the latest version number and nothing else, and downloading that update. A switch in Settings turns each off. Your library, highlights and settings live in one folder. Delete it and they are gone.",
     ],
     phase: 2,
   },
@@ -153,7 +153,7 @@ export const FAQ: FaqItem[] = [
   },
   {
     q: "Does Kitab send my documents or usage data anywhere?",
-    a: "No. There is no telemetry and no account. Kitab reads files from your disk and never uploads them. The only request it makes on its own is the update check, which asks GitHub for the latest version number and sends nothing about you or your files. Settings › About › Check on start-up turns it off.",
+    a: "No. There is no telemetry and no account. Kitab reads files from your disk and never uploads them. The only requests it makes on its own are the update check, which asks GitHub for the latest version number, and downloading a new version from GitHub. Neither sends anything about you or your files. Settings › About › Check on start-up and Install updates automatically turn them off.",
   },
   {
     q: "Where does Kitab keep my library, marks and settings?",

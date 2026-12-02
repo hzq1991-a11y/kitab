@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Settings (settings_view.rs) and the ⋯ menu (shell.rs more_menu). Picking a
 // theme here re-themes every mock window on the page, as it would the app.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { KIcon, Switch } from "./atoms";
 import type { KIconName } from "./icons";
 import { setMock, useMock, useSiteDark } from "./store";
@@ -109,6 +109,7 @@ function Appearance() {
 }
 
 function About({ autoCheck, setAutoCheck }: { autoCheck: boolean; setAutoCheck: (v: boolean) => void }) {
+  const [autoInstall, setAutoInstall] = useState(true);
   return (
     <>
       <div className="ks-about">
@@ -127,6 +128,13 @@ function About({ autoCheck, setAutoCheck }: { autoCheck: boolean; setAutoCheck: 
           body="Shortly after Kitab opens, and every six hours, it asks GitHub for the latest version number. Nothing about you or your files is sent."
         >
           <Switch on={autoCheck} label="Check on start-up" onChange={() => setAutoCheck(!autoCheck)} />
+        </Row>
+        <Row
+          icon="shield"
+          title="Install updates automatically"
+          body="When a check finds a new version, Kitab downloads it, checks it and installs it when you quit."
+        >
+          <Switch on={autoInstall} label="Install updates automatically" onChange={() => setAutoInstall(!autoInstall)} />
         </Row>
       </section>
       <section className="ks-group">

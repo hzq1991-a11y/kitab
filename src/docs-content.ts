@@ -1078,8 +1078,10 @@ export const DOCS: DocSection[] = [
         title: "Updates",
         blocks: [
           { p: "Ten seconds after Kitab opens, and every six hours while it stays open, it asks GitHub's public API (`api.github.com/repos/t21dev/kitab/releases/latest`) for the latest release number and its notes. The request carries nothing about you or your files; GitHub sees your IP address, as with any web request." },
-          { p: "When a newer release is out, an Update button appears in the title bar. It shows the release notes with Later, Skip this version and Download. Download opens the release page in your browser: Kitab never downloads or installs an update by itself." },
-          { p: "Turn the check off in Settings › About › Check on start-up. Check now still works when you press it. In the Flatpak, Kitab doesn't check at all: Flatpak brings the updates." },
+          { p: "When a newer release is out, Kitab downloads it in the background, checks it against the release's SHA-256 checksums and installs it when you quit. Meanwhile the title bar shows Restart to update, if you'd rather have it now. This works for the Windows installer (Windows asks for administrator permission when it installs), the Windows portable zip, macOS and the Linux AppImage." },
+          { p: "Turn that off in Settings › About › Install updates automatically. Kitab then shows an Update button in the title bar instead, with the release notes, Skip this version and Install. Skip this version also holds an automatic update back until a newer one comes out." },
+          { p: "Turn the check itself off in Settings › About › Check on start-up. Check now still works when you press it. Where Kitab can't install itself (Scoop, the .deb, .rpm and .tar.gz), Download opens the release page in your browser instead." },
+          { p: "The Microsoft Store and Flatpak versions don't check at all: the Store or Flatpak brings their updates." },
         ],
       },
       {
@@ -1089,7 +1091,7 @@ export const DOCS: DocSection[] = [
           {
             list: [
               "Your files stay on your computer. Kitab reads documents from your disk and never uploads them.",
-              "There is no account, no analytics and no telemetry. The update check is the only request Kitab makes on its own.",
+              "There is no account, no analytics and no telemetry. The update check, and downloading an update it finds from GitHub, are the only requests Kitab makes on its own.",
               "If Kitab crashes, a report is written to the `crash` folder in its data folder, and goes nowhere unless you send it yourself.",
               "Signatures are checked on your computer. Signing keys and passwords never leave it.",
               "Links you click open in your browser. Remote images in Markdown are blocked.",
@@ -1121,6 +1123,7 @@ export const DOCS: DocSection[] = [
         title: "Portable mode",
         blocks: [
           { p: "The Windows portable zip keeps Kitab's data in a `data` folder next to `kitab.exe` instead, so it can live on a USB stick. It does this because of the file named `portable` beside the app: any copy of Kitab with that file next to it works the same way." },
+          { p: "A portable Kitab updates itself too: the new version's files go into its folder when you quit, and the `data` folder stays as it is. That needs a folder Kitab can write to, so a copy on a read-only drive shows Download instead." },
         ],
       },
     ],

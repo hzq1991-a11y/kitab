@@ -5,6 +5,7 @@ import type { SiteTheme } from "../themes";
 import { Icon } from "./Icon";
 import { CommandPalette } from "./CommandPalette";
 import { AppSwitcher } from "./AppSwitcher";
+import { StarCount, repoLabel, useStars } from "./Stars";
 
 export const THEME_KEY = "kitab-theme";
 type Choice = SiteTheme | "system";
@@ -90,6 +91,7 @@ function ThemeMenu() {
 const SHOW_SEARCH = false;
 
 function Header({ onSearch }: { onSearch: () => void }) {
+  const stars = useStars();
   return (
     <header className="nav">
       <div className="wrap nav__in">
@@ -118,9 +120,10 @@ function Header({ onSearch }: { onSearch: () => void }) {
         </nav>
         <div className="nav__end">
           <ThemeMenu />
-          <a className="btn btn--raised btn--sm" href={SITE.repo}>
+          <a className="btn btn--raised btn--sm" href={SITE.repo} aria-label={repoLabel("Kitab", stars)}>
             <Icon name="github" size={15} />
             <span className="hide-xs">GitHub</span>
+            <StarCount stars={stars} />
           </a>
         </div>
       </div>

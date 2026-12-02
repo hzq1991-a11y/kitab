@@ -6,9 +6,9 @@
   "description": "Website for Kitab Reader (kitab.t21.dev). Static, prerendered, served by Cloudflare Workers static assets.",
   "license": "AGPL-3.0-or-later",
   "scripts": {
-    "dev": "vite",
+    "dev": "node scripts/stars.mjs && vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node scripts/prerender.mjs",
+    "build": "node scripts/stars.mjs && tsc --noEmit && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node scripts/prerender.mjs",
     "preview": "npm run build && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
     "og": "node scripts/og.mjs",
