@@ -2490,7 +2490,7 @@ impl Reader {
                     // A tinted page is recoloured on the CPU, so it must come
                     // back as bytes; an untinted one can arrive as the GPU
                     // texture itself (decisions D20).
-                    let mut r = match tint {
+                    let r = match tint {
                         Some(t) => engine.render_when(doc, req, wanted).map(|rendered| {
                             rendered.map(|mut bitmap| {
                                 t.apply(&mut bitmap.bgra);

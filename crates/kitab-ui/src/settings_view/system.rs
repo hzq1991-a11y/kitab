@@ -91,17 +91,6 @@ fn act(ws: &WeakEntity<Workspace>, f: fn(&mut Workspace, &mut gpui::Context<Work
     })
 }
 
-/// [`act`] for what needs the window too.
-fn act_window(
-    ws: &WeakEntity<Workspace>,
-    f: fn(&mut Workspace, &mut gpui::Window, &mut gpui::Context<Workspace>),
-) -> Click {
-    let ws = ws.clone();
-    Box::new(move |window, cx| {
-        let _ = ws.update(cx, |ws, cx| f(ws, window, cx));
-    })
-}
-
 /// A small status label at the end of a row.
 fn status(text: &str, on: bool, st: &Style) -> AnyElement {
     div()

@@ -10,7 +10,7 @@
 use super::Workspace;
 use crate::settings_view::Section;
 use crate::style::Style;
-use gpui::{AppContext, Context};
+use gpui::{AppContext, Context, Window};
 
 /// The running version (the workspace's one version, AGENTS.md).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

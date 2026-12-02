@@ -219,6 +219,10 @@ impl Reader {
 /// at fit width takes seconds at 4x, and the reader would sit on a stretched
 /// picture all that time. A small picture plus 512-pixel tiles over the part in
 /// view is sharp soon after the zoom (M02632).
+///
+/// The reader itself goes through [`picture_scale_capped`] with the live window
+/// budget; this wrapper is the default-budget form the tests pin down.
+#[cfg(test)]
 pub(super) fn picture_scale(sharp: f32, w: f32, h: f32, sf: f32, slow: bool) -> (f32, bool) {
     picture_scale_capped(sharp, w, h, sf, slow, DEEP_PIXELS)
 }
