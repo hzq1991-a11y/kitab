@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-02
+
+### Fixed
+- **Wide code blocks and tables**: the scroll bar pinned to the bottom of the window can be dragged again, not only clicked, and it no longer shows together with the block's own bar.
+
 ## [1.10.1] - 2026-12-02
 
 Kitab now installs its own updates: a new version downloads in the background, is checked against the release's checksums and goes in when you quit. The portable zip and the AppImage update themselves too; Scoop, Homebrew, the Microsoft Store and Flatpak keep their own way.
