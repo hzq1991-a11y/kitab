@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-02
+
+Kitab now installs its own updates: a new version downloads in the background, is checked against the release's checksums and goes in when you quit. The portable zip and the AppImage update themselves too; Scoop, Homebrew, the Microsoft Store and Flatpak keep their own way.
+
+### Added
+- **Updates install by themselves**: when the update check finds a newer version, Kitab downloads it in the background, checks it against the release's SHA-256 checksums and installs it when you quit (or press Restart to update). On by default; Settings › About › Install updates automatically turns it off. A version put off with Skip this version waits until you press Check now.
+- **The portable zip updates itself**: on Windows, a portable Kitab now has Install too. The new files go into its folder when Kitab quits, and the `data` folder stays as it is. The Linux AppImage replaces itself the same way, under its old file name. Scoop and Homebrew copies never replace themselves (their package manager would lose track): they offer `scoop update kitab` or `brew upgrade --cask kitab` to copy, and a Homebrew copy is now recognised as one. The Microsoft Store and Flatpak versions still leave updates to the Store and Flatpak.
+
 ## [1.10.0] - 2026-12-01
 
 Home's shelves sort the way you want, by title, file name or date, and cards can show file names. A collection made from a folder now keeps in step with it. And Settings › Advanced backs up your settings and library to one file, ready to restore after a reinstall or on a new computer.
