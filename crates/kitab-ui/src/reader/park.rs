@@ -120,7 +120,7 @@ impl Reader {
                                 .max(2);
                             let req = RenderRequest {
                                 page: key.page,
-                                scale: key.scale_key as f32 / 64.0 / f as f32,
+                                scale: crate::cache::scale_from_key(key.scale_key) / f as f32,
                                 rotation: key.rotation,
                                 tile: None,
                                 generation,
@@ -158,7 +158,7 @@ impl Reader {
                         continue;
                     }
                     let stand_in = PageKey {
-                        scale_key: (key.scale_key / f).max(1),
+                        scale_key: scale_key(crate::cache::scale_from_key(key.scale_key) / f as f32),
                         ..key
                     };
                     r.cache.remove(&key);

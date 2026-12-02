@@ -95,7 +95,6 @@ actions!(
         OpenSettings,
         ShowShortcuts,
         CommandPalette,
-        CheckForUpdates,
         OpenKeymap,
         OpenGuide,
         OpenRepo,

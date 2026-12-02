@@ -20,6 +20,10 @@ pub enum MarkSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarkRow {
     pub page: u32,
+    /// Where on the page the mark is, in page points (top-left origin). The
+    /// panel goes to this rectangle, not just to the page: on a map or a plan
+    /// one page is many screens, and the mark can be anywhere on it.
+    pub rect: RectPt,
     /// "Highlight", "Note", "Pen", …
     pub kind: String,
     pub colour: Option<(u8, u8, u8)>,
@@ -126,6 +130,7 @@ impl Reader {
             });
             rows.push(MarkRow {
                 page: a.page,
+                rect: a.rect,
                 kind: label_for(&a.kind).to_string(),
                 colour: a.color.map(|c| (c.r, c.g, c.b)),
                 text,
@@ -152,6 +157,7 @@ impl Reader {
             };
             rows.push(MarkRow {
                 page: m.page,
+                rect: m.bounds(),
                 kind: label_for(m.kind()).to_string(),
                 colour: Some((m.color.r, m.color.g, m.color.b)),
                 text,

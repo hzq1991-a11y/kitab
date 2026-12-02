@@ -21,6 +21,53 @@ pub use model::*;
 pub use ranges::parse_page_ranges;
 pub use signature::*;
 
+/// How text on an ink-on-paper page is darkened and widened when it is rasterised (D31).
+///
+/// PDF pages are often set in a *Light* CJK face (`ShanHeiSun-Light` in 戰國演義), and
+/// vello does no hinting: at 13–21 device pixels per em a one-pixel stem lands between
+/// pixel centres and comes out as two grey pixels, so pages read lighter than in readers
+/// that hint or substitute a heavier face. These two numbers are the contrast curve the
+/// renderers apply to the coverage — `gamma` darkens partial coverage, `gain` widens it.
+///
+/// The user picks them in Settings › Reading; the renderers read them through
+/// [`text_contrast`], so both the GPU mask pass and the CPU fallback agree.
+pub mod text_contrast {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Coverage is raised to this power before it becomes ink: 1.0 = as drawn.
+    pub const GAMMA_DEFAULT: f32 = 0.65;
+    /// Coverage is multiplied by this after the gamma: 1.0 = as drawn, wider = thicker.
+    pub const GAIN_DEFAULT: f32 = 1.35;
+
+    static GAMMA: AtomicU32 = AtomicU32::new(GAMMA_DEFAULT.to_bits());
+    static GAIN: AtomicU32 = AtomicU32::new(GAIN_DEFAULT.to_bits());
+
+    /// The curve the renderers apply, as `(gamma, gain)`.
+    pub fn text_contrast() -> (f32, f32) {
+        (
+            f32::from_bits(GAMMA.load(Ordering::Relaxed)),
+            f32::from_bits(GAIN.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Set the curve from the user's settings; the range is clamped so a bad value
+    /// cannot turn a page black or invisible.
+    pub fn set_text_contrast(gamma: f32, gain: f32) {
+        let gamma = if gamma.is_finite() {
+            gamma.clamp(0.3, 1.0)
+        } else {
+            GAMMA_DEFAULT
+        };
+        let gain = if gain.is_finite() {
+            gain.clamp(1.0, 2.0)
+        } else {
+            GAIN_DEFAULT
+        };
+        GAMMA.store(gamma.to_bits(), Ordering::Relaxed);
+        GAIN.store(gain.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// A file format Kitab can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {

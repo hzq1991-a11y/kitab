@@ -33,6 +33,10 @@ pub struct Style {
     pub code_theme: kitab_theme::CodeTheme,
     /// Text size of books in points.
     pub book_text: f32,
+    /// See [`kitab_core::text_contrast`]: how much the renderer darkens partial coverage
+    /// of ink (1.0 = as drawn) and how much it widens it (1.0 = as drawn).
+    pub text_gamma: f32,
+    pub text_gain: f32,
     pub book_style: kitab_core::BookStyle,
     /// Drawing and markup tools are on.
     pub markup: bool,
@@ -46,10 +50,6 @@ pub struct Style {
     pub dock_items: crate::settings::DockItems,
     pub status_items: crate::settings::StatusItems,
     pub title_items: crate::settings::TitleItems,
-    /// Check for updates automatically (opt-in).
-    pub update_check: bool,
-    /// The release put off with Later.
-    pub skipped_update: String,
     /// The scroll bar on the right of the pages.
     pub scroll_bar: bool,
     pub smooth_scroll: bool,
@@ -154,6 +154,8 @@ impl Style {
             dock_compact: s.dock_compact,
             code_theme: s.code_theme,
             book_text: s.book_text,
+            text_gamma: s.text_gamma,
+            text_gain: s.text_gain,
             book_style: s.book_style,
             markup: s.markup,
             file_info: s.file_info,
@@ -162,8 +164,6 @@ impl Style {
             dock_items: s.dock_items,
             status_items: s.status_items,
             title_items: s.title_items,
-            update_check: s.update_check,
-            skipped_update: s.skipped_update.clone(),
             scroll_bar: s.scroll_bar,
             smooth_scroll: s.smooth_scroll,
             scroll_60hz: s.scroll_60hz,
@@ -250,6 +250,8 @@ impl Style {
             dock_compact: self.dock_compact,
             code_theme: self.code_theme,
             book_text: self.book_text,
+            text_gamma: self.text_gamma,
+            text_gain: self.text_gain,
             book_style: self.book_style,
             markup: self.markup,
             file_info: self.file_info,
@@ -258,8 +260,6 @@ impl Style {
             dock_items: self.dock_items,
             status_items: self.status_items,
             title_items: self.title_items,
-            update_check: self.update_check,
-            skipped_update: self.skipped_update.clone(),
             scroll_bar: self.scroll_bar,
             smooth_scroll: self.smooth_scroll,
             scroll_60hz: self.scroll_60hz,

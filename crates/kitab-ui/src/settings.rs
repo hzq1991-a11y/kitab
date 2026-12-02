@@ -749,6 +749,11 @@ pub struct Settings {
     /// Text size of books (EPUB, MOBI, FB2, TXT) in points; zoom in a book
     /// changes it.
     pub book_text: f32,
+    /// How much the renderer darkens partial coverage of ink (1.0 = as drawn).
+    /// See [`kitab_core::text_contrast`] and Settings › Reading.
+    pub text_gamma: f32,
+    /// How much the renderer widens that coverage (1.0 = as drawn).
+    pub text_gain: f32,
     /// Typeface, line spacing and margins for flowing books (the default
     /// keeps the book's own).
     pub book_style: kitab_core::BookStyle,
@@ -766,12 +771,6 @@ pub struct Settings {
     pub status_items: StatusItems,
     /// Buttons in the title bar rather than the dock.
     pub title_items: TitleItems,
-    /// Ask GitHub for a newer release shortly after start-up and every six
-    /// hours (Settings › About › Check on start-up). On by default, the
-    /// owner's call (AGENTS.md rule 12); the switch turns it off.
-    pub update_check: bool,
-    /// A release the user put off with Later; its pill stays hidden.
-    pub skipped_update: String,
     /// The scroll bar along the right of the pages (Settings › Reading).
     pub scroll_bar: bool,
     /// The mouse wheel and the keys glide to where they scroll, instead of
@@ -893,6 +892,8 @@ impl Default for Settings {
             dock_compact: false,
             code_theme: CodeTheme::Kitab,
             book_text: BOOK_TEXT_DEFAULT,
+            text_gamma: kitab_core::text_contrast::GAMMA_DEFAULT,
+            text_gain: kitab_core::text_contrast::GAIN_DEFAULT,
             book_style: kitab_core::BookStyle::DEFAULT,
             markup: true,
             file_info: true,
@@ -901,8 +902,6 @@ impl Default for Settings {
             dock_items: DockItems::default(),
             status_items: StatusItems::default(),
             title_items: TitleItems::default(),
-            update_check: true,
-            skipped_update: String::new(),
             scroll_bar: true,
             smooth_scroll: true,
             scroll_60hz: false,
@@ -958,6 +957,10 @@ struct File {
     code_colours: String,
     /// Points.
     book_text_size: f32,
+    /// Text contrast curve: coverage raised to this power (1.0 = as drawn).
+    text_gamma: f32,
+    /// …and multiplied by this (1.0 = as drawn).
+    text_gain: f32,
     /// "book", "serif", "sans" or "mono".
     book_face: String,
     /// Line height in text sizes; null keeps the book's.
@@ -971,8 +974,6 @@ struct File {
     dock_items: DockItems,
     status_items: StatusItems,
     title_items: TitleItems,
-    check_for_updates: bool,
-    skipped_update: String,
     scroll_bar: bool,
     smooth_scroll: bool,
     scroll_60hz: bool,
@@ -1083,6 +1084,8 @@ impl From<Settings> for File {
             dock_compact: s.dock_compact,
             code_colours: s.code_theme.id().to_string(),
             book_text_size: s.book_text,
+            text_gamma: s.text_gamma,
+            text_gain: s.text_gain,
             book_face: face_name(s.book_style.face).into(),
             book_line_spacing: s.book_style.line_spacing,
             book_margin: s.book_style.margin,
@@ -1093,8 +1096,6 @@ impl From<Settings> for File {
             dock_items: s.dock_items,
             status_items: s.status_items,
             title_items: s.title_items,
-            check_for_updates: s.update_check,
-            skipped_update: s.skipped_update,
             scroll_bar: s.scroll_bar,
             smooth_scroll: s.smooth_scroll,
             scroll_60hz: s.scroll_60hz,
@@ -1156,6 +1157,8 @@ impl Settings {
             // A palette Kitab doesn't know falls back to the theme's colours.
             code_theme: CodeTheme::from_id(&f.code_colours).unwrap_or_default(),
             book_text: clamp_book_text(f.book_text_size),
+            text_gamma: f.text_gamma.clamp(0.3, 1.0),
+            text_gain: f.text_gain.clamp(1.0, 2.0),
             book_style: book_style_from(&f.book_face, f.book_line_spacing, f.book_margin),
             markup: f.markup_tools,
             file_info: f.file_info_chip,
@@ -1164,8 +1167,6 @@ impl Settings {
             dock_items: f.dock_items,
             status_items: f.status_items,
             title_items: f.title_items,
-            update_check: f.check_for_updates,
-            skipped_update: f.skipped_update.chars().take(32).collect(),
             scroll_bar: f.scroll_bar,
             smooth_scroll: f.smooth_scroll,
             scroll_60hz: f.scroll_60hz,
@@ -1272,8 +1273,6 @@ mod tests {
                 more: false,
                 ..TitleItems::default()
             },
-            update_check: false,
-            skipped_update: "0.2.0".into(),
             scroll_bar: false,
             smooth_scroll: false,
             scroll_60hz: true,
@@ -1307,6 +1306,8 @@ mod tests {
             next_book: false,
             page_labels: false,
             page_colour: PageColour::Dark,
+            text_gamma: 0.7,
+            text_gain: 1.2,
             window: Some(WindowPlace {
                 x: 40.0,
                 y: 30.0,

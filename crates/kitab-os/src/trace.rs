@@ -12,8 +12,17 @@ static START: OnceLock<Option<(Instant, std::sync::Mutex<std::fs::File>)>> = Onc
 
 fn sink() -> &'static Option<(Instant, std::sync::Mutex<std::fs::File>)> {
     START.get_or_init(|| {
-        std::env::var_os("KITAB_TRACE_START")?;
-        let path = std::env::temp_dir().join("kitab-trace.txt");
+        // `KITAB_TRACE_FILE` names the file outright, so a bug report can put
+        // the trace next to its other logs instead of in whatever directory the
+        // launching shell happened to have as its temp.
+        let named = std::env::var_os("KITAB_TRACE_FILE");
+        if named.is_none() {
+            std::env::var_os("KITAB_TRACE_START")?;
+        }
+        let path = match &named {
+            Some(path) => std::path::PathBuf::from(path),
+            None => std::env::temp_dir().join("kitab-trace.txt"),
+        };
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

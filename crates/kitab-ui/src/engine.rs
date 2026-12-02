@@ -123,6 +123,32 @@ pub trait DocEngine: Send + Sync + 'static {
             Ok(None)
         }
     }
+    /// [`DocEngine::render`], but allowed to hand back a texture that is already
+    /// on the GPU instead of pixels (decisions D20: the GPU path).
+    ///
+    /// The default implementation is the byte path, so an engine that draws on
+    /// the CPU (MuPDF, the other formats) needs nothing.
+    fn render_shared(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+    ) -> Result<Option<kitab_core::Rendered>, String> {
+        self.render(doc, req)
+            .map(|rendered| rendered.map(kitab_core::Rendered::Bytes))
+    }
+    /// [`DocEngine::render_shared`], with the same "still wanted?" check.
+    fn render_shared_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<kitab_core::Rendered>, String> {
+        if wanted() {
+            self.render_shared(doc, req)
+        } else {
+            Ok(None)
+        }
+    }
     fn set_generation(&self, doc: DocHandle, generation: u64);
     fn links(&self, doc: DocHandle, page: u32) -> Vec<Link>;
     /// Calls `on_hit` for each hit in page order; stops when it returns false.

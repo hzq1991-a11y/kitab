@@ -41,6 +41,33 @@ pub fn view_to_point(u: f32, v: f32, page: SizePt, rotation: u16, ppt: f32) -> (
     }
 }
 
+/// The page point (points down from the sheet's top) at `centre` px down from
+/// the top of the row, for a sheet that starts `pad` px below that.
+///
+/// The pad is the whole point of this function: a list item is taller than its
+/// sheet by the gap above it (and, on the first page, the 36 px strip for the
+/// window buttons), so `(offset + viewport/2) / scale` put the zoom anchor above
+/// the point the user was looking at by `pad / scale` points.
+pub fn point_in_row(centre: f32, pad: f32, px_per_pt: f32) -> f32 {
+    (centre - pad) / px_per_pt.max(0.0001)
+}
+
+/// The scroll offset inside a row that puts page point `point` at the middle of
+/// the window, clamped so the row cannot be scrolled past its ends.
+///
+/// The inverse of [`point_in_row`] for `centre = offset + viewport / 2`, pad and
+/// row height included.
+pub fn offset_for_point(
+    point: f32,
+    viewport: f32,
+    pad: f32,
+    px_per_pt: f32,
+    row_height: f32,
+) -> f32 {
+    let offset = pad + point * px_per_pt - viewport * 0.5;
+    offset.clamp(0.0, (row_height - viewport).max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +143,49 @@ mod tests {
                 "{rotation}°"
             );
         }
+    }
+
+    #[test]
+    fn the_anchor_counts_the_pad_above_the_sheet() {
+        // The first page starts 58 px below its row (22 gap + 36 for the window
+        // buttons). At the top of the document the middle of an 800 px window is
+        // at page point (400 - 58) / 1.0, not 400: the old math forgot the pad.
+        assert!((point_in_row(400.0, 58.0, 1.0) - 342.0).abs() < 0.01);
+        // And the way back lands on offset 0, not -58 (which the list clamps to
+        // 0 only by accident) or +58 (a visible jump down).
+        assert!(offset_for_point(342.0, 800.0, 58.0, 1.0, 1200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_zoom_keeps_the_same_page_point() {
+        // Zooming 2.0 → 3.0 with the same pad: the point at the middle before is
+        // the point at the middle after.
+        let (pad, viewport) = (11.0, 800.0);
+        let point = point_in_row(1500.0 + viewport * 0.5, pad, 2.0);
+        let offset = offset_for_point(point, viewport, pad, 3.0, 2000.0 * 3.0 + pad);
+        assert!(
+            (point_in_row(offset + viewport * 0.5, pad, 3.0) - point).abs() < 0.01,
+            "{point}"
+        );
+        // What the old math gave: the point without the pad, restored without
+        // it. The difference is pad * (after/before - 1) = 5.5 px here, and on a
+        // big page (pad 58, 0.1 → 6.4 ×) it was hundreds of pixels.
+        let old = 950.0 * 3.0 - 400.0;
+        assert!((old - offset - 5.5).abs() < 0.01, "old error {old} vs {offset}");
+    }
+
+    #[test]
+    fn offsets_stop_at_the_ends_of_a_short_row() {
+        assert_eq!(offset_for_point(0.0, 800.0, 11.0, 3.0, 300.0), 0.0);
+        assert_eq!(
+            offset_for_point(10_000.0, 800.0, 11.0, 3.0, 300.0),
+            0.0,
+            "a row shorter than the window cannot scroll"
+        );
+        assert_eq!(
+            offset_for_point(10_000.0, 800.0, 11.0, 1.0, 2000.0),
+            1200.0,
+            "the bottom of the row, not past it"
+        );
     }
 }

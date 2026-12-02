@@ -410,7 +410,6 @@ impl Workspace {
             window.focus(&this.focus);
         }
         this.refresh_recent(cx);
-        this.first_update_check(cx);
         // New files in the watched folders, a little after start-up.
         this.after(Duration::from_secs(2), cx, |ws, cx| ws.scan_watched(cx));
         // A last resort for the splash: redraw after 3 s so render can close it.
@@ -1629,7 +1628,7 @@ impl Workspace {
                         })),
                 )
             });
-        let pill = self.update_pill(st, cx);
+
         let actions = self.title_actions(st, self.title_squeezed, cx);
         bar.child(drag_area(
             div()
@@ -1642,7 +1641,7 @@ impl Workspace {
         // The tab count sits on the right, before the title-bar buttons.
         .children(count.map(|c| c.mr(px(6.0))))
         .children(actions)
-        .children(pill)
+
         .when(self.own_buttons, |b| b.children(window_buttons(st)))
         .into_any_element()
     }
@@ -1976,6 +1975,7 @@ impl Workspace {
         }
         for (ix, row) in rows.into_iter().enumerate() {
             let page = row.page;
+            let rect = row.rect;
             let jump = reader.clone();
             let dot = match row.colour {
                 Some((r, g, b)) => gpui::Rgba {
@@ -2076,7 +2076,9 @@ impl Workspace {
                     .py(px(6.0))
                     .rounded(st.px(|m| m.control_radius))
                     .hover(|d| d.bg(st.hover_bg()))
-                    .on_click(move |_, _, cx| jump.update(cx, |r, cx| r.jump_to(page, cx)))
+                    .on_click(move |_, _, cx| {
+                        jump.update(cx, |r, cx| r.jump_to_rect(page, rect, cx))
+                    })
                     .child(
                         div()
                             .mt(px(4.0))
@@ -3828,15 +3830,10 @@ impl Workspace {
             .on_action(
                 cx.listener(|ws, _: &CommandPalette, window, cx| ws.open_palette(window, cx)),
             )
-            .on_action(cx.listener(|ws, _: &CheckForUpdates, window, cx| {
-                ws.set_settings_section(Section::About, cx);
-                ws.open_settings(window, cx);
-                ws.check_for_updates(true, cx);
-            }))
-            .on_action(cx.listener(|_, _: &OpenGuide, _, cx| cx.open_url(kitab_os::update::DOCS)))
-            .on_action(cx.listener(|_, _: &OpenRepo, _, cx| cx.open_url(kitab_os::update::REPO)))
+            .on_action(cx.listener(|_, _: &OpenGuide, _, cx| cx.open_url(kitab_os::DOCS)))
+            .on_action(cx.listener(|_, _: &OpenRepo, _, cx| cx.open_url(kitab_os::REPO)))
             .on_action(
-                cx.listener(|_, _: &ReportIssue, _, cx| cx.open_url(kitab_os::update::NEW_ISSUE)),
+                cx.listener(|_, _: &ReportIssue, _, cx| cx.open_url(kitab_os::NEW_ISSUE)),
             )
             .on_action(cx.listener(|ws, _: &ToggleMinimal, _, cx| ws.toggle_minimal(cx)))
             .on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
@@ -4733,7 +4730,7 @@ impl Workspace {
             .key("Ctrl+/"),
             MenuItem::new(
                 "Guide",
-                self.on_ws(cx, |_, _, cx| cx.open_url(kitab_os::update::DOCS)),
+                self.on_ws(cx, |_, _, cx| cx.open_url(kitab_os::DOCS)),
             )
             .icon("book"),
             MenuItem::new(
@@ -5991,7 +5988,6 @@ impl Workspace {
             out.push(layer.child(positioned).into_any_element());
         }
         // Above Settings: About's View update opens it from there.
-        out.extend(self.update_dialog(st, cx));
         out.extend(toast);
         out
     }

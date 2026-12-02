@@ -7,8 +7,8 @@ use gpui::RenderImage;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-/// A page rendered at one device scale. `scale_key` is the scale × 64, rounded,
-/// so nearby zooms reuse the same bitmap until the sharp one arrives.
+/// A page rendered at one exact device scale. Nearby scales may differ by several
+/// physical pixels: a rounded key would treat a stretched preview as the final image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageKey {
     pub page: u32,
@@ -17,7 +17,12 @@ pub struct PageKey {
 }
 
 pub fn scale_key(scale: f32) -> u32 {
-    (scale * 64.0).round().max(1.0) as u32
+    scale.max(0.01).to_bits()
+}
+
+/// Recover a device scale when making a hidden tab's smaller stand-in.
+pub fn scale_from_key(key: u32) -> f32 {
+    f32::from_bits(key)
 }
 
 pub struct PageCache {
@@ -155,11 +160,17 @@ impl PageCache {
 
     /// The GPU lost its textures: husks have nothing to show any more. Drop
     /// them, so those pages are drawn again. Whether any were dropped.
+    ///
+    /// A page drawn on the GPU (`kitab_shared_texture`) has no pixels in
+    /// memory either: when its texture is gone the page can only come back by
+    /// rendering it again, so it goes with the husks. Without this, a shared
+    /// page whose texture the engine evicted was never re-requested and stayed
+    /// blank until something changed its key (zoom, or another edit).
     pub fn drop_husks(&mut self) -> bool {
         let gone: Vec<PageKey> = self
             .map
             .iter()
-            .filter(|(_, (i, _))| i.kitab_is_husk())
+            .filter(|(_, (i, _))| i.kitab_is_husk() || i.kitab_shared_texture().is_some())
             .map(|(k, _)| *k)
             .collect();
         for key in &gone {
@@ -250,6 +261,27 @@ mod tests {
 
     fn img() -> Arc<RenderImage> {
         Arc::new(RenderImage::new([Frame::new(RgbaImage::new(1, 1))]))
+    }
+
+    #[test]
+    fn nearby_resize_scales_do_not_reuse_a_stretched_page() {
+        let (before, after) = (2.5_f32, 2.502_f32);
+        // Both were bucket 160, though an A5 page differs by 1-2 device pixels.
+        assert_eq!((before * 64.0).round(), (after * 64.0).round());
+        assert_ne!(scale_key(before), scale_key(after));
+        let mut cache = PageCache::new(1000);
+        let key = |scale| PageKey { page: 0, scale_key: scale_key(scale), rotation: 0 };
+        cache.insert(key(before), img(), 4);
+        assert!(cache.get(&key(after)).is_none());
+        assert!(cache.any_for_page(0, 0).is_some(), "keep the preview while rerendering");
+    }
+
+    #[test]
+    fn parked_stand_in_scale_round_trips() {
+        let scale = 2.502_f32;
+        assert_eq!(scale_from_key(scale_key(scale)), scale);
+        let reduced = scale_from_key(scale_key(scale)) / 3.0;
+        assert_eq!(scale_from_key(scale_key(reduced)), scale / 3.0);
     }
 
     #[test]

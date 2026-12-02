@@ -5,13 +5,31 @@
 
 pub mod assoc;
 pub mod cli_path;
-pub mod install;
 pub mod instance;
 #[cfg(windows)]
 pub mod splash;
 pub mod trace;
-pub mod update;
 pub mod xdg;
+
+/// The upstream project's page: linked from About and Help › Kitab on GitHub.
+///
+/// The update check that used to live beside it was removed in this fork (D29): the app is
+/// too far from upstream for its releases to be installable.
+pub const REPO: &str = "https://github.com/t21dev/kitab";
+/// The guide's address, as About links it.
+pub const DOCS: &str = "https://kitab.t21.dev/docs";
+/// Where Help › Report a problem opens its issue.
+pub const NEW_ISSUE: &str = "https://github.com/t21dev/kitab/issues/new/choose";
+
+/// The package manager that sets up Kitab's file types when it isn't Kitab's own business:
+/// Flatpak (whose sandbox gives Kitab no network either), or the Microsoft Store (an MSIX
+/// package, whose manifest declares the file types).
+pub fn managed_by() -> Option<&'static str> {
+    if packaged() {
+        return Some("the Microsoft Store");
+    }
+    std::env::var_os("FLATPAK_ID").map(|_| "Flatpak")
+}
 
 #[cfg(all(windows, feature = "input"))]
 pub mod input;

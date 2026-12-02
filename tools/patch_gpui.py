@@ -106,6 +106,1073 @@ def edit(rel: str, pairs: list[tuple[str, str]]) -> None:
     p.write_text(s, encoding="utf8")
 
 
+def shared_texture_patch() -> None:
+    """18. Textures: an image whose pixels are a Direct3D 12 texture shared by
+    NT handle (decisions D17), sampled where the GPU wrote it.
+
+    `RenderImage::kitab_from_shared_texture(handle, size)` records the handle
+    and the size and no bytes at all. The Windows atlas opens the resource in
+    its own Direct3D 11 device and answers a tile that covers the texture
+    whole; `to_tile_position` in shaders.hlsl divides the tile by the bound
+    texture's own size, so the quad maps to UV 0..1 and the shader's rounding
+    and opacity path stays exactly as it is for a page uploaded as bytes.
+    Backends without shared textures (macOS, Linux, the test backend) return no
+    tile, and painting one skips the image instead of panicking."""
+    # The struct field, the shared-texture type, and one id sequence for both
+    # kinds of image (a husk keeps the id of the image it stands in for).
+    edit("src/assets.rs", [
+        ("""/// A cached and processed image, in BGRA format
+pub struct RenderImage {
+    /// The ID associated with this image
+    pub id: ImageId,
+    /// The scale factor of this image on render.
+    pub(crate) scale_factor: f32,
+    data: SmallVec<[Frame; 1]>,
+    /// Kitab patch: set on a husk, an image whose pixels are only on the GPU.
+    kitab_husk: Option<Size<DevicePixels>>,
+}
+""",
+         """/// Kitab patch: an image whose pixels live in a Direct3D 12 texture shared
+/// by NT handle (decisions D17), so the GPU renderer samples them without the
+/// page ever coming back to RAM. Windows only; other backends have no shared
+/// textures and a paint of one is skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KitabSharedTexture {
+    /// The NT handle (`ID3D12Device::CreateSharedHandle`), as an integer.
+    pub handle: u64,
+    /// The texture's pixel size.
+    pub size: Size<DevicePixels>,
+}
+
+/// Kitab patch: image ids are one sequence for byte images and shared ones.
+static KITAB_NEXT_IMAGE_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// A cached and processed image, in BGRA format
+pub struct RenderImage {
+    /// The ID associated with this image
+    pub id: ImageId,
+    /// The scale factor of this image on render.
+    pub(crate) scale_factor: f32,
+    data: SmallVec<[Frame; 1]>,
+    /// Kitab patch: set on a husk, an image whose pixels are only on the GPU.
+    kitab_husk: Option<Size<DevicePixels>>,
+    /// Kitab patch: set when the pixels are a shared Direct3D 12 texture.
+    kitab_gpu: Option<KitabSharedTexture>,
+}
+"""),
+        ("""    pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+        Self {
+            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data: data.into(),
+            kitab_husk: None,
+        }
+    }
+""",
+         """    pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
+        Self {
+            id: ImageId(KITAB_NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data: data.into(),
+            kitab_husk: None,
+            kitab_gpu: None,
+        }
+    }
+
+    /// Kitab patch: an image backed by a shared Direct3D 12 texture instead of
+    /// bytes. The texture stays owned by whoever created the handle; this only
+    /// records it (and its size) for the Windows renderer to open and sample.
+    pub fn kitab_from_shared_texture(handle: u64, size: Size<DevicePixels>) -> Self {
+        Self {
+            id: ImageId(KITAB_NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data: SmallVec::new(),
+            kitab_husk: None,
+            kitab_gpu: Some(KitabSharedTexture { handle, size }),
+        }
+    }
+
+    /// Kitab patch: the shared texture backing this image, if any.
+    pub fn kitab_shared_texture(&self) -> Option<KitabSharedTexture> {
+        self.kitab_gpu
+    }
+"""),
+        ("""    pub fn kitab_husk(of: &RenderImage) -> Self {
+        Self {
+            id: of.id,
+            scale_factor: of.scale_factor,
+            data: SmallVec::new(),
+            kitab_husk: Some(of.size(0)),
+        }
+    }
+""",
+         """    pub fn kitab_husk(of: &RenderImage) -> Self {
+        Self {
+            id: of.id,
+            scale_factor: of.scale_factor,
+            data: SmallVec::new(),
+            kitab_husk: Some(of.size(0)),
+            kitab_gpu: of.kitab_gpu,
+        }
+    }
+"""),
+        ("""    pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
+        if let Some(size) = self.kitab_husk {
+            return size;
+        }
+""",
+         """    pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
+        if let Some(shared) = self.kitab_gpu {
+            return shared.size;
+        }
+        if let Some(size) = self.kitab_husk {
+            return size;
+        }
+"""),
+        ("""    pub fn delay(&self, frame_index: usize) -> Delay {
+        if self.kitab_husk.is_some() {
+""",
+         """    pub fn delay(&self, frame_index: usize) -> Delay {
+        if self.kitab_husk.is_some() || self.kitab_gpu.is_some() {
+"""),
+        ("""    pub fn frame_count(&self) -> usize {
+        if self.kitab_husk.is_some() {
+""",
+         """    pub fn frame_count(&self) -> usize {
+        if self.kitab_husk.is_some() || self.kitab_gpu.is_some() {
+"""),
+    ])
+
+    # Every backend gets the hook; only Direct3D 11 can do it, so the default
+    # is "no such tile" and a paint of one is skipped.
+    edit("src/platform.rs", [
+        ("""pub(crate) trait PlatformAtlas: Send + Sync {
+    fn get_or_insert_with<'a>(
+        &self,
+        key: &AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+    ) -> Result<Option<AtlasTile>>;
+    fn remove(&self, key: &AtlasKey);
+}
+""",
+         """pub(crate) trait PlatformAtlas: Send + Sync {
+    fn get_or_insert_with<'a>(
+        &self,
+        key: &AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+    ) -> Result<Option<AtlasTile>>;
+    fn remove(&self, key: &AtlasKey);
+
+    /// Kitab patch: a tile backed by a texture this atlas did not allocate: a
+    /// Direct3D 12 texture shared by NT handle, opened in the window's device
+    /// (see `RenderImage::kitab_from_shared_texture`). Backends without shared
+    /// textures return `None`, and a paint of one is skipped.
+    fn kitab_add_shared_texture(
+        &self,
+        _key: &AtlasKey,
+        _handle: u64,
+        _size: Size<DevicePixels>,
+    ) -> Result<Option<AtlasTile>> {
+        Ok(None)
+    }
+}
+"""),
+    ])
+
+    # The Direct3D 11 atlas: open the handle, keep the view, answer a tile.
+    edit("src/platform/windows/directx_atlas.rs", [
+        ("""use windows::Win32::Graphics::{
+    Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+    },
+    Dxgi::Common::*,
+};
+
+use crate::{
+    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
+    Point, Size, platform::AtlasTextureList,
+};
+""",
+         """use windows::{
+    Win32::{
+        Foundation::HANDLE,
+        Graphics::{
+            Direct3D11::{
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11ShaderResourceView,
+                ID3D11Texture2D,
+            },
+            Dxgi::Common::*,
+        },
+    },
+    core::Interface,
+};
+
+use crate::{
+    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
+    Point, Size, TileId, platform::AtlasTextureList,
+};
+
+/// Kitab patch: ids at or above this belong to shared textures (decisions D17),
+/// never to an allocated atlas texture, so `allocate` can't hand out a tile
+/// inside one and `texture()` is never indexed with one.
+const KITAB_EXTERNAL_ID_BASE: u32 = 0xF000_0000;
+"""),
+        ("""    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+}
+
+struct DirectXAtlasTexture {
+""",
+         """    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    /// Kitab patch: textures shared by NT handle, keyed by `AtlasTextureId.index`.
+    kitab_external: FxHashMap<u32, KitabExternalTexture>,
+    kitab_next_external: u32,
+}
+
+/// Kitab patch: a Direct3D 12 texture opened in this device. The handle stays
+/// open elsewhere; this keeps only the Direct3D 11 view of the allocation.
+struct KitabExternalTexture {
+    /// Held so the resource outlives the view; never written through.
+    _texture: ID3D11Texture2D,
+    view: [Option<ID3D11ShaderResourceView>; 1],
+}
+
+struct DirectXAtlasTexture {
+"""),
+        ("""            tiles_by_key: Default::default(),
+        }))
+    }
+""",
+         """            tiles_by_key: Default::default(),
+            kitab_external: Default::default(),
+            kitab_next_external: 0,
+        }))
+    }
+"""),
+        ("""        let lock = self.0.lock();
+        let tex = lock.texture(id);
+        tex.view.clone()
+    }
+""",
+         """        let lock = self.0.lock();
+        // Kitab patch: shared textures live beside the allocated ones.
+        if id.index >= KITAB_EXTERNAL_ID_BASE {
+            return match lock.kitab_external.get(&id.index) {
+                Some(texture) => texture.view.clone(),
+                None => [None],
+            };
+        }
+        let tex = lock.texture(id);
+        tex.view.clone()
+    }
+"""),
+        ("""        lock.monochrome_textures = AtlasTextureList::default();
+        lock.polychrome_textures = AtlasTextureList::default();
+        lock.tiles_by_key.clear();
+    }
+}
+""",
+         """        lock.monochrome_textures = AtlasTextureList::default();
+        lock.polychrome_textures = AtlasTextureList::default();
+        lock.tiles_by_key.clear();
+        // Kitab patch: shared resources belong to the lost device.
+        lock.kitab_external.clear();
+        lock.kitab_next_external = 0;
+    }
+}
+"""),
+        ("""            lock.tiles_by_key.insert(key.clone(), tile.clone());
+            Ok(Some(tile))
+        }
+    }
+""",
+         """            lock.tiles_by_key.insert(key.clone(), tile.clone());
+            Ok(Some(tile))
+        }
+    }
+
+    /// Kitab patch: open a Direct3D 12 texture shared by NT handle in this
+    /// device and hand back a tile that covers it whole. The sprite shader
+    /// divides the tile's bounds by the bound texture's own size, so a tile of
+    /// `0..size` maps the quad to UV `0..1` exactly.
+    fn kitab_add_shared_texture(
+        &self,
+        key: &AtlasKey,
+        handle: u64,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<Option<AtlasTile>> {
+        let mut lock = self.0.lock();
+        if let Some(tile) = lock.tiles_by_key.get(key) {
+            return Ok(Some(tile.clone()));
+        }
+
+        let device: ID3D11Device1 = lock
+            .device
+            .cast()
+            .map_err(|error| anyhow::anyhow!("Direct3D 11.1 device: {error}"))?;
+        let texture: ID3D11Texture2D =
+            unsafe { device.OpenSharedResource1(HANDLE(handle as *mut _)) }
+                .map_err(|error| anyhow::anyhow!("opening the shared texture: {error}"))?;
+        let mut view: Option<ID3D11ShaderResourceView> = None;
+        unsafe { lock.device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
+            .map_err(|error| anyhow::anyhow!("view of the shared texture: {error}"))?;
+
+        let index = KITAB_EXTERNAL_ID_BASE + lock.kitab_next_external;
+        lock.kitab_next_external += 1;
+        let tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point {
+                    x: DevicePixels(0),
+                    y: DevicePixels(0),
+                },
+                size,
+            },
+        };
+        lock.kitab_external.insert(
+            index,
+            KitabExternalTexture {
+                _texture: texture,
+                view: [view],
+            },
+        );
+        lock.tiles_by_key.insert(key.clone(), tile.clone());
+        Ok(Some(tile))
+    }
+"""),
+        ("""        let id = tile.texture_id;
+
+        let textures = match id.kind {
+""",
+         """        let id = tile.texture_id;
+
+        // Kitab patch: a shared texture was never allocated; closing the view is all.
+        if id.index >= KITAB_EXTERNAL_ID_BASE {
+            lock.kitab_external.remove(&id.index);
+            return;
+        }
+
+        let textures = match id.kind {
+"""),
+    ])
+
+    # Painting: a shared image goes through the atlas hook, never through bytes.
+    edit("src/window.rs", [
+        ("""        // Kitab patch: a husk has no bytes. Its texture is normally in the
+        // atlas already; if it is gone, paint nothing and say so.
+        let Some(tile) = self
+            .sprite_atlas
+            .get_or_insert_with(&params.into(), &mut || {
+                Ok(data
+                    .as_bytes(frame_index)
+                    .map(|bytes| (data.size(frame_index), Cow::Borrowed(bytes))))
+            })?
+        else {
+            crate::kitab_note_image_miss();
+            return Ok(());
+        };
+""",
+         """        // Kitab patch: a husk has no bytes. Its texture is normally in the
+        // atlas already; if it is gone, paint nothing and say so.
+        // Kitab patch: an image backed by a shared texture has no bytes either;
+        // the atlas opens it in this window's device and samples it in place.
+        let tile = if let Some(shared) = data.kitab_shared_texture() {
+            // Kitab patch: a texture that cannot be opened (the engine let it
+            // go before this paint) counts as a miss, so the reader drops the
+            // image and asks for it again; propagating would fail the frame and
+            // leave the page blank with nobody watching (decisions D22).
+            match self.sprite_atlas.kitab_add_shared_texture(
+                &params.into(),
+                shared.handle,
+                shared.size,
+            ) {
+                Ok(Some(tile)) => tile,
+                Ok(None) | Err(_) => {
+                    crate::kitab_note_image_miss();
+                    return Ok(());
+                }
+            }
+        } else {
+            let Some(tile) = self
+                .sprite_atlas
+                .get_or_insert_with(&params.into(), &mut || {
+                    Ok(data
+                        .as_bytes(frame_index)
+                        .map(|bytes| (data.size(frame_index), Cow::Borrowed(bytes))))
+                })?
+            else {
+                crate::kitab_note_image_miss();
+                return Ok(());
+            };
+            tile
+        };
+"""),
+    ])
+
+
+def mask_page_patch() -> None:
+    """19. Textures: a page of ink on paper arrives as one channel of coverage.
+
+    The GPU renderer draws a monochrome page into an R8 texture (a quarter of the
+    memory of the RGBA page, decisions D23) and hands over the ink and paper
+    colours with it. The window tints the coverage back with those two colours in
+    `polychrome_sprite_fragment`, so the page looks exactly as before: 8-bit
+    coverage keeps the antialiasing, and nothing else about the path changes."""
+    edit("src/assets.rs", [
+        ("""    /// Kitab patch: set when the pixels are a shared Direct3D 12 texture.
+    kitab_gpu: Option<KitabSharedTexture>,
+}
+""",
+         """    /// Kitab patch: set when the pixels are a shared Direct3D 12 texture.
+    kitab_gpu: Option<KitabSharedTexture>,
+    /// Kitab patch: set when that texture is one channel of coverage rather than
+    /// colour (an ink-on-paper page, halves the channels again).
+    kitab_mask: Option<KitabMaskTint>,
+}
+
+/// Kitab patch: what a coverage page stands for. The window tints the mask with
+/// these two colours instead of sampling colour pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KitabMaskTint {
+    /// The ink colour, `0..=1`.
+    pub ink: [f32; 3],
+    /// The paper colour, `0..=1`.
+    pub paper: [f32; 3],
+}
+"""),
+        ("""            kitab_husk: None,
+            kitab_gpu: None,
+        }
+    }
+
+    /// Kitab patch: an image backed by a shared Direct3D 12 texture instead of
+""",
+         """            kitab_husk: None,
+            kitab_gpu: None,
+            kitab_mask: None,
+        }
+    }
+
+    /// Kitab patch: an image backed by a shared Direct3D 12 texture instead of
+"""),
+        ("""            kitab_gpu: Some(KitabSharedTexture { handle, size }),
+        }
+    }
+
+    /// Kitab patch: the shared texture backing this image, if any.
+    pub fn kitab_shared_texture(&self) -> Option<KitabSharedTexture> {
+        self.kitab_gpu
+    }
+""",
+         """            kitab_gpu: Some(KitabSharedTexture { handle, size }),
+            kitab_mask: None,
+        }
+    }
+
+    /// Kitab patch: an ink-on-paper page, one channel of coverage plus the two
+    /// colours it stands for (see `KitabMaskTint`).
+    pub fn kitab_from_shared_texture_masked(
+        handle: u64,
+        size: Size<DevicePixels>,
+        ink: [f32; 3],
+        paper: [f32; 3],
+    ) -> Self {
+        Self {
+            id: ImageId(KITAB_NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data: SmallVec::new(),
+            kitab_husk: None,
+            kitab_gpu: Some(KitabSharedTexture { handle, size }),
+            kitab_mask: Some(KitabMaskTint { ink, paper }),
+        }
+    }
+
+    /// Kitab patch: the shared texture backing this image, if any.
+    pub fn kitab_shared_texture(&self) -> Option<KitabSharedTexture> {
+        self.kitab_gpu
+    }
+
+    /// Kitab patch: the ink and paper a coverage page stands for, if it is one.
+    pub fn kitab_mask(&self) -> Option<KitabMaskTint> {
+        self.kitab_mask
+    }
+"""),
+        ("""            kitab_husk: Some(of.size(0)),
+            kitab_gpu: of.kitab_gpu,
+        }
+""",
+         """            kitab_husk: Some(of.size(0)),
+            kitab_gpu: of.kitab_gpu,
+            kitab_mask: of.kitab_mask,
+        }
+"""),
+    ])
+
+    # The sprite carries the two colours, so the shader does not need a table.
+    edit("src/scene.rs", [
+        ("""pub(crate) struct PolychromeSprite {
+    pub order: DrawOrder,
+    pub pad: u32, // align to 8 bytes
+    pub grayscale: bool,
+    pub opacity: f32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub tile: AtlasTile,
+}
+""",
+         """pub(crate) struct PolychromeSprite {
+    pub order: DrawOrder,
+    pub pad: u32, // align to 8 bytes
+    pub grayscale: bool,
+    pub opacity: f32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub tile: AtlasTile,
+    /// Kitab patch: ink colour, alpha 0 meaning "an ordinary image".
+    pub kitab_ink: [f32; 4],
+    /// Kitab patch: paper colour, used when `kitab_ink.a` is 1.
+    pub kitab_paper: [f32; 4],
+}
+"""),
+    ])
+
+    # Both sprite sites have to name the new fields; the image one fills them in.
+    edit("src/window.rs", [
+        ("""                corner_radii: Default::default(),
+                content_mask,
+                tile,
+                opacity,
+            });
+""",
+         """                corner_radii: Default::default(),
+                content_mask,
+                tile,
+                opacity,
+                kitab_ink: [0.0, 0.0, 0.0, 0.0],
+                kitab_paper: [1.0, 1.0, 1.0, 1.0],
+            });
+"""),
+        ("""        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale,
+            bounds: bounds
+                .map_origin(|origin| origin.floor())
+                .map_size(|size| size.ceil()),
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+        });
+""",
+         """        // Kitab patch: a coverage page brings the colours it stands for.
+        let (kitab_ink, kitab_paper) = match data.kitab_mask() {
+            Some(mask) => (
+                [mask.ink[0], mask.ink[1], mask.ink[2], 1.0],
+                [mask.paper[0], mask.paper[1], mask.paper[2], 1.0],
+            ),
+            None => ([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+        };
+        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale,
+            bounds: bounds
+                .map_origin(|origin| origin.floor())
+                .map_size(|size| size.ceil()),
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+            kitab_ink,
+            kitab_paper,
+        });
+"""),
+    ])
+
+    # The shader: coverage in one channel, tinted with the two colours.
+    edit("src/platform/windows/shaders.hlsl", [
+        ("""struct PolychromeSprite {
+    uint order;
+    uint pad;
+    uint grayscale;
+    float opacity;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    AtlasTile tile;
+};
+""",
+         """struct PolychromeSprite {
+    uint order;
+    uint pad;
+    uint grayscale;
+    float opacity;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    AtlasTile tile;
+    // Kitab patch: an ink-on-paper page arrives as coverage; kitab_ink.a is 0
+    // for an ordinary image.
+    float4 kitab_ink;
+    float4 kitab_paper;
+};
+"""),
+        ("""float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+    PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+
+    float4 color = sample;
+""",
+         """float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+    PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+
+    // Kitab patch: one channel of coverage tinted with the page's ink and paper,
+    // which is exactly what the colour page it replaced looked like.
+    if (sprite.kitab_ink.a > 0.5) {
+        float coverage = saturate(sample.r);
+        float4 tinted = float4(lerp(sprite.kitab_paper.rgb, sprite.kitab_ink.rgb, coverage), 1.0);
+        tinted.a *= sprite.opacity * saturate(0.5 - distance);
+        return tinted;
+    }
+
+    float4 color = sample;
+"""),
+    ])
+
+
+def native_image_patch() -> None:
+    """22. Page pixels: opt in to exact native extents and rounded positions.
+
+    PDF pages and tiles pass their bounds directly, bypassing Img's Contain
+    calculation. Ordinary UI images retain gpui's original floor/ceil policy.
+    """
+    edit("src/window.rs", [
+        ("""    pub fn paint_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let bounds = bounds.scale(scale_factor);
+        let params = RenderImageParams {""",
+         r"""    pub fn paint_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_with_pixel_alignment(
+            bounds, corner_radii, data, frame_index, grayscale, false,
+        )
+    }
+
+    /// Kitab patch: paint a page or tile on the physical pixel grid.
+    ///
+    /// Pass the image bounds directly, without `ObjectFit::Contain`. A picture
+    /// within one device pixel of its native size uses its exact pixel extent;
+    /// a smaller stand-in still scales to the requested, rounded extent.
+    pub fn kitab_paint_image_native(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_with_pixel_alignment(
+            bounds, corner_radii, data, frame_index, grayscale, true,
+        )
+    }
+
+    fn paint_image_with_pixel_alignment(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        pixel_aligned: bool,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let bounds = bounds.scale(scale_factor);
+        let bounds = if pixel_aligned {
+            let source = data.size(frame_index);
+            let source_size = size(
+                ScaledPixels(source.width.0 as f32),
+                ScaledPixels(source.height.0 as f32),
+            );
+            let native = source.width.0 > 0
+                && source.height.0 > 0
+                && (bounds.size.width.0 - source_size.width.0).abs() <= 1.0
+                && (bounds.size.height.0 - source_size.height.0).abs() <= 1.0;
+            let mut aligned = bounds
+                .map_origin(|origin| origin.round())
+                .map_size(|size| size.round());
+            if native {
+                aligned.size = source_size;
+            }
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var_os("KITAB_PDF_PAINT_TRACE").is_some()) {
+                eprintln!(
+                    "kitab paint: source={}x{} target={:.0}x{:.0} requested={:.4}x{:.4} \
+                     origin={:.0},{:.0} sf={scale_factor:.3} native={native}",
+                    source.width.0,
+                    source.height.0,
+                    aligned.size.width.0,
+                    aligned.size.height.0,
+                    bounds.size.width.0,
+                    bounds.size.height.0,
+                    aligned.origin.x.0,
+                    aligned.origin.y.0,
+                );
+            }
+            aligned
+        } else {
+            bounds
+                .map_origin(|origin| origin.floor())
+                .map_size(|size| size.ceil())
+        };
+        let params = RenderImageParams {"""),
+        ("""            grayscale,
+            bounds: bounds
+                .map_origin(|origin| origin.floor())
+                .map_size(|size| size.ceil()),
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+            kitab_ink,""",
+         """            grayscale,
+            bounds,
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+            kitab_ink,"""),
+    ])
+
+
+def atlas_budget_patch() -> None:
+    """20. Textures: bound the window's own copies of shared textures.
+
+    The window opens a Direct3D 11 view of every shared texture it paints and
+    used to keep all of them for the life of the process. Video memory therefore
+    kept climbing while turning pages, even though the engine had already let the
+    textures go (M02632: the engine reported 30 MB while the process sat at
+    555 MB). The atlas now counts what it holds and drops the least recently
+    painted ones past `KITAB_EXTERNAL_BUDGET`; opening one again is cheap, and a
+    texture the engine gave up is a miss the reader already knows how to
+    re-request."""
+    edit("src/platform/windows/directx_atlas.rs", [
+        ("""    /// Kitab patch: textures shared by NT handle, keyed by `AtlasTextureId.index`.
+    kitab_external: FxHashMap<u32, KitabExternalTexture>,
+    kitab_next_external: u32,
+}
+""",
+         """    /// Kitab patch: textures shared by NT handle, keyed by `AtlasTextureId.index`.
+    kitab_external: FxHashMap<u32, KitabExternalTexture>,
+    kitab_next_external: u32,
+    /// Kitab patch: a counter that grows on every use, so the pruning below can
+    /// tell the least recently painted texture apart.
+    kitab_tick: u64,
+}
+"""),
+        ("""/// Kitab patch: a Direct3D 12 texture opened in this device. The handle stays
+/// open elsewhere; this keeps only the Direct3D 11 view of the allocation.
+struct KitabExternalTexture {
+    /// Held so the resource outlives the view; never written through.
+    _texture: ID3D11Texture2D,
+    view: [Option<ID3D11ShaderResourceView>; 1],
+}
+""",
+         """/// Kitab patch: a Direct3D 12 texture opened in this device. The handle stays
+/// open elsewhere; this keeps only the Direct3D 11 view of the allocation.
+struct KitabExternalTexture {
+    /// Held so the resource outlives the view; never written through.
+    _texture: ID3D11Texture2D,
+    view: [Option<ID3D11ShaderResourceView>; 1],
+    /// Kitab patch: which image this was opened for, so pruning can take the
+    /// tile out of `tiles_by_key` with it instead of leaving a tile that points
+    /// at a texture that no longer exists.
+    key: AtlasKey,
+    /// What the allocation costs, so the atlas can bound its own total.
+    bytes: u64,
+    /// The tick this was last painted on, for least-recently-used pruning.
+    last_used: u64,
+}
+
+/// Kitab patch: how much of the window's own Direct3D 11 copies of shared
+/// textures may stay open at once (M02632).
+///
+/// A ceiling, not a working set: a few 4K pages plus their tiles sit well under
+/// it, so the pruning below only fires when something keeps opening textures
+/// nobody paints again. A budget small enough to evict what is on screen makes
+/// pages blink.
+const KITAB_EXTERNAL_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// `KITAB_PDF_ATLAS_BUDGET_MB=<n>` overrides [`KITAB_EXTERNAL_BUDGET`].
+fn kitab_external_budget() -> u64 {
+    std::env::var("KITAB_PDF_ATLAS_BUDGET_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(KITAB_EXTERNAL_BUDGET, |mb| mb * 1024 * 1024)
+}
+
+/// Channels of a shared page texture: one for a coverage page, four otherwise.
+fn kitab_bytes_per_pixel(format: DXGI_FORMAT) -> u64 {
+    if format == DXGI_FORMAT_R8_UNORM {
+        1
+    } else {
+        4
+    }
+}
+
+/// Drop the least recently painted shared textures until the total fits.
+fn kitab_trim_externals(state: &mut DirectXAtlasState) {
+    let budget = kitab_external_budget();
+    let mut total: u64 = state.kitab_external.values().map(|texture| texture.bytes).sum();
+    if total <= budget {
+        return;
+    }
+    let tick = state.kitab_tick;
+    let mut oldest: Vec<(u64, u32)> = state
+        .kitab_external
+        .iter()
+        // The texture painted this tick stays, whatever the budget says.
+        .filter(|(_, texture)| texture.last_used + 1 < tick)
+        .map(|(index, texture)| (texture.last_used, *index))
+        .collect();
+    oldest.sort_unstable();
+    for (_, index) in oldest {
+        if total <= budget {
+            break;
+        }
+        if let Some(texture) = state.kitab_external.remove(&index) {
+            total = total.saturating_sub(texture.bytes);
+            // The tile in `tiles_by_key` points at `index`: leaving it there
+            // made every later paint of that image resolve to a texture that
+            // was gone (a blank page nobody asked to re-render). Taking it out
+            // makes the next paint open the handle again, or miss and ask the
+            // reader for the page afresh.
+            state.tiles_by_key.remove(&texture.key);
+        }
+    }
+}
+"""),
+        ("""            kitab_external: Default::default(),
+            kitab_next_external: 0,
+""",
+         """            kitab_external: Default::default(),
+            kitab_next_external: 0,
+            kitab_tick: 0,
+"""),
+        ("""        let lock = self.0.lock();
+        // Kitab patch: shared textures live beside the allocated ones.
+        if id.index >= KITAB_EXTERNAL_ID_BASE {
+            return match lock.kitab_external.get(&id.index) {
+                Some(texture) => texture.view.clone(),
+                None => [None],
+            };
+        }
+""",
+         """        let mut lock = self.0.lock();
+        // Kitab patch: shared textures live beside the allocated ones.
+        if id.index >= KITAB_EXTERNAL_ID_BASE {
+            lock.kitab_tick += 1;
+            let tick = lock.kitab_tick;
+            return match lock.kitab_external.get_mut(&id.index) {
+                Some(texture) => {
+                    texture.last_used = tick;
+                    texture.view.clone()
+                }
+                None => [None],
+            };
+        }
+"""),
+        ("""        lock.kitab_external.insert(
+            index,
+            KitabExternalTexture {
+                _texture: texture,
+                view: [view],
+            },
+        );
+        lock.tiles_by_key.insert(key.clone(), tile.clone());
+""",
+         """        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let bytes =
+            u64::from(desc.Width) * u64::from(desc.Height) * kitab_bytes_per_pixel(desc.Format);
+        lock.kitab_tick += 1;
+        let tick = lock.kitab_tick;
+        lock.kitab_external.insert(
+            index,
+            KitabExternalTexture {
+                _texture: texture,
+                view: [view],
+                key: key.clone(),
+                bytes,
+                last_used: tick,
+            },
+        );
+        kitab_trim_externals(&mut lock);
+        lock.tiles_by_key.insert(key.clone(), tile.clone());
+"""),
+    ])
+
+
+def atlas_frame_patch() -> None:
+    """22. Shared textures referenced by a frame are pinned until it is drawn.
+
+    Importing a new tile used to trim another tile already added to the same
+    scene. That scene then sampled an empty SRV and left a blurry rectangle.
+    The budget bounds spare textures; the visible working set must fit even
+    when it exceeds that target.
+    """
+    edit("src/platform/windows/directx_atlas.rs", [
+        ("use collections::FxHashMap;", "use collections::{FxHashMap, FxHashSet};"),
+        ("fn kitab_trim_externals(state: &mut DirectXAtlasState) {",
+         "fn kitab_trim_externals(state: &mut DirectXAtlasState, pinned: &FxHashSet<u32>) {"),
+        ("""    let tick = state.kitab_tick;
+    let mut oldest:""", """    let mut oldest:"""),
+        ("""        // The texture painted this tick stays, whatever the budget says.
+        .filter(|(_, texture)| texture.last_used + 1 < tick)""", """        // Every texture in the current scene stays, whatever the budget says.
+        .filter(|(index, _)| !pinned.contains(index))"""),
+        ("""        kitab_trim_externals(&mut lock);
+        lock.tiles_by_key.insert(key.clone(), tile.clone());""", """        lock.tiles_by_key.insert(key.clone(), tile.clone());"""),
+        ("""    pub(crate) fn get_texture_view(
+""", """    /// Trim spare shared textures after a complete frame. The active working
+    /// set is allowed to exceed the cache budget: evicting it cannot save work
+    /// and would blank a tile in the very scene that needs it.
+    pub(crate) fn kitab_trim_shared(&self, pinned_ids: &[u32]) {
+        let pinned: FxHashSet<u32> = pinned_ids.iter().copied().collect();
+        let mut lock = self.0.lock();
+        kitab_trim_externals(&mut lock, &pinned);
+    }
+
+    pub(crate) fn get_texture_view(
+"""),
+    ])
+    edit("src/platform/windows/directx_renderer.rs", [
+        ("""        self.present()
+    }
+""", """        // Imports happen while the scene is built. Pruning during an import
+        // could discard a texture this same scene has already referenced.
+        let pinned: Vec<u32> = scene
+            .polychrome_sprites
+            .iter()
+            .map(|sprite| sprite.tile.texture_id.index)
+            .collect();
+        let result = self.present();
+        self.atlas.kitab_trim_shared(&pinned);
+        result
+    }
+"""),
+    ])
+
+
+def atlas_usage_patch() -> None:
+    """21. Textures: count the window's copies of shared textures.
+
+    The engine's trace says what its page textures cost; the window keeps a
+    Direct3D 11 view of each one it painted, and that is the other half of the
+    process's video memory (D28). Nothing reads the counters unless
+    `KITAB_PDF_MEM_TRACE` is set: `kitab-ui` writes them to its own trace, which
+    is how the "memory does not come back" reports were pinned down."""
+    edit("src/assets.rs", [
+        ("""pub(crate) fn kitab_note_image_miss() {
+    KITAB_IMAGE_MISSES.fetch_add(1, SeqCst);
+}""",
+         """pub(crate) fn kitab_note_image_miss() {
+    KITAB_IMAGE_MISSES.fetch_add(1, SeqCst);
+}
+
+/// Kitab patch: the shared textures the window's atlases hold open, and the
+/// bytes they stand for.
+///
+/// The engine's own trace counts its page textures, but the window keeps a
+/// Direct3D 11 view of every one it painted; when the process's video memory
+/// does not come back, this says whether the window is the one holding it
+/// (D28). Zero until a shared texture is opened.
+static KITAB_EXTERNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static KITAB_EXTERNAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The shared textures the window's atlases hold open, and how many bytes they
+/// stand for (`(count, bytes)`), for `kitab-ui`'s memory trace.
+pub fn kitab_atlas_usage() -> (usize, u64) {
+    (
+        KITAB_EXTERNAL_COUNT.load(SeqCst),
+        KITAB_EXTERNAL_BYTES.load(SeqCst) as u64,
+    )
+}
+
+pub(crate) fn kitab_note_external_opened(bytes: u64) {
+    KITAB_EXTERNAL_COUNT.fetch_add(1, SeqCst);
+    KITAB_EXTERNAL_BYTES.fetch_add(bytes as usize, SeqCst);
+}
+
+pub(crate) fn kitab_note_external_closed(bytes: u64) {
+    KITAB_EXTERNAL_COUNT.fetch_sub(1, SeqCst);
+    KITAB_EXTERNAL_BYTES.fetch_sub(bytes as usize, SeqCst);
+}"""),
+    ])
+    edit("src/platform/windows/directx_atlas.rs", [
+        ("""        if let Some(texture) = state.kitab_external.remove(&index) {
+            total = total.saturating_sub(texture.bytes);""",
+         """        if let Some(texture) = state.kitab_external.remove(&index) {
+            total = total.saturating_sub(texture.bytes);
+            crate::kitab_note_external_closed(texture.bytes);"""),
+        ("""        lock.kitab_tick += 1;
+        let tick = lock.kitab_tick;
+        lock.kitab_external.insert(""",
+         """        lock.kitab_tick += 1;
+        let tick = lock.kitab_tick;
+        crate::kitab_note_external_opened(bytes);
+        lock.kitab_external.insert("""),
+        ("""        if id.index >= KITAB_EXTERNAL_ID_BASE {
+            lock.kitab_external.remove(&id.index);
+            return;
+        }""",
+         """        if id.index >= KITAB_EXTERNAL_ID_BASE {
+            if let Some(texture) = lock.kitab_external.remove(&id.index) {
+                crate::kitab_note_external_closed(texture.bytes);
+            }
+            return;
+        }"""),
+        ("""        lock.tiles_by_key.clear();
+        // Kitab patch: shared resources belong to the lost device.
+        lock.kitab_external.clear();""",
+         """        lock.tiles_by_key.clear();
+        // Kitab patch: shared resources belong to the lost device.
+        for texture in lock.kitab_external.values() {
+            crate::kitab_note_external_closed(texture.bytes);
+        }
+        lock.kitab_external.clear();"""),
+    ])
+
+
 def main() -> None:
     src = registry_copy()
     if DEST.exists():
@@ -672,6 +1739,12 @@ struct WindowInvalidatorInner {"""),
     menu_key_patch()
     aligned_hit_test_patch()
     zed_backports()
+    shared_texture_patch()
+    mask_page_patch()
+    native_image_patch()
+    atlas_budget_patch()
+    atlas_usage_patch()
+    atlas_frame_patch()
     print(f"patched gpui copy: {DEST}")
     xim_ctext_fix()
 

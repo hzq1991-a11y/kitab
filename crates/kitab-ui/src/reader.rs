@@ -43,6 +43,7 @@ mod pages;
 mod park;
 mod place_sig;
 mod present;
+mod raster;
 mod scrollbar;
 mod select;
 mod signatures;
@@ -68,7 +69,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use kitab_core::{
-    DocInfo, Locator, OpenError, OutlineItem, ReadingState, RenderRequest, SizePt, ZoomMode,
+    DocInfo, Locator, OpenError, OutlineItem, ReadingState, RectPt, RenderRequest, SizePt, ZoomMode,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -225,6 +226,14 @@ pub struct Reader {
     spread_rtl: bool,
     /// Where to go once the first layout has a viewport (restored reading state).
     restore: Option<ReadingState>,
+    /// After a zoom: the fraction of the document that should stay under the viewport
+    /// centre. Applied on the next frame, once the new layout has a scroll range.
+    /// Where a zoom keeps its grip: `(item, page, point in page points at the
+    /// middle of the window)`, taken before the layout changes.
+    pending_anchor: Option<(usize, usize, f32)>,
+    /// When the last zoom step was applied. A burst of Ctrl+wheel steps keeps one
+    /// anchor so the page point under the viewport does not drift between them.
+    zoom_at: Option<std::time::Instant>,
     /// The page field (Ctrl+G or a click on the page number).
     page_focus: FocusHandle,
     /// The password prompt's field; focused when the prompt appears.
@@ -286,7 +295,8 @@ pub struct Reader {
     pinch_serial: u64,
     /// When the scale last changed (pinch, Ctrl+wheel, a zoom step).
     zoomed_at: Option<std::time::Instant>,
-    /// Each page's last sharp render time (ms): slow pages wait out a zoom.
+    /// Each page's last sharp render cost, milliseconds per megapixel: a page
+    /// that is slow at the zoom in hand waits out a run of zoom steps.
     page_ms: std::collections::HashMap<u32, f32>,
     /// A wake-up is booked for when slow pages may render sharp again.
     settle_wake: bool,
@@ -305,6 +315,10 @@ pub struct Reader {
     /// Markdown's text scale when the file has no zoom of its own
     /// (Settings › Reading › Markdown text size); followed each frame.
     md_base: f32,
+    /// The text-contrast curve the pages in the cache were drawn with
+    /// (Settings › Reading › Text contrast, D31); a change drops them.
+    text_gamma: f32,
+    text_gain: f32,
     dock: dock::DockState,
     /// Room kept free above the first page (sidebar tabs: the window buttons).
     top_inset: f32,
@@ -368,11 +382,30 @@ struct Glide {
 /// Renders a pinch makes stale stop part-way (kitab-mupdf `abort.rs`), so
 /// this can be short: a page that draws fast is sharp soon after.
 const PINCH_SETTLE: Duration = Duration::from_millis(60);
-/// A page whose sharp render took this long or more is "slow" (a scan, a
-/// map): after a zoom it keeps its stretched picture until zooming has
-/// paused for [`SLOW_SETTLE`], instead of starting again at every step.
+/// A page whose sharp render costs this long or more **at the zoom in hand**
+/// (milliseconds per megapixel × megapixels, see [`Reader::page_ms`]) is "slow"
+/// (a scan, a map): after a zoom it keeps its stretched picture until zooming
+/// has paused for [`SLOW_SETTLE`], and it keeps a small picture so that tiles
+/// make it sharp (M02632).
 const SLOW_PAGE_MS: f32 = 250.0;
 const SLOW_SETTLE: Duration = Duration::from_millis(350);
+
+/// Record a soft page paint, at most a few times a second.
+///
+/// The trace answers one question directly: after a zoom, does the sharp
+/// picture ever arrive? A page painted from a picture smaller than its sheet is
+/// soft (the previous scale, stretched), and that shows up here (M02632).
+fn mark_soft(detail: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    let now = start.elapsed().as_millis() as u64;
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) > 400 {
+        LAST.store(now, Ordering::Relaxed);
+        kitab_os::trace::mark(detail);
+    }
+}
 
 /// With Glide at 60 frames a second on, smooth scrolling steps this often.
 const GLIDE_FRAME: Duration = Duration::from_micros(16_667);
@@ -430,6 +463,8 @@ impl Reader {
             spread: Spread::Single,
             spread_rtl: false,
             restore: None,
+            pending_anchor: None,
+            zoom_at: None,
             page_focus,
             password_focus: cx.focus_handle(),
             focus_password: false,
@@ -471,6 +506,8 @@ impl Reader {
             md_sel: md_select::MdSelect::default(),
             md_hdrag: None,
             md_base: f32::from(Style::get(cx).md_text) / 100.0,
+            text_gamma: Style::get(cx).text_gamma,
+            text_gain: Style::get(cx).text_gain,
             dock: dock::DockState::default(),
             top_inset: 0.0,
             md: None,
@@ -887,6 +924,17 @@ impl Reader {
         }
     }
 
+    /// The height of the list item that starts with page `lead`: its page (the
+    /// taller one of a spread), the pad above it and the half gap below it.
+    fn row_height(&self, lead: usize) -> f32 {
+        let height = |p: usize| self.page_size(p).h * self.px_per_pt(p);
+        let tallest = match self.row_partner(lead) {
+            Some(partner) => height(lead).max(height(partner)),
+            None => height(lead),
+        };
+        self.sheet_top_pad(lead) + tallest + GAP / 2.0
+    }
+
     /// Pages side by side now: a paged document (not a book or Markdown).
     fn spread_on(&self) -> bool {
         self.spread != Spread::Single
@@ -952,6 +1000,27 @@ impl Reader {
         match self.row_partner(lead) {
             None => w(lead),
             Some(p) => w(lead) + GAP + w(p),
+        }
+    }
+
+    /// Where page `ix`'s left edge sits inside its row, in window pixels: 0 for
+    /// a single page, the width of the page beside it (plus the gap) in a
+    /// spread, and the other way round when pages run right to left.
+    fn page_left_in_row(&self, lead: usize, ix: usize) -> f32 {
+        let Some(partner) = self.row_partner(lead) else {
+            return 0.0;
+        };
+        let w = |p: usize| self.page_size(p).w * self.px_per_pt(p);
+        if ix == lead {
+            if self.spread_rtl {
+                w(partner) + GAP
+            } else {
+                0.0
+            }
+        } else if self.spread_rtl {
+            0.0
+        } else {
+            w(lead) + GAP
         }
     }
 
@@ -1060,12 +1129,25 @@ impl Reader {
     /// Re-measure every page (zoom, rotation or viewport changed), keeping the reading position.
     fn relayout(&mut self, cx: &mut Context<Self>) {
         let top = self.list.logical_scroll_top();
-        let page = self
-            .row_lead(top.item_ix)
-            .min(self.page_count().saturating_sub(1));
-        let before = self.page_size(page).h * self.px_per_pt(page) + GAP;
+        let count = self.page_count();
+        // A stale index (the list was reset against another count, or a row that
+        // no longer exists) must not become "the last page": that is how a zoom
+        // used to jump to the end of the document.
+        let item = top.item_ix.min(count.saturating_sub(1));
+        let page = self.row_lead(item).min(count.saturating_sub(1));
+        kitab_os::trace::mark(&format!(
+            "relayout top_item={} offset={:.1} page={page} count={count} ppt={:.3} \
+             zoom={:?} vw={:.1} vh={:.1}",
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            self.px_per_pt(page),
+            self.zoom,
+            self.viewport.0,
+            self.viewport.1,
+        ));
+        let before = self.row_height(item);
         let fraction = if before > 0.0 {
-            f32::from(top.offset_in_item) / before
+            (f32::from(top.offset_in_item) / before).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1082,6 +1164,9 @@ impl Reader {
             }
             self.layout_sig = Some(sig);
             self.generation += 1;
+            // Tiles of the old scale can never be drawn again: let them (and the
+            // window's copies) go now instead of after 64 newer ones arrive.
+            self.tiles.drop_other_generations(self.generation);
             if let Some(doc) = self.doc {
                 let (engine, generation) = (self.engine.clone(), self.generation);
                 cx.background_spawn(async move { engine.set_generation(doc, generation) })
@@ -1090,14 +1175,135 @@ impl Reader {
             self.pending.clear();
         }
         self.list.reset(self.page_count());
-        let after = self.page_size(page).h * self.px_per_pt(page) + GAP;
-        self.list.scroll_to(ListOffset {
-            item_ix: page,
-            offset_in_item: px(fraction * after),
-        });
+        // While a zoom is in flight the anchor decides the position: scrolling to
+        // a fraction of the old row here fights it, and on a fast run the two
+        // targets interleave into a jump to another page.
+        if self.pending_anchor.is_none() {
+            let after = self.row_height(item);
+            self.list.scroll_to(ListOffset {
+                item_ix: item,
+                offset_in_item: px(fraction * after),
+            });
+        }
         cx.notify();
     }
 
+    /// Zoom while keeping the document point under the viewport centre in place.
+    ///
+    /// A plain `set_zoom` keeps the list's item offset, so the page grows downward from its
+    /// top edge and the reader appears to zoom to the top-left corner. This remembers the
+    /// page point at the centre and scrolls back to it once the new layout exists.
+    fn set_zoom_anchored(&mut self, zoom: ZoomMode, cx: &mut Context<Self>) {
+        // One anchor per burst: re-deriving it from the list on every notch of a
+        // fast Ctrl+wheel run reads a scroll position the previous notch has not
+        // applied yet, and the page drifts (it used to land on another page).
+        let burst = self
+            .zoom_at
+            .is_some_and(|seen| seen.elapsed() < std::time::Duration::from_millis(300));
+        if !burst {
+            self.pending_anchor = self.anchor_at_centre();
+        }
+        self.zoom_at = Some(std::time::Instant::now());
+        self.set_zoom(zoom, cx);
+    }
+
+    /// The `(item, page, point)` at the middle of the window right now.
+    ///
+    /// The list's scroll offset counts from the top of a row, and a sheet starts
+    /// one [`Self::sheet_top_pad`] below that: 58 px on the first page (22 gap
+    /// plus the 36 px title strip). Dividing the offset by the scale put the
+    /// anchor above the point the user was looking at, by `pad / before` points;
+    /// a run of zoom steps multiplied that error by the zoom range, so the
+    /// content slid and on a big page it even landed on another page.
+    fn anchor_at_centre(&self) -> Option<(usize, usize, f32)> {
+        let viewport = self.viewport.1;
+        let count = self.page_count();
+        if viewport <= 0.0 || count == 0 {
+            return None;
+        }
+        let last = count - 1;
+        let top = self.list.logical_scroll_top();
+        let mut item = top.item_ix.min(last);
+        let mut y = (f32::from(top.offset_in_item) + viewport * 0.5).max(0.0);
+        // The middle of the window may be past this row (a short page in a tall
+        // window, or zoomed out): walk down to the row that holds it.
+        for _ in 0..8 {
+            if item >= last {
+                break;
+            }
+            let height = self.row_height(item);
+            if y < height {
+                break;
+            }
+            y -= height;
+            item += 1;
+        }
+        let lead = self.row_lead(item).min(last);
+        let pad = self.sheet_top_pad(lead);
+        // The pages of a row are top-aligned, so the point is past the lead only
+        // when it is lower than the lead's own sheet.
+        let page = match self.row_partner(lead) {
+            Some(partner) if y - pad > self.page_size(lead).h * self.px_per_pt(lead) => partner,
+            _ => lead,
+        };
+        let ppt = self.px_per_pt(page).max(0.01);
+        let point = geom::point_in_row(y, pad, ppt).clamp(0.0, self.page_size(page).h);
+        kitab_os::trace::mark(&format!(
+            "anchor in: top={}+{:.1} vh={:.1} y={:.1} item={item} pad={pad:.1} \
+             ppt={ppt:.3} point={point:.2}",
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            viewport,
+            y
+        ));
+        Some((item, page, point))
+    }
+
+    /// Scroll back to the anchored page point after a zoom.
+    fn settle_anchor(&mut self) {
+        // Mid-burst the anchor stays put and is re-applied every frame; once the
+        // burst is over it is spent, so a later zoom derives a fresh one.
+        let burst = self
+            .zoom_at
+            .is_some_and(|seen| seen.elapsed() < std::time::Duration::from_millis(300));
+        let anchor = if burst {
+            self.pending_anchor
+        } else {
+            self.pending_anchor.take()
+        };
+        let Some((item_ix, page, point_pt)) = anchor else {
+            return;
+        };
+        let viewport = self.viewport.1;
+        if viewport <= 0.0 {
+            self.pending_anchor = Some((item_ix, page, point_pt));
+            return;
+        }
+        let last = self.page_count().saturating_sub(1);
+        let item_ix = item_ix.min(last);
+        let lead = self.row_lead(item_ix).min(last);
+        let page = page.min(last);
+        let pad = self.sheet_top_pad(lead);
+        let after = self.px_per_pt(page).max(0.01);
+        // The sheet's top is `pad` below the item's, so the offset that puts the
+        // point at the middle of the window has to count it in. The clamp is the
+        // item's own height (`row_height`), not the page's plus one gap: it used
+        // to overshoot the end by the other half of the gap and the pad.
+        let height = self.row_height(lead);
+        let offset = geom::offset_for_point(point_pt, viewport, pad, after, height);
+        let applied = self.list.logical_scroll_top();
+        kitab_os::trace::mark(&format!(
+            "anchor item={item_ix} page={page} point_pt={point_pt:.2} after={after:.3} \
+             pad={pad:.1} viewport={viewport:.1} height={height:.1} offset={offset:.1} \
+             applied={}+{:.1}",
+            applied.item_ix,
+            f32::from(applied.offset_in_item)
+        ));
+        self.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        });
+    }
     fn set_zoom(&mut self, zoom: ZoomMode, cx: &mut Context<Self>) {
         if self.is_book() {
             // Actual size (Ctrl+0) puts the text size back; a book page
@@ -1106,6 +1312,13 @@ impl Reader {
                 cx.emit(ReaderEvent::BookText(crate::settings::BOOK_TEXT_DEFAULT));
             }
             return;
+        }
+        // Menu items, shortcuts and the zoom box come straight here: take an
+        // anchor before the layout changes, so every way of zooming centres on
+        // the same point as Ctrl+wheel does.
+        if self.pending_anchor.is_none() {
+            self.pending_anchor = self.anchor_at_centre();
+            self.zoom_at = Some(std::time::Instant::now());
         }
         // The part of the page in the middle of the window stays there.
         let before = self.px_per_pt(self.current_page());
@@ -1134,7 +1347,7 @@ impl Reader {
         self.pinch_until = Some(std::time::Instant::now() + PINCH_SETTLE);
         self.pinch_serial += 1;
         let serial = self.pinch_serial;
-        self.set_zoom(ZoomMode::Custom(next), cx);
+        self.set_zoom_anchored(ZoomMode::Custom(next), cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PINCH_SETTLE).await;
             let _ = this.update(cx, |r, cx| {
@@ -1168,7 +1381,7 @@ impl Reader {
                 .find(|z| *z < current - 0.005)
                 .unwrap_or(0.1)
         };
-        self.set_zoom(ZoomMode::Custom(next), cx);
+        self.set_zoom_anchored(ZoomMode::Custom(next), cx);
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
@@ -1196,6 +1409,64 @@ impl Reader {
 
     pub fn jump_to(&mut self, page: u32, cx: &mut Context<Self>) {
         self.jump(page as usize, cx);
+    }
+
+    /// Go to `page` and put `rect` (page points) in the middle of the window.
+    ///
+    /// The Marks panel uses this rather than [`Self::jump_to`]: one page can be
+    /// many screens large (a map, a plan, a big drawing), so landing on its top
+    /// edge is not finding the mark. The mark is scrolled to the middle, which
+    /// also makes it the point the next Ctrl+zoom keeps in place, so zooming in
+    /// on it needs no dragging afterwards.
+    pub fn jump_to_rect(&mut self, page: u32, rect: RectPt, cx: &mut Context<Self>) {
+        let page = (page as usize).min(self.page_count().saturating_sub(1));
+        let here = self.current_page();
+        if here != page {
+            self.back.push(here);
+            if self.back.len() > HISTORY_MAX {
+                self.back.remove(0);
+            }
+            self.forward.clear();
+        }
+        self.go_to_rect(page, rect, cx);
+    }
+
+    fn go_to_rect(&mut self, page: usize, rect: RectPt, cx: &mut Context<Self>) {
+        let page = page.min(self.page_count().saturating_sub(1));
+        let lead = self.row_lead(page);
+        let size = self.page_size(page);
+        let ppt = self.px_per_pt(page).max(0.01);
+        let pad = self.sheet_top_pad(lead);
+        let viewport = self.viewport.1;
+        // A mark with no area (an empty highlight, a bad annotation) is put at
+        // the middle of the page rather than at its top-left corner.
+        let (mid_x, mid_y) = if rect.w > 0.0 || rect.h > 0.0 {
+            (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+        } else {
+            (size.w * 0.5, size.h * 0.5)
+        };
+        let mid_y = mid_y.clamp(0.0, size.h);
+        // Down: the sheet starts `pad` below the top of its row.
+        let height = self.row_height(lead);
+        let offset = geom::offset_for_point(mid_y, viewport, pad, ppt, height);
+        self.list.scroll_to(ListOffset {
+            item_ix: lead,
+            offset_in_item: px(offset),
+        });
+        // Sideways: a page wider than the window moves so the mark's column is
+        // in the middle too. `pan_x` is how far the row is drawn moved left.
+        let over = self.row_overhang(lead);
+        self.pan_x = if over > 0.0 {
+            (self.page_left_in_row(lead, page) + mid_x * ppt - self.row_width(lead) * 0.5)
+                .clamp(-over, over)
+        } else {
+            0.0
+        };
+        // The next zoom should keep this point; the frame after this scroll
+        // takes the anchor and re-applies the same place (a no-op), so even a
+        // zoom in the same breath centres on the mark.
+        self.pending_anchor = Some((lead, page, mid_y));
+        cx.notify();
     }
 
     /// Show `page` now, or as soon as the document is open and laid out.
@@ -1749,6 +2020,7 @@ impl Reader {
         if !self.pending.insert(key) {
             return;
         }
+        kitab_os::trace::mark(&format!("request page={ix} scale={scale:.3}"));
         let engine = self.engine.clone();
         let req = RenderRequest {
             page: ix as u32,
@@ -1777,14 +2049,25 @@ impl Reader {
             let result = cx
                 .background_spawn(async move {
                     let started = std::time::Instant::now();
-                    let mut r = engine.render_when(doc, req, wanted);
-                    if let (Some(t), Ok(Some(bmp))) = (tint, r.as_mut()) {
-                        t.apply(&mut bmp.bgra);
-                    }
+                    // A tinted page is recoloured on the CPU, so it must come
+                    // back as bytes; an untinted one can arrive as the GPU
+                    // texture itself (decisions D20).
+                    let mut r = match tint {
+                        Some(t) => engine.render_when(doc, req, wanted).map(|rendered| {
+                            rendered.map(|mut bitmap| {
+                                t.apply(&mut bitmap.bgra);
+                                kitab_core::Rendered::Bytes(bitmap)
+                            })
+                        }),
+                        None => engine.render_shared_when(doc, req, wanted),
+                    };
                     let took = started.elapsed().as_secs_f32() * 1000.0;
                     if trace {
                         let what = match &r {
-                            Ok(Some(b)) => format!("{}x{}", b.width, b.height),
+                            Ok(Some(rendered)) => {
+                                let (width, height) = rendered.size();
+                                format!("{width}x{height}")
+                            }
                             Ok(None) => "skipped".into(),
                             Err(_) => "failed".into(),
                         };
@@ -1801,7 +2084,12 @@ impl Reader {
             let _ = this.update(cx, |this, cx| {
                 this.pending.remove(&key);
                 if let (Ok(Some(_)), Some(false)) = (&result, quick) {
-                    this.page_ms.insert(page, took);
+                    // Milliseconds per megapixel, not milliseconds: the same
+                    // page at 4x costs sixteen times what it does at 1x, and
+                    // "is this page slow" has to be asked at the zoom in hand.
+                    let size = this.page_size(page as usize);
+                    let mpix = (size.w * scale) * (size.h * scale) / 1_000_000.0;
+                    this.page_ms.insert(page, took / mpix.max(0.01));
                 }
                 if let (Ok(Some(_)), Some(quick)) = (&result, quick) {
                     let avg = if quick {
@@ -1812,28 +2100,52 @@ impl Reader {
                     *avg = Some(avg.map_or(took, |a| a * 0.7 + took * 0.3));
                 }
                 match result {
-                    Ok(Some(bmp)) => {
-                        kitab_os::trace::mark(&format!(
-                            "page {page} rendered ({}x{})",
-                            bmp.width, bmp.height
-                        ));
+                    Ok(Some(rendered)) => {
+                        let (width, height) = rendered.size();
+                        kitab_os::trace::mark(&format!("page {page} rendered ({width}x{height})"));
                         if let Some(since) = this.blank_since.remove(&page) {
                             eprintln!("blank page={page} ms={}", since.elapsed().as_millis());
                         }
-                        let bytes = bmp.byte_size();
+                        let bytes = rendered.byte_size();
+                        let image = match rendered {
+                            kitab_core::Rendered::Bytes(bitmap) => {
+                                RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)
+                                    .map(|buffer| Arc::new(RenderImage::new([Frame::new(buffer)])))
+                            }
+                            kitab_core::Rendered::Shared(page) => {
+                                // A page of ink on paper comes back as coverage
+                                // plus the two colours it stands for (D23);
+                                // anything else is a colour page.
+                                let size = gpui::size(
+                                    gpui::DevicePixels(page.width as i32),
+                                    gpui::DevicePixels(page.height as i32),
+                                );
+                                Some(Arc::new(match page.mask {
+                                    Some(tint) => RenderImage::kitab_from_shared_texture_masked(
+                                        page.handle,
+                                        size,
+                                        tint.ink,
+                                        tint.paper,
+                                    ),
+                                    None => {
+                                        RenderImage::kitab_from_shared_texture(page.handle, size)
+                                    }
+                                }))
+                            }
+                        };
                         if this.parked {
                             // The tab went out of sight meanwhile: it keeps
                             // only what it showed (it renders again on return).
-                        } else if let Some(buffer) =
-                            RgbaImage::from_raw(bmp.width, bmp.height, bmp.bgra)
-                        {
-                            let image = Arc::new(RenderImage::new([Frame::new(buffer)]));
+                        } else if let Some(image) = image {
                             this.cache.insert(key, image, bytes);
                             cx.notify();
                         }
                     }
-                    Ok(None) => {} // stale generation: the view moved on
-                    Err(e) => log::warn!("render failed: {e}"),
+                    Ok(None) => kitab_os::trace::mark(&format!("page {page} skipped")),
+                    Err(e) => {
+                        kitab_os::trace::mark(&format!("page {page} failed {e}"));
+                        log::warn!("render failed: {e}");
+                    }
                 }
             });
         })
@@ -1854,6 +2166,33 @@ impl Reader {
             });
         })
         .detach();
+    }
+
+    /// Log what the window's atlases hold of the GPU, now and then.
+    ///
+    /// The engine's trace says how much it keeps; the window keeps a Direct3D
+    /// 11 view of every shared texture it painted, and that is the other half
+    /// of the process's video memory (D28). Only with `KITAB_PDF_MEM_TRACE` set.
+    fn trace_window_gpu(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        if std::env::var_os("KITAB_PDF_MEM_TRACE").is_none() {
+            return;
+        }
+        if FRAME.fetch_add(1, Ordering::Relaxed) % 30 != 0 {
+            return;
+        }
+        let (count, bytes) = gpui::kitab_atlas_usage();
+        let top = self.list.logical_scroll_top();
+        kitab_os::trace::mark(&format!(
+            "gpu atlas: {count} textures, {} MB held by the window; scroll={}+{:.1} \
+             page={} vh={:.1}",
+            bytes / (1024 * 1024),
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            self.current_page(),
+            self.viewport.1
+        ));
     }
 
     /// Pages painted from pixels in memory are on the GPU now: let the
@@ -1888,10 +2227,29 @@ impl Reader {
         let ppt = self.px_per_pt(ix);
         let (w, h) = (size.w * ppt, size.h * ppt);
         let sf = window.scale_factor();
-        let sharp_scale = ppt * sf;
-        // Too large to draw whole: a smaller picture, sharp tiles on top.
+        // A/B switch: render the page at the layout size only (`KITAB_PDF_RAW_PIXELS`)
+        // instead of at layout size x scale factor. Whichever gives the sharper
+        // screenshot tells which one the window actually draws at.
+        let pixel_sf = if std::env::var_os("KITAB_PDF_RAW_PIXELS").is_some() {
+            1.0
+        } else {
+            sf
+        };
+        let sharp_scale = ppt * pixel_sf;
+        // Too large to draw whole: a smaller picture, sharp tiles on top. A
+        // page that renders slowly keeps a small picture at any zoom, so the
+        // zoom is followed by tiles rather than by seconds of stretching.
+        let slow_page = self
+            .page_ms
+            .get(&(ix as u32))
+            .is_some_and(|per_mpix| per_mpix * ((w * sf) * (h * sf) / 1_000_000.0) >= SLOW_PAGE_MS);
         let (device_scale, deep) = if self.present.is_none() {
-            tiles::picture_scale(sharp_scale, w, h, sf)
+            // A page at fit width needs ~2.4 window-heights of pixels; in a maximised
+            // window that is more than DEEP_PIXELS, and the 2-Mpix stand-in would be a
+            // 4-5x upscale until tiles arrive (M04023). Give the picture what the
+            // viewport asks for, up to 24 Mpix.
+            let cap = tiles::viewport_cap_pixels(self.viewport.0, self.viewport.1, sf);
+            tiles::picture_scale_capped(sharp_scale, w, h, sf, slow_page, cap)
         } else {
             (sharp_scale, false)
         };
@@ -1941,10 +2299,9 @@ impl Reader {
                 // Mid-pinch the size changes every frame: what there is
                 // stretches, and the sharp page is drawn once it settles. A
                 // slow page also waits out a run of zoom steps.
-                let slow = self
-                    .page_ms
-                    .get(&(ix as u32))
-                    .is_some_and(|ms| *ms >= SLOW_PAGE_MS);
+                let slow = self.page_ms.get(&(ix as u32)).is_some_and(|per_mpix| {
+                    per_mpix * ((w * sf) * (h * sf) / 1_000_000.0) >= SLOW_PAGE_MS
+                });
                 let slow_wait = self
                     .zoomed_at
                     .map(|t| t.elapsed())
@@ -1952,11 +2309,29 @@ impl Reader {
                 if any.is_none() || (!pinching && slow_wait.is_none()) {
                     self.request(ix, key, device_scale, cx);
                 } else if let Some(d) = slow_wait {
+                    kitab_os::trace::mark(&format!(
+                        "defer page={ix} ms={}",
+                        (SLOW_SETTLE - d).as_millis()
+                    ));
                     self.wake_after(SLOW_SETTLE - d, cx);
                 }
                 any
             }
         };
+
+        // A page painted from a picture smaller than the sheet is soft: it is
+        // the previous scale's image, stretched until the sharp one lands.
+        // Worth a trace line, because "zoom in and it stays soft" is a bug
+        // report on its own (M02632).
+        if let Some(drawn) = &image {
+            let have = drawn.size(0).width.0 as f32;
+            let want = w * sf;
+            if have > 0.0 && want > 0.0 && have < want * 0.9 {
+                mark_soft(&format!(
+                    "soft page={ix} image={have:.0} sheet={want:.0} scale={device_scale:.3}"
+                ));
+            }
+        }
         // Render the neighbours ahead of time, so the next page is ready when
         // it scrolls in (they queue behind the visible ones).
         let ahead = if self.scroll_dir >= 0 {
@@ -1969,11 +2344,19 @@ impl Reader {
         if ahead < self.page_count() && !pinching {
             let ppt_ahead = self.px_per_pt(ahead);
             let size_ahead = self.page_size(ahead);
-            let (s, _) = tiles::picture_scale(
+            let slow_ahead = self.page_ms.get(&(ahead as u32)).is_some_and(|per_mpix| {
+                per_mpix
+                    * ((size_ahead.w * ppt_ahead * sf) * (size_ahead.h * ppt_ahead * sf)
+                        / 1_000_000.0)
+                    >= SLOW_PAGE_MS
+            });
+            let (s, _) = tiles::picture_scale_capped(
                 ppt_ahead * sf,
                 size_ahead.w * ppt_ahead,
                 size_ahead.h * ppt_ahead,
                 sf,
+                slow_ahead,
+                tiles::viewport_cap_pixels(self.viewport.0, self.viewport.1, sf),
             );
             let k = PageKey {
                 page: ahead as u32,
@@ -2032,12 +2415,11 @@ impl Reader {
             .on_mouse_move(
                 cx.listener(move |r, _: &MouseMoveEvent, _, cx| r.ensure_chars(ix as u32, cx)),
             )
-            .children(image.as_ref().map(|i| {
-                img(ImageSource::Render(i.clone()))
-                    .w(px(w))
-                    .h(px(h))
-                    .rounded(radius)
-            }))
+            .children(
+                image
+                    .as_ref()
+                    .map(|i| raster::page_image(i.clone(), w, h, radius)),
+            )
             // Painted right after the picture, so by then its
             // texture is on the GPU (see `painted`). A husk whose
             // texture has gone asks for another frame, which
@@ -2050,14 +2432,13 @@ impl Reader {
                 gpui::canvas(
                     |_, _, _| (),
                     move |_, _, window, cx| {
-                        if husk {
-                            if gpui::kitab_image_misses() != seen {
-                                // After this frame: a refresh
-                                // asked for while drawing is
-                                // dropped.
-                                window.defer(cx, |window, _| window.refresh());
-                            }
-                        } else if shown {
+                        if gpui::kitab_image_misses() != seen {
+                            // After this frame: a refresh asked for while
+                            // drawing is dropped. Includes a fresh shared
+                            // image whose first import failed before slimming.
+                            window.defer(cx, |window, _| window.refresh());
+                        }
+                        if !husk && shown {
                             let first = painted.borrow().is_empty();
                             painted.borrow_mut().push(key);
                             // Once the frame is done, not at the
@@ -2074,7 +2455,8 @@ impl Reader {
                 .absolute()
                 .top_0()
                 .left_0()
-                .size_0()
+                .w(px(w))
+                .h(px(h))
             }))
             .children(self.markup_overlay(ix, ppt))
             .children(self.note_pins(ix, ppt, &st, cx))
@@ -2428,6 +2810,23 @@ impl Render for Reader {
 impl Reader {
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = Style::get(cx).clone();
+        // Settings › Reading › Text contrast changed: every page drawn with the old curve is
+        // stale, and the cache is keyed by page and scale only, so drop them all (D31).
+        if (st.text_gamma - self.text_gamma).abs() > 1.0e-3
+            || (st.text_gain - self.text_gain).abs() > 1.0e-3
+        {
+            self.text_gamma = st.text_gamma;
+            self.text_gain = st.text_gain;
+            kitab_core::text_contrast::set_text_contrast(st.text_gamma, st.text_gain);
+            self.cache.clear();
+            self.generation += 1;
+            let generation = self.generation;
+            self.tiles.drop_other_generations(generation);
+            cx.notify();
+        }
+        // A zoom queued an anchor; the layout from last frame now has the new scroll range.
+        self.settle_anchor();
+        self.trace_window_gpu();
         self.scale_factor = window.scale_factor();
         // Settings › Reading › Markdown text size changed: an open Markdown
         // file without a zoom of its own takes the new size now.
@@ -2461,6 +2860,10 @@ impl Reader {
         let misses = gpui::kitab_image_misses();
         if misses != self.seen_misses {
             self.seen_misses = misses;
+            // A page or a tile could not be painted from the GPU: the engine's
+            // texture for it is gone, so the ones kept only there are dropped and
+            // asked for again (decisions D22).
+            kitab_os::trace::mark(&format!("image misses {misses}"));
             let pages = self.cache.drop_husks();
             if pages | self.tiles.drop_husks() {
                 cx.notify();
@@ -2489,6 +2892,17 @@ impl Reader {
             || (vp.1 - self.viewport.1).abs() > 0.5 && vp.1 > 0.0
         {
             self.viewport = vp;
+            {
+                let win = window.viewport_size();
+                kitab_os::trace::mark(&format!(
+                    "geom: list={:.1}x{:.1} win={:.1}x{:.1} sf={:.3}",
+                    vp.0,
+                    vp.1,
+                    f32::from(win.width),
+                    f32::from(win.height),
+                    window.scale_factor()
+                ));
+            }
             if !matches!(self.zoom, ZoomMode::ActualSize | ZoomMode::Custom(_))
                 && self.status == Status::Open
             {

@@ -248,8 +248,6 @@ const INDEX: &[(Section, &str, &str)] = &[
         "Command line",
         "terminal cli agent ai path kitab command shell console",
     ),
-    (Section::About, "Check for updates", "update version new"),
-    (Section::About, "Check on start-up", "automatic updates"),
     (Section::About, "Source code", "github"),
     (Section::About, "What's new", "changelog release notes"),
     (Section::About, "Report a problem", "bug issue feedback"),

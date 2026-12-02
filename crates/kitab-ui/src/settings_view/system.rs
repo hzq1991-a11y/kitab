@@ -4,7 +4,7 @@
 //! What they show is loaded off the UI thread by the workspace
 //! (`shell/system.rs`) into [`SystemInfo`].
 
-use super::{Click, change, group, icon_row, switch};
+use super::{Click, group, icon_row, switch};
 use crate::shell::Workspace;
 use crate::style::Style;
 use crate::tooltip::Tip;
@@ -13,7 +13,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px,
 };
 use kitab_os::assoc::{FILE_TYPES, TypeStatus};
-use kitab_os::update::{REPO, Release};
 
 /// What File types, Advanced and About show, kept by the workspace.
 #[derive(Default)]
@@ -26,10 +25,6 @@ pub struct SystemInfo {
     pub watched: Option<Vec<std::path::PathBuf>>,
     /// Certificates trusted for signatures; loaded when Signing opens.
     pub trusted: Option<Vec<crate::engine::TrustedCert>>,
-    pub update: UpdateState,
-    /// The update dialog is open.
-    pub update_open: bool,
-    pub update_serial: u64,
     /// Clear reading history is waiting for its confirmation.
     pub confirm_clear: bool,
     /// Removing this watched folder is waiting for its confirmation.
@@ -47,31 +42,6 @@ pub struct CliStatus {
     pub available: bool,
     /// A terminal finds it through Kitab's entry (`kitab_os::cli_path`).
     pub on_path: bool,
-}
-
-/// Where the update check stands.
-#[derive(Debug, Clone, Default)]
-pub enum UpdateState {
-    #[default]
-    Idle,
-    Checking,
-    UpToDate,
-    Available(Release),
-    /// Install was pressed: downloading and checking it.
-    Downloading(Release),
-    /// Downloaded and checked: it goes in when Kitab quits (or Restart now).
-    Ready(Release),
-    Failed(String),
-}
-
-impl UpdateState {
-    /// The newer release, while there is one to show.
-    pub fn release(&self) -> Option<&Release> {
-        match self {
-            Self::Available(r) | Self::Downloading(r) | Self::Ready(r) => Some(r),
-            _ => None,
-        }
-    }
 }
 
 /// A format's icon, the same as its tab's.
@@ -181,7 +151,7 @@ pub(super) fn keymap_row(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
 pub(super) fn file_types(ws: &WeakEntity<Workspace>, info: &SystemInfo, st: &Style) -> AnyElement {
     // Flatpak and the Microsoft Store register Kitab's file types (and, on
     // Windows, its thumbnails) themselves when they install it.
-    if let Some(by) = kitab_os::update::managed_by() {
+    if let Some(by) = kitab_os::managed_by() {
         let store = by != "Flatpak";
         let (title, about) = if store {
             (
@@ -787,77 +757,7 @@ fn cli_toggle(ws: &WeakEntity<Workspace>, on: bool) -> Click {
 
 pub(super) fn about(ws: &WeakEntity<Workspace>, info: &SystemInfo, st: &Style) -> AnyElement {
     let version = crate::shell::VERSION;
-    let (line, control) = match &info.update {
-        UpdateState::Idle => (
-            format!("You have version {version}."),
-            button(
-                "update-check",
-                "Check now",
-                false,
-                st,
-                act(ws, |ws, cx| ws.check_for_updates(true, cx)),
-            ),
-        ),
-        UpdateState::Checking => ("Checking…".to_string(), status("Checking", false, st)),
-        UpdateState::UpToDate => (
-            format!("Kitab {version} is the latest version."),
-            button(
-                "update-check",
-                "Check again",
-                false,
-                st,
-                act(ws, |ws, cx| ws.check_for_updates(true, cx)),
-            ),
-        ),
-        UpdateState::Available(r) if kitab_os::install::supported().is_some() => (
-            format!("Kitab {} is available. You have {version}.", r.version),
-            button(
-                "update-install",
-                "Install",
-                false,
-                st,
-                act(ws, |ws, cx| ws.install_update(cx)),
-            ),
-        ),
-        UpdateState::Available(r) => (
-            format!("Kitab {} is available. You have {version}.", r.version),
-            button(
-                "update-view",
-                "View update",
-                false,
-                st,
-                // The release page in the browser: no dialog over Settings.
-                act(ws, |ws, cx| ws.open_release_page(cx)),
-            ),
-        ),
-        UpdateState::Downloading(r) => (
-            format!("Downloading Kitab {}…", r.version),
-            status("Downloading", false, st),
-        ),
-        UpdateState::Ready(r) => (
-            format!(
-                "Kitab {} is ready. It installs when Kitab quits, or restart now.",
-                r.version
-            ),
-            button(
-                "update-restart",
-                "Restart now",
-                false,
-                st,
-                act_window(ws, |ws, window, cx| ws.restart_to_update(window, cx)),
-            ),
-        ),
-        UpdateState::Failed(e) => (
-            e.clone(),
-            button(
-                "update-check",
-                "Try again",
-                false,
-                st,
-                act(ws, |ws, cx| ws.check_for_updates(true, cx)),
-            ),
-        ),
-    };
+    let _ = (ws, info);
     let link = |id: &'static str,
                 glyph: &'static str,
                 title: &'static str,
@@ -916,51 +816,17 @@ pub(super) fn about(ws: &WeakEntity<Workspace>, info: &SystemInfo, st: &Style) -
                         .child("Your library has a fast lane now. Rust underneath, a calm page on top. Free software by t21."),
                 ),
         )
-        .when_some(kitab_os::update::managed_by(), |d, by| {
-            d.child(group(
-                "Updates",
-                None,
-                rows(vec![icon_row(
-                    Some("download"),
-                    &format!("Updates come through {by}"),
-                    kitab_os::update::managed_hint(by),
-                    div().into_any_element(),
-                    st,
-                )]),
-                st,
-            ))
-        })
-        .when(kitab_os::update::managed_by().is_none(), |d| d.child(group(
-            "Updates",
-            None,
-            rows(vec![
-                icon_row(Some("download"), "Check for updates", &line, control, st),
-                icon_row(
-                    Some("refresh"),
-                    "Check on start-up",
-                    "Shortly after Kitab opens, and every six hours, it asks GitHub for the latest version number. Nothing about you or your files is sent.",
-                    switch(
-                        "update-auto",
-                        st.update_check,
-                        st,
-                        change(ws, |s: &mut Style| s.update_check = !s.update_check),
-                    ),
-                    st,
-                ),
-            ]),
-            st,
-        )))
         .child(group(
             "Links",
             None,
             rows(vec![
-                link("about-guide", "book", "Guide", "kitab.t21.dev/docs", kitab_os::update::DOCS.to_string()),
-                link("about-repo", "code", "Source code", "github.com/t21dev/kitab", REPO.to_string()),
-                link("about-changes", "history", "What's new", "The changelog for every version.", format!("{REPO}/blob/main/CHANGELOG.md")),
-                link("about-issue", "issue", "Report a problem", "Opens a new issue on GitHub.", kitab_os::update::NEW_ISSUE.to_string()),
-                link("about-privacy", "shield", "Privacy policy", "No telemetry; your files stay on your computer.", format!("{REPO}/blob/main/PRIVACY.md")),
-                link("about-licence", "scale", "Licence", "GNU Affero General Public License 3.0 or later.", format!("{REPO}/blob/main/LICENSE")),
-                link("about-notice", "file", "Third-party notices", "MuPDF, GPUI, fonts and the other parts Kitab is built from.", format!("{REPO}/blob/main/NOTICE")),
+                link("about-guide", "book", "Guide", kitab_os::DOCS, kitab_os::DOCS.to_string()),
+                link("about-repo", "code", "Source code", "github.com/t21dev/kitab", kitab_os::REPO.to_string()),
+                link("about-changes", "history", "What's new", "The changelog for every version.", format!("{}/blob/main/CHANGELOG.md", kitab_os::REPO)),
+                link("about-issue", "issue", "Report a problem", "Opens a new issue on GitHub.", kitab_os::NEW_ISSUE.to_string()),
+                link("about-privacy", "shield", "Privacy policy", "No telemetry; your files stay on your computer.", format!("{}/blob/main/PRIVACY.md", kitab_os::REPO)),
+                link("about-licence", "scale", "Licence", "GNU Affero General Public License 3.0 or later.", format!("{}/blob/main/LICENSE", kitab_os::REPO)),
+                link("about-notice", "file", "Third-party notices", "MuPDF, GPUI, fonts and the other parts Kitab is built from.", format!("{}/blob/main/NOTICE", kitab_os::REPO)),
             ]),
             st,
         ))

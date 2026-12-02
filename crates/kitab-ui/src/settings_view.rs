@@ -19,7 +19,7 @@ use kitab_theme::{Accent, AccentPreset, Appearance, Density, Theme, hue_swatch};
 
 mod search;
 mod system;
-pub use system::{CliStatus, SystemInfo, UpdateState};
+pub use system::{CliStatus, SystemInfo};
 
 /// The custom accent's hex field.
 pub struct HexState {
@@ -820,6 +820,59 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
                         st,
                         change(ws, |s: &mut Style| s.scroll_60hz = !s.scroll_60hz),
                     ),
+                    st,
+                )),
+            st,
+        ))
+        .child(group(
+            "Text contrast",
+            Some("How solid and how thick page text comes out. Pages are often set in a Light face, and without hinting a one-pixel stem turns into two grey ones; these two curves put the ink back. Off leaves the page exactly as the file draws it."),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(well_row(
+                    "Darkening",
+                    "Raises partially covered pixels towards solid ink: Light keeps the typeface's own lightness, Strong is closer to a hinted reader.",
+                    {
+                        let current = st.text_gamma;
+                        segmented_named(
+                            "text-darkening",
+                            [("Off", 1.0f32), ("Light", 0.82), ("Normal", 0.65), ("Strong", 0.5)]
+                                .into_iter()
+                                .map(|(label, value)| {
+                                    (
+                                        SharedString::from(label),
+                                        (current - value).abs() < 0.01,
+                                        change(ws, move |s: &mut Style| s.text_gamma = value),
+                                    )
+                                })
+                                .collect(),
+                            st,
+                        )
+                    },
+                    st,
+                ))
+                .child(well_row(
+                    "Weight",
+                    "Widens the stems a little as well, so a Light face keeps its shape instead of just darkening.",
+                    {
+                        let current = st.text_gain;
+                        segmented_named(
+                            "text-weight",
+                            [("Off", 1.0f32), ("Light", 1.2), ("Normal", 1.35), ("Strong", 1.55)]
+                                .into_iter()
+                                .map(|(label, value)| {
+                                    (
+                                        SharedString::from(label),
+                                        (current - value).abs() < 0.01,
+                                        change(ws, move |s: &mut Style| s.text_gain = value),
+                                    )
+                                })
+                                .collect(),
+                            st,
+                        )
+                    },
                     st,
                 )),
             st,
@@ -1670,6 +1723,18 @@ fn icon_row(
 
 /// A row of choices, one of them on (Settings › Reading › Books).
 pub(crate) fn segmented(choices: Vec<(SharedString, bool, Click)>, st: &Style) -> AnyElement {
+    // Two rows with the same labels (Text contrast's Darkening and Weight) would otherwise
+    // build the same element ids, and the second row would stop taking clicks (D31).
+    segmented_named("segmented", choices, st)
+}
+
+/// [`segmented`] with a namespace for its element ids; a screen that shows two such rows
+/// over the same set of labels passes a different one for each.
+pub(crate) fn segmented_named(
+    prefix: &'static str,
+    choices: Vec<(SharedString, bool, Click)>,
+    st: &Style,
+) -> AnyElement {
     let mut row = div()
         .flex()
         .flex_none()
@@ -1681,7 +1746,10 @@ pub(crate) fn segmented(choices: Vec<(SharedString, bool, Click)>, st: &Style) -
     for (i, (label, on, click)) in choices.into_iter().enumerate() {
         row = row.child(
             crate::kbd::stop_fill(
-                div().id(ElementId::NamedInteger(label.clone(), i as u64)),
+                div().id(ElementId::NamedInteger(
+                    SharedString::from(format!("{prefix}:{label}")),
+                    i as u64,
+                )),
                 st,
                 if on {
                     st.c(|c| c.raised)

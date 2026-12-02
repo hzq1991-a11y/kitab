@@ -279,6 +279,73 @@ impl Bitmap {
     }
 }
 
+/// A page drawn into a texture the window samples where it lies (decisions D20).
+///
+/// `handle` is an NT handle to a Direct3D 12 texture that belongs to the engine's
+/// GPU renderer: the window opens it once with `OpenSharedResource1` and then
+/// samples it in place, so showing a page never copies its pixels back to the
+/// CPU. An engine that has no GPU renderer never returns this.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharedPage {
+    pub handle: u64,
+    /// Texture width in device pixels.
+    pub width: u32,
+    /// Texture height in device pixels.
+    pub height: u32,
+    /// Set when the texture is one channel of coverage rather than colour: a
+    /// page of ink on paper costs a quarter of the memory, and the window tints
+    /// it back (D23).
+    pub mask: Option<MaskTint>,
+}
+
+impl SharedPage {
+    /// What the same pixels would cost as bytes, so a cache can budget both the
+    /// same way.
+    pub fn byte_size(&self) -> usize {
+        let channels = if self.mask.is_some() { 1 } else { 4 };
+        (self.width as usize) * (self.height as usize) * channels
+    }
+}
+
+/// The ink and paper colours a coverage mask stands for, in `0..=1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaskTint {
+    pub ink: [f32; 3],
+    pub paper: [f32; 3],
+}
+
+impl Default for MaskTint {
+    fn default() -> Self {
+        Self {
+            ink: [0.0; 3],
+            paper: [1.0; 3],
+        }
+    }
+}
+
+/// What a render produced: pixels to upload, or a texture already on the GPU.
+#[derive(Debug, Clone)]
+pub enum Rendered {
+    Bytes(Bitmap),
+    Shared(SharedPage),
+}
+
+impl Rendered {
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::Bytes(bitmap) => bitmap.byte_size(),
+            Self::Shared(page) => page.byte_size(),
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Bytes(bitmap) => (bitmap.width, bitmap.height),
+            Self::Shared(page) => (page.width, page.height),
+        }
+    }
+}
+
 /// Find options (PLAN.md §3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FindOptions {

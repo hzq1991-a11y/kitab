@@ -290,13 +290,6 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd!(
         "Kitab",
-        "Check for updates",
-        "version new release",
-        false,
-        CheckForUpdates
-    ),
-    cmd!(
-        "Kitab",
         "Guide",
         "help docs documentation manual how",
         false,

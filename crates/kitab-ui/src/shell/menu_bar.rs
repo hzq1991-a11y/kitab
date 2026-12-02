@@ -193,7 +193,6 @@ const MENUS: &[BarMenu] = &[
             None,
             row!("Kitab on GitHub", "", Nothing, OpenRepo),
             row!("Report an issue…", "", Nothing, ReportIssue),
-            row!("Check for updates", "", Nothing, CheckForUpdates),
         ],
     },
 ];
@@ -248,12 +247,11 @@ pub(crate) fn set_native(cx: &mut App) {
 /// before Help. Settings and the update check live in the Kitab menu, as
 /// they do in every Mac program, so they are left out of File and Help.
 fn native_menus() -> Vec<Menu> {
-    let in_app_menu = [OpenSettings.name(), CheckForUpdates.name()];
+    let in_app_menu = [OpenSettings.name()];
     let mut menus = vec![Menu {
         name: "Kitab".into(),
         items: vec![
             OsItem::action("Settings…", OpenSettings),
-            OsItem::action("Check for Updates", CheckForUpdates),
             OsItem::separator(),
             OsItem::os_submenu("Services", SystemMenuType::Services),
             OsItem::separator(),
