@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-03
+
+### Fixed
+- **The Sidebar button shows when the sidebar is open**: it takes the accent colour while the sidebar is open, like Fit page and the other toggles, so you can tell at a glance whether it is open.
+- **The contents list lights the heading you went to**: in Markdown, clicking a title in the contents lit a later one (going to Code lit Images). The list now follows the heading at the top of the view.
+
 ## [1.11.0] - 2026-12-02
 
 Mermaid diagrams in Markdown can now be zoomed, moved, opened larger, copied and saved (issue #41).
