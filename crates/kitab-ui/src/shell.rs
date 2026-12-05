@@ -2064,7 +2064,6 @@ impl Workspace {
         // The tab count sits on the right, before the title-bar buttons.
         .children(count.map(|c| c.mr(px(6.0))))
         .children(actions)
-
         .when(self.own_buttons, |b| b.children(window_buttons(st)))
         .into_any_element()
     }
@@ -4448,9 +4447,7 @@ impl Workspace {
             )
             .on_action(cx.listener(|_, _: &OpenGuide, _, cx| cx.open_url(kitab_os::DOCS)))
             .on_action(cx.listener(|_, _: &OpenRepo, _, cx| cx.open_url(kitab_os::REPO)))
-            .on_action(
-                cx.listener(|_, _: &ReportIssue, _, cx| cx.open_url(kitab_os::NEW_ISSUE)),
-            )
+            .on_action(cx.listener(|_, _: &ReportIssue, _, cx| cx.open_url(kitab_os::NEW_ISSUE)))
             .on_action(cx.listener(|ws, _: &ToggleMinimal, _, cx| ws.toggle_minimal(cx)))
             .on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
                 for p in paths.paths() {

@@ -9,6 +9,7 @@
 use super::*;
 use kitab_core::TilePx;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 /// A page larger than this (device pixels) is drawn in tiles.
 pub(super) const DEEP_PIXELS: f32 = 8.0e6;
@@ -44,6 +45,44 @@ const TILE: u32 = 512;
 /// Spare sharp tiles kept: 512² RGBA is 1 MiB. The visible working set is
 /// pinned separately and may exceed this target on large/high-DPI displays.
 const MAX_TILES: usize = 64;
+/// Retries wait for a deadline even if another frame arrives in the meantime.
+/// The delay is capped, so a stationary viewport can recover after a transient error.
+const TILE_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(150);
+const TILE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+struct TileRetry {
+    attempts: u8,
+    backoff_step: u8,
+    retry_at: Instant,
+}
+
+impl TileRetry {
+    fn failed(previous: Option<Self>, now: Instant) -> Self {
+        let attempts = previous.map_or(1, |retry| retry.attempts.saturating_add(1));
+        let backoff_step = previous
+            .map_or(0, |retry| retry.backoff_step.saturating_add(1))
+            .min(6);
+        let multiplier = 1_u32 << u32::from(backoff_step);
+        let delay = (TILE_RETRY_INITIAL_DELAY * multiplier).min(TILE_RETRY_MAX_DELAY);
+        Self {
+            attempts,
+            backoff_step,
+            retry_at: now + delay,
+        }
+    }
+
+    fn cancelled(previous: Option<Self>, now: Instant) -> Self {
+        // Repeated cancellations share the timed backoff, without counting as errors.
+        let mut retry = Self::failed(previous, now);
+        retry.attempts = previous.map_or(0, |retry| retry.attempts);
+        retry
+    }
+
+    fn remaining(self, now: Instant) -> Duration {
+        self.retry_at.saturating_duration_since(now)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TileKey {
@@ -64,18 +103,58 @@ pub(super) struct Tiles {
     map: HashMap<TileKey, Arc<RenderImage>>,
     order: VecDeque<TileKey>,
     pending: HashSet<TileKey>,
-    failures: HashMap<TileKey, u8>,
+    /// Retry deadlines and counts; cancellations wait too but do not count as errors.
+    failures: HashMap<TileKey, TileRetry>,
     /// Updated from the sheet's actual paint bounds. These tiles must survive
     /// cache pressure; keeping only an insertion-order FIFO can evict a tile
     /// still on screen when the viewport needs more than 64 of them.
     wanted: HashSet<TileKey>,
+    /// Per-request atomics let worker checks stay lock-free while GPU state is held.
+    live_wanted: HashMap<TileKey, std::sync::Weak<std::sync::atomic::AtomicBool>>,
     evicted: Vec<Arc<RenderImage>>,
     /// Tiles painted from pixels in memory last frame: on the GPU now, so
     /// the copy in memory can go, as pages do (up to 128 MB at deep zoom).
     painted: std::rc::Rc<std::cell::RefCell<Vec<TileKey>>>,
 }
 
+impl Drop for Tiles {
+    fn drop(&mut self) {
+        for weak in self.live_wanted.values() {
+            if let Some(flag) = weak.upgrade() {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
 impl Tiles {
+    fn publish_wanted(&mut self) {
+        self.live_wanted.retain(|key, weak| {
+            let Some(flag) = weak.upgrade() else {
+                return false;
+            };
+            flag.store(
+                self.wanted.contains(key),
+                std::sync::atomic::Ordering::Release,
+            );
+            true
+        });
+    }
+
+    fn wanted_for(&mut self, key: TileKey) -> crate::engine::Wanted {
+        let flag = self
+            .live_wanted
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                Arc::new(std::sync::atomic::AtomicBool::new(
+                    self.wanted.contains(&key),
+                ))
+            });
+        self.live_wanted.insert(key, Arc::downgrade(&flag));
+        Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn insert(&mut self, key: TileKey, image: Arc<RenderImage>) {
         if let Some(old) = self.map.insert(key, image) {
             self.evicted.push(old);
@@ -114,6 +193,9 @@ impl Tiles {
     pub(super) fn clear(&mut self) {
         self.order.clear();
         self.pending.clear();
+        self.failures.clear();
+        self.wanted.clear();
+        self.publish_wanted();
         self.seen.clear();
         self.painted.borrow_mut().clear();
         self.evicted
@@ -147,6 +229,7 @@ impl Tiles {
         self.pending.retain(|key| key.generation == generation);
         self.failures.retain(|key, _| key.generation == generation);
         self.wanted.retain(|key| key.generation == generation);
+        self.publish_wanted();
         let changed = !gone.is_empty();
         self.evicted.extend(gone);
         changed
@@ -206,6 +289,7 @@ impl Reader {
         self.tiles
             .wanted
             .retain(|key| seen.contains_key(&(key.page as usize)));
+        self.tiles.publish_wanted();
         self.tiles.trim();
     }
 }
@@ -241,6 +325,9 @@ pub(super) fn viewport_cap_pixels(vw: f32, vh: f32, sf: f32) -> f32 {
 
 /// The whole-page picture may not exceed this, whatever the window (D31 follow-up).
 const MAX_WHOLE_PIXELS: f32 = 24.0e6;
+/// Stay below GPUI's 16384-pixel atlas edge, including on the CPU fallback.
+/// Area alone does not bound the texture size of a narrow receipt or a long map.
+const MAX_PICTURE_SIDE: f32 = 8192.0;
 
 /// [`picture_scale`] with an explicit budget for the whole-page picture.
 pub(super) fn picture_scale_capped(
@@ -251,17 +338,25 @@ pub(super) fn picture_scale_capped(
     slow: bool,
     cap: f32,
 ) -> (f32, bool) {
-    let pixels = (w * sf) * (h * sf);
+    let (dw, dh) = (w * sf, h * sf);
+    let pixels = dw * dh;
+    let longest_side = dw.max(dh);
     // A slow page keeps a small picture even when it would fit whole: the
     // whole page is exactly what takes seconds to draw.
-    if slow && pixels > SLOW_PICTURE_PIXELS {
-        return (sharp * (SLOW_PICTURE_PIXELS / pixels).sqrt(), true);
+    let slow = slow && pixels > SLOW_PICTURE_PIXELS;
+    if !slow && pixels <= cap && longest_side <= MAX_PICTURE_SIDE {
+        return (sharp, false);
     }
-    if pixels > cap {
-        (sharp * (stand_in_pixels() / pixels).sqrt(), true)
+    let budget = if slow {
+        SLOW_PICTURE_PIXELS
     } else {
-        (sharp, false)
-    }
+        stand_in_pixels()
+    };
+    let fraction = (budget / pixels)
+        .sqrt()
+        .min(MAX_PICTURE_SIDE / longest_side)
+        .min(1.0);
+    (sharp * fraction, true)
 }
 
 impl Reader {
@@ -426,7 +521,7 @@ impl Reader {
         (dw, dh): (u32, u32),
         cx: &mut Context<Self>,
     ) {
-        if generation != self.generation {
+        if generation != self.generation || self.parked {
             return;
         }
         let base = TileKey {
@@ -466,19 +561,50 @@ impl Reader {
                 requested.push((key, tile));
             }
         }
+        // Publish only the complete new set: clearing a page and then adding its
+        // still-visible tiles must not create a transient cancellation window.
+        self.tiles.publish_wanted();
         self.tiles.trim();
         for (key, tile) in requested {
             self.request_tile(key, tile, scale, cx);
         }
     }
 
-    fn request_tile(&mut self, key: TileKey, rect: TilePx, scale: f32, cx: &mut Context<Self>) {
-        let Some(doc) = self.doc else { return };
-        if self.tiles.failures.get(&key).copied().unwrap_or(0) >= 3
-            || !self.tiles.pending.insert(key)
-        {
+    fn retry_tile(&mut self, key: TileKey, error: Option<&str>, cx: &mut Context<Self>) {
+        if self.parked || !self.tiles.wanted.contains(&key) {
             return;
         }
+        let now = Instant::now();
+        let previous = self.tiles.failures.get(&key).copied();
+        let retry = match error {
+            Some(error) => {
+                let retry = TileRetry::failed(previous, now);
+                kitab_os::trace::mark(&format!(
+                    "tile {} {},{} attempt {} failed: {error}",
+                    key.page, key.tx, key.ty, retry.attempts
+                ));
+                retry
+            }
+            None => TileRetry::cancelled(previous, now),
+        };
+        self.tiles.failures.insert(key, retry);
+        self.wake_after(retry.remaining(now), cx);
+    }
+
+    fn request_tile(&mut self, key: TileKey, rect: TilePx, scale: f32, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc else { return };
+        if self.parked || self.tiles.pending.contains(&key) {
+            return;
+        }
+        if let Some(retry) = self.tiles.failures.get(&key) {
+            let remaining = retry.remaining(Instant::now());
+            if !remaining.is_zero() {
+                self.wake_after(remaining, cx);
+                return;
+            }
+        }
+        self.tiles.pending.insert(key);
+        let wanted = self.tiles.wanted_for(key);
         let engine = self.engine.clone();
         let tint = self.page_tint(cx);
         let req = RenderRequest {
@@ -494,34 +620,32 @@ impl Reader {
                     // Tinted tiles are recoloured on the CPU; untinted ones can
                     // arrive as the GPU texture (decisions D20).
                     match tint {
-                        Some(t) => engine.render(doc, req).ok().flatten().map(|mut bitmap| {
-                            t.apply(&mut bitmap.bgra);
-                            kitab_core::Rendered::Bytes(bitmap)
+                        Some(t) => engine.render_when(doc, req, wanted).map(|rendered| {
+                            rendered.map(|mut bitmap| {
+                                t.apply(&mut bitmap.bgra);
+                                kitab_core::Rendered::Bytes(bitmap)
+                            })
                         }),
-                        None => engine.render_shared(doc, req).ok().flatten(),
+                        None => engine.render_shared_when(doc, req, wanted),
                     }
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.tiles.pending.remove(&key);
-                // Zoomed or turned meanwhile: not wanted any more.
-                if key.generation != r.generation {
+                // A hidden tab has cleared its working set, so late results must not refill it.
+                if key.generation != r.generation || r.parked || !r.tiles.wanted.contains(&key) {
                     return;
                 }
-                let Some(rendered) = rendered else {
-                    if r.tiles.wanted.contains(&key) {
-                        let failed = r.tiles.failures.entry(key).or_default();
-                        *failed = failed.saturating_add(1);
-                        let attempts = *failed;
-                        kitab_os::trace::mark(&format!(
-                            "tile {} {},{} attempt {attempts} failed",
-                            key.page, key.tx, key.ty
-                        ));
-                        if attempts < 3 {
-                            r.wake_after(Duration::from_millis(150 * u64::from(attempts)), cx);
-                        }
+                let rendered = match rendered {
+                    Ok(Some(rendered)) => rendered,
+                    Ok(None) => {
+                        r.retry_tile(key, None, cx);
+                        return;
                     }
-                    return;
+                    Err(error) => {
+                        r.retry_tile(key, Some(&error), cx);
+                        return;
+                    }
                 };
                 r.tiles.failures.remove(&key);
                 let image = match rendered {
@@ -559,10 +683,14 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TILES, TileKey, Tiles, picture_scale};
+    use super::{
+        MAX_PICTURE_SIDE, MAX_TILES, TILE_RETRY_INITIAL_DELAY, TILE_RETRY_MAX_DELAY, TileKey,
+        TileRetry, Tiles, picture_scale, picture_scale_capped,
+    };
     use gpui::RenderImage;
     use image::{Frame, RgbaImage};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn key(tx: u32) -> TileKey {
         TileKey {
@@ -577,6 +705,54 @@ mod tests {
 
     fn image() -> Arc<RenderImage> {
         Arc::new(RenderImage::new([Frame::new(RgbaImage::new(1, 1))]))
+    }
+
+    #[test]
+    fn worker_wanted_tracks_visibility_without_cancelling_retained_keys() {
+        let mut tiles = Tiles::default();
+        tiles.wanted.extend([key(0), key(1)]);
+        let first = tiles.wanted_for(key(0));
+        let second = tiles.wanted_for(key(1));
+        assert!(first() && second());
+        tiles.wanted.retain(|held| *held == key(1));
+        tiles.publish_wanted();
+        assert!(!first());
+        assert!(second());
+        // Publishing a complete viewport does not briefly clear retained work.
+        tiles.wanted.insert(key(2));
+        tiles.publish_wanted();
+        assert!(second());
+        tiles.clear();
+        assert!(!second());
+    }
+
+    #[test]
+    fn generation_change_and_reader_drop_cancel_worker_requests() {
+        let mut tiles = Tiles::default();
+        tiles.wanted.insert(key(0));
+        let old = tiles.wanted_for(key(0));
+        tiles.drop_other_generations(2);
+        assert!(!old());
+        let next = TileKey {
+            generation: 2,
+            ..key(0)
+        };
+        tiles.wanted.insert(next);
+        let current = tiles.wanted_for(next);
+        assert!(current());
+        drop(tiles);
+        assert!(!current());
+    }
+
+    #[test]
+    fn finished_worker_flags_are_pruned_from_ui_state() {
+        let mut tiles = Tiles::default();
+        tiles.wanted.insert(key(0));
+        let wanted = tiles.wanted_for(key(0));
+        assert_eq!(tiles.live_wanted.len(), 1);
+        drop(wanted);
+        tiles.publish_wanted();
+        assert!(tiles.live_wanted.is_empty());
     }
 
     #[test]
@@ -648,6 +824,78 @@ mod tests {
     }
 
     #[test]
+    fn retry_deadlines_keep_working_after_three_failures_and_cap_the_delay() {
+        let mut now = Instant::now();
+        let mut retry = None;
+        for attempt in 1..=260 {
+            let next = TileRetry::failed(retry, now);
+            let delay = next.remaining(now);
+            assert!(delay >= TILE_RETRY_INITIAL_DELAY && delay <= TILE_RETRY_MAX_DELAY);
+            if attempt == 3 {
+                assert_eq!(delay, Duration::from_millis(600));
+                assert_eq!(
+                    next.remaining(now + delay - Duration::from_millis(1)),
+                    Duration::from_millis(1)
+                );
+            }
+            if attempt >= 7 {
+                assert_eq!(delay, TILE_RETRY_MAX_DELAY);
+            }
+            now += delay;
+            assert!(
+                next.remaining(now).is_zero(),
+                "the tile may be requested again"
+            );
+            retry = Some(next);
+        }
+    }
+
+    #[test]
+    fn cancellations_back_off_without_counting_as_render_errors() {
+        let now = Instant::now();
+        let first = TileRetry::cancelled(None, now);
+        assert_eq!(first.attempts, 0);
+        assert_eq!(first.remaining(now), TILE_RETRY_INITIAL_DELAY);
+        let now = first.retry_at;
+        let second = TileRetry::cancelled(Some(first), now);
+        assert_eq!(second.attempts, 0);
+        assert!(second.remaining(now) > TILE_RETRY_INITIAL_DELAY);
+        let failed = TileRetry::failed(Some(second), second.retry_at);
+        assert_eq!(failed.attempts, 1);
+        let cancelled = TileRetry::cancelled(Some(failed), failed.retry_at);
+        assert_eq!(cancelled.attempts, 1);
+        assert!(!cancelled.remaining(failed.retry_at).is_zero());
+    }
+
+    #[test]
+    fn long_pages_tile_even_below_the_area_budget_and_keep_a_safe_picture() {
+        for (w, h, sf) in [
+            (400.0, 19000.0, 1.0),
+            (19000.0, 400.0, 1.0),
+            (200.0, 9500.0, 2.0),
+        ] {
+            for slow in [false, true] {
+                let sharp = sf;
+                let (scale, deep) = picture_scale_capped(sharp, w, h, sf, slow, 24.0e6);
+                assert!(deep, "{w}x{h} at {sf}x needs tiles despite its small area");
+                assert!(scale > 0.0 && scale < sharp);
+                let fraction = scale / sharp;
+                assert!((w * sf * fraction).ceil() <= MAX_PICTURE_SIDE);
+                assert!((h * sf * fraction).ceil() <= MAX_PICTURE_SIDE);
+            }
+        }
+        assert_eq!(
+            picture_scale(1.0, MAX_PICTURE_SIDE, 8.0, 1.0, false),
+            (1.0, false)
+        );
+        let (scale, deep) = picture_scale(1.0, MAX_PICTURE_SIDE + 1.0, 8.0, 1.0, false);
+        assert!(
+            deep && scale < 1.0,
+            "an edge-only limit must never upscale the stand-in"
+        );
+    }
+
+    #[test]
     fn clearing_lets_every_tile_go_to_the_gpu_release_list() {
         let mut tiles = Tiles::default();
         for i in 0..3 {
@@ -662,8 +910,14 @@ mod tests {
             };
             tiles.insert(key, Arc::new(RenderImage::new([image::Frame::new(buffer)])));
         }
+        tiles.pending.insert(key(0));
+        tiles.wanted.insert(key(0));
+        tiles
+            .failures
+            .insert(key(0), TileRetry::failed(None, Instant::now()));
         tiles.clear();
         assert!(tiles.map.is_empty() && tiles.order.is_empty());
+        assert!(tiles.pending.is_empty() && tiles.wanted.is_empty() && tiles.failures.is_empty());
         assert_eq!(tiles.take_evicted().len(), 3);
         assert!(tiles.take_evicted().is_empty());
     }

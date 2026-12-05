@@ -1592,7 +1592,10 @@ impl Reader {
         };
         self.pan_x = anchor.x_pt * self.px_per_pt(page) - across;
         self.put_spot_at((page, anchor.point_pt), down);
-        if self.zoom_at.is_some_and(|seen| seen.elapsed() < Duration::from_millis(300)) {
+        if self
+            .zoom_at
+            .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300))
+        {
             self.pending_anchor = Some(anchor);
         }
     }
@@ -1684,9 +1687,7 @@ impl Reader {
         let anchor = self
             .pending_anchor
             .filter(|anchor| {
-                burst
-                    && (anchor.across - across).abs() < 1.0
-                    && (anchor.down - down).abs() < 1.0
+                burst && (anchor.across - across).abs() < 1.0 && (anchor.down - down).abs() < 1.0
             })
             .unwrap_or_else(|| {
                 let (page, point_pt) = self.spot_at(down);
@@ -2483,6 +2484,7 @@ impl Reader {
             RenderFor::Thumbnail(wanted) => (wanted, None),
         };
         let trace = self.trace;
+        let requested_generation = self.generation;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -2521,6 +2523,12 @@ impl Reader {
             let (result, took) = result;
             let _ = this.update(cx, |this, cx| {
                 this.pending.remove(&key);
+                // The scale, rotation or colours changed while this drew: the
+                // picture belongs to a generation nothing shows now.
+                if requested_generation != this.generation {
+                    cx.notify();
+                    return;
+                }
                 if let (Ok(Some(_)), Some(false)) = (&result, quick) {
                     // Milliseconds per megapixel, not milliseconds: the same
                     // page at 4x costs sixteen times what it does at 1x, and
@@ -3263,6 +3271,20 @@ impl Render for Reader {
 }
 
 impl Reader {
+    /// Every render of an older generation is now unwanted: tell the engine and
+    /// the tile workers, so drawings nobody will show stop instead of finishing.
+    fn supersede_renders(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.tiles.drop_other_generations(generation);
+        if let Some(doc) = self.doc {
+            let (engine, generation) = (self.engine.clone(), generation);
+            cx.background_spawn(async move { engine.set_generation(doc, generation) })
+                .detach();
+        }
+        self.pending.clear();
+    }
+
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = Style::get(cx).clone();
         self.frame_style = Some(std::rc::Rc::new(st.clone()));
@@ -3275,9 +3297,7 @@ impl Reader {
             self.text_gain = st.text_gain;
             kitab_core::text_contrast::set_text_contrast(st.text_gamma, st.text_gain);
             self.cache.clear();
-            self.generation += 1;
-            let generation = self.generation;
-            self.tiles.drop_other_generations(generation);
+            self.supersede_renders(cx);
             cx.notify();
         }
         // A zoom queued an anchor; the layout from last frame now has the new scroll range.
@@ -3304,7 +3324,7 @@ impl Reader {
         if tint != self.drawn_tint {
             self.drawn_tint = tint;
             self.cache.clear();
-            self.generation += 1;
+            self.supersede_renders(cx);
             cx.notify();
         }
         // Pages painted last frame are on the GPU: one copy is enough, so

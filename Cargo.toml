@@ -16,7 +16,7 @@ kitab-core = { path = "crates/kitab-core" }
 kitab-theme = { path = "crates/kitab-theme" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-gpui = "0.2.2"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "windows-manifest"] }
 # Phase 4 formats: html (MOBI, FB2, TXT and EPUB's engine), epub, xps, cbz, and
 # svg for SVG pictures inside books. Not img: Kitab doesn't open image files.
 # Not system-fonts (font-kit took 23 s per small EPUB): kitab-mupdf's fonts.rs

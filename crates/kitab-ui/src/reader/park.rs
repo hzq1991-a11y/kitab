@@ -175,7 +175,9 @@ impl Reader {
                         continue;
                     }
                     let stand_in = PageKey {
-                        scale_key: scale_key(crate::cache::scale_from_key(key.scale_key) / f as f32),
+                        scale_key: scale_key(
+                            crate::cache::scale_from_key(key.scale_key) / f as f32,
+                        ),
                         ..key
                     };
                     r.cache.remove(&key);

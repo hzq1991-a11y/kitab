@@ -7,7 +7,7 @@
 
 use super::*;
 use gpui::ElementId;
-use kitab_core::notes::{is_note_mark, note_text, text_in};
+use kitab_core::notes::{is_note_mark, text_in};
 use kitab_core::{Link, LinkTarget};
 
 /// Notes longer than this are cut, with Go to note for the rest.
@@ -31,12 +31,13 @@ impl Reader {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(doc), LinkTarget::Page { page: to, y }) = (self.doc, link.target.clone()) else {
+        let (Some(doc), LinkTarget::Page { .. }) = (self.doc, link.target.clone()) else {
             self.follow(&link.target, cx);
             return;
         };
         let engine = self.engine.clone();
         let rect = link.rect;
+        let note_link = link.clone();
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
@@ -45,22 +46,26 @@ impl Reader {
                     if !is_note_mark(&mark) {
                         return None;
                     }
-                    let there = engine.page_chars(doc, to);
-                    let text = note_text(&there, y, Some(&mark), NOTE_MAX);
+                    let text = engine.note_text(doc, ix as u32, &note_link, &mark, NOTE_MAX);
                     (!text.is_empty()).then(|| (mark.trim().to_string(), text))
                 })
                 .await;
-            let _ = this.update(cx, |r, cx| match found {
-                Some((mark, text)) => {
-                    r.note = Some(NotePop {
-                        mark,
-                        text,
-                        at,
-                        target: link.target,
-                    });
-                    cx.notify();
+            let _ = this.update(cx, |r, cx| {
+                if r.doc != Some(doc) {
+                    return;
                 }
-                None => r.follow(&link.target, cx),
+                match found {
+                    Some((mark, text)) => {
+                        r.note = Some(NotePop {
+                            mark,
+                            text,
+                            at,
+                            target: link.target,
+                        });
+                        cx.notify();
+                    }
+                    None => r.follow(&link.target, cx),
+                }
             });
         })
         .detach();

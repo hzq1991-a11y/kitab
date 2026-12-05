@@ -270,10 +270,17 @@ mod tests {
         assert_eq!((before * 64.0).round(), (after * 64.0).round());
         assert_ne!(scale_key(before), scale_key(after));
         let mut cache = PageCache::new(1000);
-        let key = |scale| PageKey { page: 0, scale_key: scale_key(scale), rotation: 0 };
+        let key = |scale| PageKey {
+            page: 0,
+            scale_key: scale_key(scale),
+            rotation: 0,
+        };
         cache.insert(key(before), img(), 4);
         assert!(cache.get(&key(after)).is_none());
-        assert!(cache.any_for_page(0, 0).is_some(), "keep the preview while rerendering");
+        assert!(
+            cache.any_for_page(0, 0).is_some(),
+            "keep the preview while rerendering"
+        );
     }
 
     #[test]

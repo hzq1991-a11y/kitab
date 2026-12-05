@@ -171,7 +171,10 @@ mod tests {
         // it. The difference is pad * (after/before - 1) = 5.5 px here, and on a
         // big page (pad 58, 0.1 → 6.4 ×) it was hundreds of pixels.
         let old = 950.0 * 3.0 - 400.0;
-        assert!((old - offset - 5.5).abs() < 0.01, "old error {old} vs {offset}");
+        assert!(
+            (old - offset - 5.5).abs() < 0.01,
+            "old error {old} vs {offset}"
+        );
     }
 
     #[test]

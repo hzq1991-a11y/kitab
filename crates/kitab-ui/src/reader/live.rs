@@ -182,6 +182,9 @@ impl Reader {
             return false;
         }
         self.save_now(cx);
+        self.close_note(cx);
+        self.close_floating(cx);
+        self.hover_link = None;
         if let Some(doc) = self.doc.take() {
             let engine = self.engine.clone();
             cx.background_spawn(async move { engine.close(doc) })

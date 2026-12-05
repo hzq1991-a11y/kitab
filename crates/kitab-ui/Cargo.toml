@@ -38,5 +38,9 @@ raw-window-handle = "0.6"
 smol = "2"
 resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+# Retain GPUI's original Linux backends without compiling Blade on Windows.
+gpui = { workspace = true, features = ["wayland", "x11"] }
+
 [lints]
 workspace = true

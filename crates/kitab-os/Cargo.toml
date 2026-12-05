@@ -14,11 +14,8 @@ publish = false
 input = []
 
 [dependencies]
-# Reads GitHub's latest-release answer (update.rs); already in the app.
+# Wikipedia lookups (wiki.rs) parse JSON; already in the app through gpui.
 serde_json = { workspace = true }
-# Checks a downloaded update against the release's SHA256SUMS.txt
-# (install.rs); already in the app through gpui and kitab-sign.
-sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # The same windows crate gpui 0.2.2 uses (no second copy in the binary).

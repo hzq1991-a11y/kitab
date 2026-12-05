@@ -125,6 +125,37 @@ def edit(rel: str, pairs: list[tuple[str, str]]) -> None:
     p.write_text(s, encoding="utf8")
 
 
+def image_features_patch() -> None:
+    """Keep image 0.25.10's defaults except the unused AVIF encoder.
+
+    AVIF decoding is a separate `avif-native` feature, which was never enabled.
+    Explicitly retain every other default format and Rayon: Markdown images and
+    clipboard formats must not silently lose decoder support during slimming.
+    """
+    edit("Cargo.toml", [(
+        '[dependencies.image]\nversion = "0.25.1"\n',
+        '[dependencies.image]\nversion = "0.25.1"\n'
+        'default-features = false\n'
+        'features = [\n'
+        '    "rayon",\n'
+        '    "bmp",\n'
+        '    "dds",\n'
+        '    "exr",\n'
+        '    "ff",\n'
+        '    "gif",\n'
+        '    "hdr",\n'
+        '    "ico",\n'
+        '    "jpeg",\n'
+        '    "png",\n'
+        '    "pnm",\n'
+        '    "qoi",\n'
+        '    "tga",\n'
+        '    "tiff",\n'
+        '    "webp",\n'
+        ']\n',
+    )])
+
+
 def shared_texture_patch() -> None:
     """18. Textures: an image whose pixels are a Direct3D 12 texture shared by
     NT handle (decisions D17), sampled where the GPU wrote it.
@@ -1197,6 +1228,7 @@ def main() -> None:
     if DEST.exists():
         shutil.rmtree(DEST)
     shutil.copytree(src, DEST, ignore=shutil.ignore_patterns("examples", "docs", "tests", ".cargo-ok"))
+    image_features_patch()
 
     # 1. Fonts: the start-up system font collection skips the per-file update check.
     edit("src/platform/windows/direct_write.rs", [(

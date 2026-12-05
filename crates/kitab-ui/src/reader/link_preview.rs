@@ -204,13 +204,13 @@ impl Reader {
         };
         let tint = self.page_tint(cx);
         let engine = self.engine.clone();
+        let link = link.clone();
         let pad = (6.0 * window_scale) as u32;
         cx.spawn(async move |this, cx| {
             let drawn = cx
                 .background_spawn(async move {
                     if citation {
-                        let chars = engine.page_chars(doc, page);
-                        let text = kitab_core::notes::note_text(&chars, y, Some(&mark), TEXT_MAX);
+                        let text = engine.note_text(doc, from as u32, &link, &mark, TEXT_MAX);
                         if !text.trim().is_empty() {
                             return Some(Drawn::Text(text));
                         }
@@ -233,6 +233,9 @@ impl Reader {
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                if r.doc != Some(doc) {
+                    return;
+                }
                 if let Some(p) = r.link_preview.as_mut().filter(|p| p.serial == serial) {
                     p.failed = drawn.is_none();
                     match drawn {

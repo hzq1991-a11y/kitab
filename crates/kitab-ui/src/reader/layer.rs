@@ -70,6 +70,15 @@ pub(super) fn safe_uri(uri: &str) -> bool {
         .any(|s| lower.starts_with(s))
 }
 
+/// A destination's vertical position belongs to the row containing its sheet.
+/// The second page of a spread has no list-item height of its own.
+fn link_offset(lead: usize, top_pad: f32, view_y: f32) -> ListOffset {
+    ListOffset {
+        item_ix: lead,
+        offset_in_item: px((top_pad + view_y - 12.0).max(0.0)),
+    }
+}
+
 impl Reader {
     /// Fetch page `ix`'s links once (after its bitmap is in).
     pub(super) fn ensure_links(&mut self, ix: u32, cx: &mut Context<Self>) {
@@ -83,6 +92,9 @@ impl Reader {
                 .background_spawn(async move { engine.links(doc, ix) })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                if r.doc != Some(doc) {
+                    return;
+                }
                 r.layers.links_pending.remove(&ix);
                 r.layers.link_info.get_mut().remove(&ix);
                 r.layers.links.insert(ix, Rc::new(links));
@@ -105,6 +117,9 @@ impl Reader {
                 .background_spawn(async move { engine.page_chars(doc, ix) })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                if r.doc != Some(doc) {
+                    return;
+                }
                 r.layers.chars_pending.remove(&ix);
                 r.layers.chars.insert(ix, Rc::new(chars));
                 r.layers.trim(r.current_page() as u32);
@@ -134,10 +149,9 @@ impl Reader {
                         h: 0.0,
                     };
                     let view = rect_to_view(at, size, self.rotation, ppt);
-                    self.list.scroll_to(ListOffset {
-                        item_ix: page,
-                        offset_in_item: px((self.sheet_top_pad(page) + view.y - 12.0).max(0.0)),
-                    });
+                    let lead = self.row_lead(page);
+                    self.list
+                        .scroll_to(link_offset(lead, self.sheet_top_pad(lead), view.y));
                 }
             }
             LinkTarget::Uri(uri) if safe_uri(uri) => cx.open_url(uri),
@@ -298,7 +312,41 @@ pub(super) fn peek_held(m: &Modifiers) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_uri;
+    use super::{link_offset, safe_uri};
+    use gpui::px;
+
+    #[test]
+    fn destinations_on_spread_partners_use_the_leading_item() {
+        // Two pages 1–2 share item 0, including its larger top inset.
+        let first_spread = link_offset(0, 58.0, 240.0);
+        assert_eq!(first_spread.item_ix, 0);
+        assert_eq!(first_spread.offset_in_item, px(286.0));
+
+        // Two pages 3–4 share item 2; Book pages 2–3 share item 1.
+        for lead in [2, 1] {
+            let spread = link_offset(lead, 11.0, 240.0);
+            assert_eq!(spread.item_ix, lead);
+            assert_eq!(spread.offset_in_item, px(239.0));
+        }
+    }
+
+    #[test]
+    fn link_offsets_use_view_pixels_and_keep_the_destination_margin() {
+        // A destination 300 pt down a page drawn at 2 px/pt should land
+        // 12 px below the viewport top, after accounting for the row pad.
+        let destination = link_offset(4, 11.0, 600.0);
+        assert_eq!(destination.item_ix, 4);
+        assert_eq!(destination.offset_in_item, px(599.0));
+        assert_eq!(px(11.0 + 600.0) - destination.offset_in_item, px(12.0));
+    }
+
+    #[test]
+    fn link_offsets_near_the_top_do_not_scroll_before_the_row() {
+        for view_y in [0.0, 0.5, -20.0] {
+            assert_eq!(link_offset(2, 11.0, view_y).offset_in_item, px(0.0));
+        }
+        assert_eq!(link_offset(2, 11.0, 2.0).offset_in_item, px(1.0));
+    }
 
     #[test]
     fn only_web_and_mail_links_open() {

@@ -8,15 +8,17 @@ Run after generating vendor/gpui-0.2.2:
 
 The reference scripts are read-only inputs. The test independently generates the
 upstream vendor into a fresh temporary directory, replays the original six local
-patches there, and compares every file with the merged script's existing output.
-It also checks that the upstream Python AST and local patch definitions survived
-the merge unchanged, and that the six calls follow their dependency order.
+patches and the image feature patch there, and compares every file with the
+merged script's existing output. It also checks that the upstream Python AST
+and six original patch definitions survived unchanged, their dependency order,
+and that image keeps every default decoder and Rayon while removing AVIF encoding.
 """
 import argparse
 import ast
 import importlib.util
 import pathlib
 import tempfile
+import tomllib
 from unittest.mock import patch
 
 
@@ -28,6 +30,8 @@ LOCAL_PATCHES = (
     "atlas_usage_patch",
     "atlas_frame_patch",
 )
+MANIFEST_PATCH = "image_features_patch"
+ALLOWED_PATCHES = (*LOCAL_PATCHES, MANIFEST_PATCH)
 SCRIPT = pathlib.Path(__file__).with_name("patch_gpui.py")
 
 
@@ -49,8 +53,39 @@ def is_patch_call(statement: ast.stmt) -> bool:
         isinstance(statement, ast.Expr)
         and isinstance(statement.value, ast.Call)
         and isinstance(statement.value.func, ast.Name)
-        and statement.value.func.id in LOCAL_PATCHES
+        and statement.value.func.id in ALLOWED_PATCHES
     )
+
+
+def check_image_patch(module, registry: pathlib.Path) -> None:
+    source = (registry / "Cargo.toml").read_text(encoding="utf-8")
+    original = tomllib.loads(source)
+    calls = []
+    with patch.object(module, "edit", side_effect=lambda rel, pairs: calls.append((rel, pairs))):
+        module.image_features_patch()
+    assert len(calls) == 1 and calls[0][0] == "Cargo.toml", "image patch touched another file"
+    assert len(calls[0][1]) == 1, "image patch must replace exactly one dependency block"
+    old, new = calls[0][1][0]
+    assert source.count(old) == 1, "image patch requires one unique upstream manifest anchor"
+    result = tomllib.loads(source.replace(old, new, 1))
+    image = result["dependencies"]["image"]
+    formats = {
+        "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg",
+        "png", "pnm", "qoi", "tga", "tiff", "webp", "rayon",
+    }
+    definition = tomllib.loads(
+        (registry.parent / "image-0.25.10" / "Cargo.toml").read_text(encoding="utf-8")
+    )["features"]
+    assert set(definition["default"]) == {"rayon", "default-formats"}
+    assert set(definition["default-formats"]) - {"avif"} | {"rayon"} == formats
+    assert image["default-features"] is False
+    assert set(image["features"]) == formats and len(image["features"]) == len(formats)
+    # Preserve the version and every other dependency/manifest field exactly.
+    result["dependencies"]["image"] = {
+        key: value for key, value in image.items() if key not in {"features", "default-features"}
+    }
+    assert result == original, "image patch changes unrelated manifest data"
+    print("PASS image manifest: all 14 non-AVIF formats + Rayon; other TOML unchanged")
 
 
 def check_source_merge(upstream: pathlib.Path, local: pathlib.Path) -> None:
@@ -79,17 +114,30 @@ def check_source_merge(upstream: pathlib.Path, local: pathlib.Path) -> None:
     assert tuple(calls[start : start + len(LOCAL_PATCHES)]) == LOCAL_PATCHES, (
         "local patch dependency order changed"
     )
-    assert all(calls.count(name) == 1 for name in LOCAL_PATCHES), (
+    assert all(calls.count(name) == 1 for name in ALLOWED_PATCHES), (
         "local patch must run exactly once"
+    )
+    copy_index = next(
+        index for index, node in enumerate(main.body)
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "shutil"
+        and node.value.func.attr == "copytree"
+    )
+    image_call = main.body[copy_index + 1]
+    assert is_patch_call(image_call) and image_call.value.func.id == MANIFEST_PATCH, (
+        "image manifest patch must run immediately after copying the fresh upstream vendor"
     )
     main.body = [node for node in main.body if not is_patch_call(node)]
     merged_tree.body = [
         node
         for node in merged_tree.body
-        if not (isinstance(node, ast.FunctionDef) and node.name in LOCAL_PATCHES)
+        if not (isinstance(node, ast.FunctionDef) and node.name in ALLOWED_PATCHES)
     ]
     assert ast.dump(merged_tree) == ast.dump(upstream_tree), (
-        "merged script differs from upstream beyond the six local patches"
+        "merged script differs from upstream beyond the six local patches and image manifest patch"
     )
     upstream_functions = sum(isinstance(node, ast.FunctionDef) for node in upstream_tree.body)
     print(f"PASS source merge: {upstream_functions} upstream functions, 6 local patches, ordered once")
@@ -106,6 +154,7 @@ def check_generated(upstream_path: pathlib.Path, local_path: pathlib.Path, vendo
         side_effect=AssertionError("gpui-0.2.2 must exist in the local Cargo registry"),
     ):
         registry = merged.registry_copy()
+    check_image_patch(merged, registry)
     # Nothing in the reference generation may download or touch either input's
     # vendor. The X11 dependency was already generated by the real command; its
     # generator is included in the complete upstream AST comparison above.
@@ -134,6 +183,7 @@ def check_generated(upstream_path: pathlib.Path, local_path: pathlib.Path, vendo
             upstream.main()
             for name in LOCAL_PATCHES:
                 getattr(local, name)()
+            local.image_features_patch()
 
         expected_files = {
             path.relative_to(expected): path for path in expected.rglob("*") if path.is_file()
@@ -150,6 +200,14 @@ def check_generated(upstream_path: pathlib.Path, local_path: pathlib.Path, vendo
             for rel, path in expected_files.items()
             if path.read_bytes() != actual_files[rel].read_bytes()
         ]
+        if changed:
+            import difflib
+            for rel in changed:
+                exp = expected_files[pathlib.Path(rel)].read_text(encoding="utf-8")
+                act = actual_files[pathlib.Path(rel)].read_text(encoding="utf-8")
+                print("".join(list(difflib.unified_diff(
+                    exp.splitlines(True), act.splitlines(True), "expected", "vendor", n=6
+                ))[:60]))
         assert not changed, f"generated vendor differs from upstream + original local patches: {changed}"
         print(f"PASS generated vendor: {len(expected_files)} identical files; {anchors} unique patch anchors")
 

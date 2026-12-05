@@ -3313,7 +3313,6 @@ dependencies = [
  "qoi",
  "ravif",
  "rayon",
- "rgb",
  "tiff",
  "zune-core 0.5.3",
  "zune-jpeg 0.5.15",
@@ -3586,7 +3585,6 @@ version = "1.10.0"
 dependencies = [
  "libc",
  "serde_json",
- "sha2 0.10.9",
  "windows 0.61.3",
 ]
 

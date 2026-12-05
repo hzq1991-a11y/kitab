@@ -94,7 +94,9 @@ use std::path::{Path, PathBuf};
 /// An open document inside the engine.
 pub type DocHandle = u64;
 
-/// Asked on the render worker whether a queued page is still worth drawing.
+/// Asked on render workers whether a request is still worth drawing. Implementations may
+/// check it repeatedly, including under renderer locks and on parallel chunk workers.
+/// The callback must be quick, thread-safe, and must not re-enter the rendering engine.
 pub type Wanted = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub trait DocEngine: Send + Sync + 'static {
@@ -113,7 +115,8 @@ pub trait DocEngine: Send + Sync + 'static {
     /// `Ok(None)` when the request's generation is stale.
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String>;
     /// [`DocEngine::render`], skipped (`Ok(None)`) if `wanted` returns false
-    /// when the job starts: the page left the screen while it waited.
+    /// when the job starts: the page left the screen while it waited. Backends may
+    /// also stop cooperatively at safe checkpoints and return `Ok(None)`.
     fn render_when(
         &self,
         doc: DocHandle,
@@ -173,6 +176,15 @@ pub trait DocEngine: Send + Sync + 'static {
     ) -> Vec<FindHit>;
     /// A page's characters with their boxes, for text selection.
     fn page_chars(&self, doc: DocHandle, page: u32) -> Vec<TextChar>;
+    /// A linked note's text, or empty when the link should follow its destination.
+    /// `from` is the source page, so a backend can inspect the original link annotation.
+    fn note_text(&self, doc: DocHandle, _from: u32, link: &Link, mark: &str, max: usize) -> String {
+        let kitab_core::LinkTarget::Page { page, y } = &link.target else {
+            return String::new();
+        };
+        let chars = self.page_chars(doc, *page);
+        kitab_core::notes::note_text(&chars, *y, Some(mark), max)
+    }
     /// A page's text in reading order, lines separated by newlines.
     fn page_text(&self, doc: DocHandle, page: u32) -> Option<String>;
     /// Write `pages` (0-based) of the PDF at `src` to a new PDF at `out`.
