@@ -363,6 +363,7 @@ pub struct Reader {
     /// (Settings › Reading › Text contrast, D31); a change drops them.
     text_gamma: f32,
     text_gain: f32,
+    image_render: kitab_core::ImageRenderSettings,
     dock: dock::DockState,
     /// Room kept free above the first page (sidebar tabs: the window buttons).
     top_inset: f32,
@@ -579,6 +580,7 @@ impl Reader {
             r.page_edit = None;
             cx.notify();
         });
+        engine.set_image_render_settings(Style::get(cx).image_render);
         let mut this = Self {
             path,
             engine,
@@ -651,6 +653,7 @@ impl Reader {
             md_base: f32::from(Style::get(cx).md_text) / 100.0,
             text_gamma: Style::get(cx).text_gamma,
             text_gain: Style::get(cx).text_gain,
+            image_render: Style::get(cx).image_render,
             dock: dock::DockState::default(),
             top_inset: 0.0,
             md: None,
@@ -3288,6 +3291,16 @@ impl Reader {
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = Style::get(cx).clone();
         self.frame_style = Some(std::rc::Rc::new(st.clone()));
+        if st.image_render != self.image_render {
+            self.image_render = st.image_render;
+            self.engine.set_image_render_settings(st.image_render);
+            // Link previews have their own image and bypass page generations.
+            // Closing also makes an in-flight preview's completion irrelevant.
+            self.close_link_preview(cx);
+            self.cache.clear();
+            self.supersede_renders(cx);
+            cx.notify();
+        }
         // Settings › Reading › Text contrast changed: every page drawn with the old curve is
         // stale, and the cache is keyed by page and scale only, so drop them all (D31).
         if (st.text_gamma - self.text_gamma).abs() > 1.0e-3

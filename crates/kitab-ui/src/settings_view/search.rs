@@ -48,6 +48,16 @@ const INDEX: &[(Section, &str, &str)] = &[
     (Section::Appearance, "Tabs", "tab bar"),
     (
         Section::Appearance,
+        "Maximum tab width",
+        "tab size top width 标签 宽度",
+    ),
+    (
+        Section::Reading,
+        "PDF image rendering",
+        "scan scanned jpeg jpg bitmap resolution quality scaling bilinear nearest antialias 抗锯齿 扫描 图像 分辨率 缩放",
+    ),
+    (
+        Section::Appearance,
         "The + button",
         "new tab plus open file home",
     ),

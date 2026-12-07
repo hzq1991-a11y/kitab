@@ -37,6 +37,7 @@ pub struct Style {
     /// of ink (1.0 = as drawn) and how much it widens it (1.0 = as drawn).
     pub text_gamma: f32,
     pub text_gain: f32,
+    pub image_render: kitab_core::ImageRenderSettings,
     pub book_style: kitab_core::BookStyle,
     /// Drawing and markup tools are on.
     pub markup: bool,
@@ -62,6 +63,8 @@ pub struct Style {
     pub tab_count: bool,
     /// Arrows either side of the overflowing tab strip.
     pub tab_arrows: bool,
+    /// Maximum width of an unpinned top tab, in logical pixels.
+    pub tab_width: f32,
     pub menu_bar: bool,
     pub read_aloud: crate::settings::ReadAloud,
     /// Home's layout (Settings › Home).
@@ -211,6 +214,7 @@ impl Style {
             book_text: s.book_text,
             text_gamma: s.text_gamma,
             text_gain: s.text_gain,
+            image_render: s.image_render,
             book_style: s.book_style,
             markup: s.markup,
             file_info: s.file_info,
@@ -226,6 +230,7 @@ impl Style {
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
             tab_arrows: s.tab_arrows,
+            tab_width: crate::settings::clamp_tab_width(s.tab_width),
             menu_bar: s.menu_bar,
             read_aloud: s.read_aloud.clone(),
             home_layout: s.home_layout,
@@ -330,6 +335,7 @@ impl Style {
             book_text: self.book_text,
             text_gamma: self.text_gamma,
             text_gain: self.text_gain,
+            image_render: self.image_render,
             book_style: self.book_style,
             markup: self.markup,
             file_info: self.file_info,
@@ -345,6 +351,7 @@ impl Style {
             scroll_60hz: self.scroll_60hz,
             tab_count: self.tab_count,
             tab_arrows: self.tab_arrows,
+            tab_width: crate::settings::clamp_tab_width(self.tab_width),
             menu_bar: self.menu_bar,
             read_aloud: self.read_aloud.clone(),
             home_layout: self.home_layout,
@@ -528,6 +535,25 @@ mod tests {
 
     fn style() -> Style {
         Style::new(kitab_theme::builtin("dark").expect("a built-in theme"))
+    }
+
+    #[test]
+    fn top_tab_width_survives_style_and_is_kept_in_range() {
+        use crate::settings::{Settings, TAB_WIDTH_DEFAULT, TAB_WIDTH_MAX, TAB_WIDTH_MIN};
+        for (width, expected) in [
+            (280.0, 280.0),
+            (0.0, TAB_WIDTH_MIN),
+            (9000.0, TAB_WIDTH_MAX),
+            (f32::NAN, TAB_WIDTH_DEFAULT),
+        ] {
+            let settings = Settings { tab_width: width, ..Settings::default() };
+            let theme = kitab_theme::builtin("dark").expect("a built-in theme");
+            let mut st = Style::from_settings(theme, &settings);
+            assert_eq!(st.tab_width, expected);
+            assert_eq!(st.settings().tab_width, expected);
+            st.tab_width = width;
+            assert_eq!(st.settings().tab_width, expected);
+        }
     }
 
     #[test]

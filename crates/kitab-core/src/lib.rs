@@ -8,6 +8,8 @@
 
 pub mod archive;
 mod form;
+mod image_render;
+pub use image_render::{ImageDecodeQuality, ImageRenderSettings, ImageScaling};
 mod legible;
 mod markup;
 mod model;

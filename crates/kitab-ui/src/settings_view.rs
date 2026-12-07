@@ -633,6 +633,26 @@ fn appearance(
                     .into_any_element(),
                 st,
             )).child(well_row(
+                "Maximum tab width",
+                "Top tabs shrink when space is limited. At 80 px a tab drops the file icon and marks the open one by colouring its name. Pinned tabs keep their compact width.",
+                div()
+                    .id("tab-width")
+                    .child(segmented(
+                        crate::settings::TAB_WIDTHS
+                            .into_iter()
+                            .map(|v| {
+                                (
+                                    SharedString::from(format!("{v:.0} px")),
+                                    st.tab_width == v,
+                                    change(ws, move |s: &mut Style| s.tab_width = v),
+                                )
+                            })
+                            .collect(),
+                        st,
+                    ))
+                    .into_any_element(),
+                st,
+            )).child(well_row(
                 "Show arrows when tabs don\u{2019}t fit",
                 "Arrows either side of the tabs that page the hidden ones into view.",
                 switch(
@@ -927,6 +947,43 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
                             st,
                         )
                     },
+                    st,
+                )),
+            st,
+        ))
+        .child(group(
+            "PDF image rendering",
+            Some("For scanned PDFs and embedded pictures drawn by the native PDF renderer. Changes redraw open documents. Original resolution can use substantially more memory; pages handled by the compatibility renderer retain its defaults."),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(well_row(
+                    "Decode resolution",
+                    "Automatic follows zoom. High keeps twice that resolution. Original decodes the source pixels without preview downsampling.",
+                    segmented_named(
+                        "image-decode-quality",
+                        kitab_core::ImageDecodeQuality::ALL.into_iter().map(|value| (
+                            SharedString::from(crate::i18n::tr(value.label())),
+                            st.image_render.decode == value,
+                            change(ws, move |s: &mut Style| s.image_render.decode = value),
+                        )).collect(),
+                        st,
+                    ),
+                    st,
+                ))
+                .child(well_row(
+                    "Image scaling",
+                    "Area averages the source pixels each page pixel covers, so a reduced scan stays smooth instead of showing jagged edges or moiré — rotated scans included. It costs extra processing time. Smooth uses bilinear sampling and Nearest keeps pixel edges crisp; enlarging with Area uses Smooth.",
+                    segmented_named(
+                        "image-scaling",
+                        kitab_core::ImageScaling::ALL.into_iter().map(|value| (
+                            SharedString::from(crate::i18n::tr(value.label())),
+                            st.image_render.scaling == value,
+                            change(ws, move |s: &mut Style| s.image_render.scaling = value),
+                        )).collect(),
+                        st,
+                    ),
                     st,
                 )),
             st,

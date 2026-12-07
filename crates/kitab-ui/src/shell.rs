@@ -1548,7 +1548,8 @@ impl Workspace {
         };
         let fixed = base + arrows_w + self.title_actions_width(st, squeezed, cx);
         let room = (win_w - fixed - pinned_w).max(0.0);
-        let crowded = n * 224.0 > room;
+        let tab_max = crate::settings::clamp_tab_width(st.tab_width);
+        let crowded = tab_crowded(n, room, tab_max);
         // Crowded: a whole number of tabs fills the strip as the layout made
         // it last frame, so the strip never ends on half a tab (whose empty
         // end looked like a gap after Home). Scrolling to the active tab then
@@ -1562,12 +1563,7 @@ impl Workspace {
         let stale = self.tabs.len() != self.tab_n;
         self.tab_n = self.tabs.len();
         let strip_w = if stale && crowded { room } else { measured };
-        let tab_w = if crowded && strip_w > 0.0 {
-            let k = ((strip_w + 4.0) / 124.0).floor().max(1.0);
-            ((strip_w + 4.0) / k - 4.0).max(120.0)
-        } else {
-            ((room - 4.0 * n) / n).clamp(120.0, 220.0)
-        };
+        let tab_w = tab_width_of(n, room, strip_w, tab_max);
         // The strip's arrows or the wheel: on towards where they're taking it.
         self.tab_glide_step(window);
         let resized = (tab_w - self.tab_w).abs() > 0.5;
@@ -1729,6 +1725,10 @@ impl Workspace {
                     .iter()
                     .any(|(id, at)| *id == tab.entity_id() && at.elapsed() < TAB_FRESH);
             let tab_id = tab.entity_id().as_u64();
+            // The narrowest tabs have no room for an icon: their names carry the
+            // open-document colour instead (Settings › Appearance › Maximum tab
+            // width, 80 px).
+            let compact = tab_max < COMPACT_TAB_W;
             let tab_el = crate::kbd::stop(div().id(("tab", ix)), st)
                 .group("tab")
                 .relative()
@@ -1746,14 +1746,15 @@ impl Workspace {
                 .items_center()
                 .gap(px(8.0))
                 .h(st.px(|m| m.control_height))
-                .pl(px(10.0))
+                .pl(px(if compact { 8.0 } else { 10.0 }))
                 .pr(px(6.0))
                 .flex_none()
                 // Crowded: every tab gets an equal share, at least 120 px,
-                // exactly (they tile the strip); otherwise up to 220 px.
+                // exactly (they tile the strip); otherwise as wide as its
+                // title asks, up to the chosen maximum.
                 .when(is_pin, |d| d.w(px(PIN_TAB_W)))
                 .when(!is_pin && crowded, |d| d.w(px(tab_w)))
-                .when(!is_pin && !crowded, |d| d.max_w(px(220.0)))
+                .when(!is_pin && !crowded, |d| d.max_w(px(tab_max)))
                 .rounded(st.px(|m| m.control_radius))
                 .text_size(st.px(|m| m.ui_text))
                 .text_color(if on {
@@ -1789,15 +1790,38 @@ impl Workspace {
                         )
                     },
                 )
-                .child(svg().path(icon(tab_icon)).size(px(14.0)).text_color(if on {
-                    st.c(|c| c.accent)
-                } else {
-                    st.c(|c| c.faint)
+                .children((!compact).then(|| {
+                    svg().path(icon(tab_icon)).size(px(14.0)).text_color(if on {
+                        st.c(|c| c.accent)
+                    } else {
+                        st.c(|c| c.faint)
+                    })
                 }))
-                .child(div().flex_1().min_w_0().truncate().child(title))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        // Compact: the name itself says which document is open,
+                        // in the colour the icon used to take.
+                        .when(compact && on, |d| d.text_color(st.c(|c| c.accent)))
+                        .child(title),
+                )
+                .children((compact && dirty).then(|| {
+                    div()
+                        .absolute()
+                        .right(px(3.0))
+                        .top(px(5.0))
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(st.c(|c| c.text).opacity(0.75))
+                }))
                 .child(
                     div()
                         .id(("close", ix))
+                        // Compact tabs have no room for it: middle click, Ctrl+W
+                        // and the tab menu still close them.
+                        .when(compact, |d| d.hidden())
                         // A 22 px target, the icon as before.
                         .size(px(22.0))
                         .flex()
@@ -1851,7 +1875,7 @@ impl Workspace {
                 tab_el.when(animate, |d| d.overflow_hidden()),
                 ElementId::NamedInteger("tab-in".into(), tab_id),
                 animate,
-                if crowded { tab_w } else { 220.0 },
+                if crowded { tab_w } else { tab_max },
                 motion::BASE,
             ));
         }
@@ -7283,6 +7307,125 @@ mod tab_icon_tests {
 const MAX_PINNED: usize = 3;
 /// A pinned tab's width: its icon and the start of its title.
 const PIN_TAB_W: f32 = 120.0;
+/// Below this maximum width there is no room for a file icon: the tab shows its
+/// name alone, and the open document is marked by the colour of that name
+/// rather than by the icon.
+const COMPACT_TAB_W: f32 = 120.0;
+
+/// Whether the strip holds more tabs than fit at the chosen maximum width.
+fn tab_crowded(n: f32, room: f32, tab_max: f32) -> bool {
+    n * (tab_max + 4.0) > room
+}
+
+/// One unpinned tab's width: a whole number of them fills the strip when
+/// crowded, otherwise the room shared out. Never below 120 (the strip scrolls
+/// instead) and never above `tab_max`, the width chosen in Settings ›
+/// Appearance — the ceiling has to be the same one `tab_crowded` assumes, or a
+/// narrower choice can leave tabs wider than before.
+fn tab_width_of(n: f32, room: f32, strip_w: f32, tab_max: f32) -> f32 {
+    // The crowded minimum stays 120 px, except at the narrowest preset: there
+    // the chosen maximum is the floor as well, so 80 px really means 80.
+    let floor = tab_max.min(120.0);
+    if strip_w > 0.0 && tab_crowded(n, room, tab_max) {
+        // Fit a whole number of tabs without exceeding the chosen width, and
+        // never plan for more tabs than the strip holds (one tab in a narrow
+        // window used to get half the room).
+        let k_min = ((strip_w + 4.0) / (tab_max + 4.0)).ceil().max(1.0);
+        let k = ((strip_w + 4.0) / (floor + 4.0)).floor().max(k_min).min(n);
+        ((strip_w + 4.0) / k - 4.0).clamp(floor, tab_max)
+    } else {
+        ((room - 4.0 * n) / n).clamp(floor, tab_max)
+    }
+}
+
+#[cfg(test)]
+mod tab_width_tests {
+    use super::{tab_crowded, tab_width_of};
+
+    /// Regression: choosing 120 px used to leave long tabs at the old 220 px
+    /// ceiling — the crowded test believed 120 while the drawing code still
+    /// capped at 220 — so narrowing the setting widened the tabs.
+    #[test]
+    fn the_chosen_maximum_is_the_ceiling_with_long_titles() {
+        // Five long titles in a 900 px strip: crowded at the original 220.
+        assert!(tab_crowded(5.0, 900.0, 220.0));
+        assert!((tab_width_of(5.0, 900.0, 900.0, 220.0) - 176.8).abs() < 0.05);
+        // The same strip with 120 chosen is not crowded, and 120 is the cap.
+        assert!(!tab_crowded(5.0, 900.0, 120.0));
+        assert_eq!(tab_width_of(5.0, 900.0, 900.0, 120.0), 120.0);
+        // A wide window never exceeds the chosen maximum, whichever it is.
+        for max in [120.0, 160.0, 220.0, 280.0, 360.0] {
+            assert_eq!(tab_width_of(2.0, 4000.0, 4000.0, max), max);
+        }
+    }
+
+    #[test]
+    fn a_crowded_strip_fits_whole_tabs_within_the_maximum() {
+        for max in [120.0, 160.0, 220.0, 280.0, 360.0] {
+            for n in 2..12 {
+                let n = n as f32;
+                let room = 900.0;
+                if !tab_crowded(n, room, max) {
+                    continue;
+                }
+                let w = tab_width_of(n, room, room, max);
+                assert!(w <= max + 0.01, "n={n} max={max} w={w}");
+                assert!(w >= 120.0, "n={n} max={max} w={w}");
+                if w > 120.0 {
+                    // A whole number of tabs fills the strip.
+                    let k = ((room + 4.0) / (w + 4.0)).round();
+                    let tiled = (room + 4.0) / k - 4.0;
+                    assert!((tiled - w).abs() < 0.5, "n={n} max={max} w={w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrower_maximum_never_yields_a_wider_tab() {
+        for n in 1..10 {
+            let n = n as f32;
+            for room in [300.0f32, 500.0, 900.0, 1600.0] {
+                let mut previous = f32::INFINITY;
+                for max in [360.0f32, 280.0, 220.0, 160.0, 120.0, 80.0] {
+                    let w = tab_width_of(n, room, room, max);
+                    assert!(
+                        w <= previous + 0.01,
+                        "n={n} room={room} max={max}: {w} beat {previous}"
+                    );
+                    previous = w;
+                }
+            }
+        }
+    }
+
+    /// One tab in a window narrower than the chosen maximum takes the room it
+    /// has, instead of being packed as if two tabs shared the strip.
+    #[test]
+    fn one_tab_takes_the_room_it_has() {
+        assert_eq!(tab_width_of(1.0, 300.0, 300.0, 360.0), 300.0);
+        assert_eq!(tab_width_of(1.0, 300.0, 300.0, 280.0), 280.0);
+        assert_eq!(tab_width_of(1.0, 300.0, 300.0, 120.0), 120.0);
+        assert_eq!(tab_width_of(1.0, 900.0, 900.0, 360.0), 360.0);
+    }
+
+    /// The narrowest preset is 80 px and, with room to spare, every tab is
+    /// exactly that wide — the crowded 120 px floor does not leak into it.
+    #[test]
+    fn the_narrowest_preset_is_eighty() {
+        for n in 1..6 {
+            let n = n as f32;
+            let room = 900.0;
+            assert!(!tab_crowded(n, room, 80.0), "n={n}");
+            assert_eq!(tab_width_of(n, room, room, 80.0), 80.0, "n={n}");
+        }
+        // Crowded or not, 80 is both the floor and the ceiling.
+        for n in 6..16 {
+            let n = n as f32;
+            assert_eq!(tab_width_of(n, 400.0, 400.0, 80.0), 80.0, "n={n}");
+        }
+    }
+}
 
 /// Where the tab at `a` is after the tab at `from` moved to `to`.
 fn moved_index(a: usize, from: usize, to: usize) -> usize {

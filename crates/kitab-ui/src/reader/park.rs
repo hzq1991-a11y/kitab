@@ -165,8 +165,9 @@ impl Reader {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.shrinking = false;
-                // Shown again meanwhile: the sharp pages are worth keeping.
-                if !r.parked {
+                // Shown again, or redrawn with new settings while this ran:
+                // the old copy must not replace a newer page at the same key.
+                if !r.parked || r.generation != generation {
                     return;
                 }
                 for (key, image, bytes, f) in small {

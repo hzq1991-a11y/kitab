@@ -100,6 +100,8 @@ pub type DocHandle = u64;
 pub type Wanted = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub trait DocEngine: Send + Sync + 'static {
+    /// Update embedded PDF image display choices. Engines without this facility keep their defaults.
+    fn set_image_render_settings(&self, _settings: kitab_core::ImageRenderSettings) {}
     fn open(&self, path: &Path, password: Option<&str>) -> Result<(DocHandle, DocInfo), OpenError>;
     /// [`DocEngine::open`], with a book laid out in `style` from the start
     /// (so opening in the theme's colours doesn't mean opening twice).

@@ -760,6 +760,8 @@ pub struct Settings {
     pub text_gamma: f32,
     /// How much the renderer widens that coverage (1.0 = as drawn).
     pub text_gain: f32,
+    /// Embedded PDF image decoding and scaling choices.
+    pub image_render: kitab_core::ImageRenderSettings,
     /// Typeface, line spacing and margins for flowing books (the default
     /// keeps the book's own).
     pub book_style: kitab_core::BookStyle,
@@ -798,6 +800,8 @@ pub struct Settings {
     /// the hidden tabs into view (Settings › Appearance › Tabs). On by
     /// default.
     pub tab_arrows: bool,
+    /// Maximum width of an unpinned top tab, in logical pixels.
+    pub tab_width: f32,
     /// File, Edit, View, Go, Tools and Help under the title bar
     /// (Settings › Appearance). Off unless asked for.
     pub menu_bar: bool,
@@ -944,6 +948,7 @@ impl Default for Settings {
             book_text: BOOK_TEXT_DEFAULT,
             text_gamma: kitab_core::text_contrast::GAMMA_DEFAULT,
             text_gain: kitab_core::text_contrast::GAIN_DEFAULT,
+            image_render: kitab_core::ImageRenderSettings::default(),
             book_style: kitab_core::BookStyle::DEFAULT,
             markup: true,
             file_info: true,
@@ -959,6 +964,7 @@ impl Default for Settings {
             scroll_60hz: false,
             tab_count: false,
             tab_arrows: true,
+            tab_width: TAB_WIDTH_DEFAULT,
             menu_bar: false,
             read_aloud: ReadAloud::default(),
             home_layout: HomeLayout::Covers,
@@ -1026,6 +1032,8 @@ struct File {
     text_gamma: f32,
     /// …and multiplied by this (1.0 = as drawn).
     text_gain: f32,
+    image_decode_quality: String,
+    image_scaling: String,
     /// "book", "serif", "sans" or "mono".
     book_face: String,
     /// Line height in text sizes; null keeps the book's.
@@ -1054,6 +1062,7 @@ struct File {
     scroll_60hz: bool,
     tab_count: bool,
     tab_arrows: bool,
+    tab_width: f32,
     menu_bar: bool,
     read_aloud: ReadAloud,
     home_layout: HomeLayout,
@@ -1140,6 +1149,30 @@ fn book_style_from(face: &str, line: Option<f32>, margin: Option<f32>) -> kitab_
     }
 }
 
+/// Maximum width of top tabs. The original 220 px default and 120 px
+/// crowded-tab minimum are kept; 80 px is the width where a tab shows only its
+/// name (see `shell`'s compact tabs). Pinned and sidebar tabs keep their own
+/// sizing.
+pub const TAB_WIDTH_DEFAULT: f32 = 220.0;
+pub const TAB_WIDTH_MIN: f32 = 80.0;
+pub const TAB_WIDTH_MAX: f32 = 360.0;
+pub const TAB_WIDTHS: [f32; 6] = [
+    TAB_WIDTH_MIN,
+    120.0,
+    160.0,
+    TAB_WIDTH_DEFAULT,
+    280.0,
+    TAB_WIDTH_MAX,
+];
+
+pub fn clamp_tab_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(TAB_WIDTH_MIN, TAB_WIDTH_MAX)
+    } else {
+        TAB_WIDTH_DEFAULT
+    }
+}
+
 /// Text and data files' size in the editor, in points, and its range.
 pub const TEXT_SIZE: f32 = 14.0;
 pub const TEXT_SIZE_MIN: f32 = 9.0;
@@ -1185,6 +1218,8 @@ impl From<Settings> for File {
             book_text_size: s.book_text,
             text_gamma: s.text_gamma,
             text_gain: s.text_gain,
+            image_decode_quality: s.image_render.decode.id().into(),
+            image_scaling: s.image_render.scaling.id().into(),
             book_face: face_name(s.book_style.face).into(),
             book_line_spacing: s.book_style.line_spacing,
             book_margin: s.book_style.margin,
@@ -1204,6 +1239,7 @@ impl From<Settings> for File {
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
             tab_arrows: s.tab_arrows,
+            tab_width: clamp_tab_width(s.tab_width),
             menu_bar: s.menu_bar,
             read_aloud: s.read_aloud,
             home_layout: s.home_layout,
@@ -1275,6 +1311,10 @@ impl Settings {
             book_text: clamp_book_text(f.book_text_size),
             text_gamma: f.text_gamma.clamp(0.3, 1.0),
             text_gain: f.text_gain.clamp(1.0, 2.0),
+            image_render: kitab_core::ImageRenderSettings {
+                decode: kitab_core::ImageDecodeQuality::from_id(&f.image_decode_quality),
+                scaling: kitab_core::ImageScaling::from_id(&f.image_scaling),
+            },
             book_style: book_style_from(&f.book_face, f.book_line_spacing, f.book_margin),
             markup: f.markup_tools,
             file_info: f.file_info_chip,
@@ -1293,6 +1333,7 @@ impl Settings {
             scroll_60hz: f.scroll_60hz,
             tab_count: f.tab_count,
             tab_arrows: f.tab_arrows,
+            tab_width: clamp_tab_width(f.tab_width),
             menu_bar: f.menu_bar,
             read_aloud: f.read_aloud.clamped(),
             home_layout: f.home_layout,
@@ -1447,6 +1488,7 @@ mod tests {
             scroll_60hz: true,
             tab_count: true,
             tab_arrows: false,
+            tab_width: 280.0,
             menu_bar: true,
             read_aloud: ReadAloud {
                 voice: "MSTTS_V110_enUS_ZiraM".into(),
@@ -1490,6 +1532,10 @@ mod tests {
             page_colour: PageColour::Dark,
             text_gamma: 0.7,
             text_gain: 1.2,
+            image_render: kitab_core::ImageRenderSettings {
+                decode: kitab_core::ImageDecodeQuality::Full,
+                scaling: kitab_core::ImageScaling::Nearest,
+            },
             window: Some(WindowPlace {
                 x: 40.0,
                 y: 30.0,
@@ -1503,6 +1549,20 @@ mod tests {
     }
 
     #[test]
+    fn image_render_settings_default_and_unknown_values_preserve_other_settings() {
+        assert_eq!(
+            Settings::from_json("{}").unwrap().image_render,
+            kitab_core::ImageRenderSettings::default()
+        );
+        let s = Settings::from_json(
+            r#"{"image_decode_quality":"future", "image_scaling":"future", "text_gain":1.2}"#,
+        )
+        .unwrap();
+        assert_eq!(s.image_render, kitab_core::ImageRenderSettings::default());
+        assert_eq!(s.text_gain, 1.2);
+    }
+
+    #[test]
     fn book_typography_out_of_range_falls_back() {
         let s = Settings::from_json(
             r#"{"book_face": "comic", "book_line_spacing": 40, "book_margin": -1}"#,
@@ -1513,6 +1573,37 @@ mod tests {
             .expect("parses");
         assert_eq!(s.book_style.face, kitab_core::BookFace::Serif);
         assert_eq!(s.book_style.line_spacing, Some(1.5));
+    }
+
+    #[test]
+    fn tab_width_defaults_and_clamps_on_read() {
+        assert_eq!(Settings::default().tab_width, TAB_WIDTH_DEFAULT);
+        assert_eq!(
+            Settings::from_json("{}").unwrap().tab_width,
+            TAB_WIDTH_DEFAULT
+        );
+        for (width, expected) in [
+            (-1.0, TAB_WIDTH_MIN),
+            (0.0, TAB_WIDTH_MIN),
+            (79.0, TAB_WIDTH_MIN),
+            (119.0, 119.0),
+            (TAB_WIDTH_MIN, TAB_WIDTH_MIN),
+            (197.5, 197.5),
+            (TAB_WIDTH_DEFAULT, TAB_WIDTH_DEFAULT),
+            (TAB_WIDTH_MAX, TAB_WIDTH_MAX),
+            (10000.0, TAB_WIDTH_MAX),
+        ] {
+            let json = format!(r#"{{"tab_width": {width}, "tab_arrows": false}}"#);
+            let s = Settings::from_json(&json).expect("parses");
+            assert_eq!(s.tab_width, expected);
+            assert!(!s.tab_arrows, "other settings survive width clamping");
+            assert_eq!(Settings::from_json(&s.to_json()).unwrap(), s);
+        }
+        for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(clamp_tab_width(width), TAB_WIDTH_DEFAULT);
+        }
+        assert!(TAB_WIDTHS.iter().all(|&w| clamp_tab_width(w) == w));
+        assert_eq!(TAB_WIDTHS.map(|w| w as u16), [80, 120, 160, 220, 280, 360]);
     }
 
     #[test]
