@@ -44,6 +44,29 @@ impl MupdfEngine {
 }
 
 impl DocEngine for MupdfEngine {
+    fn export_print_pdf_when(
+        &self,
+        doc: DocHandle,
+        plan: &kitab_print::layout::PrintPlan,
+        grayscale: bool,
+        out: &Path,
+        wanted: kitab_ui::engine::Wanted,
+    ) -> Result<bool, String> {
+        if !wanted() {
+            return Ok(false);
+        }
+        let Some(id) = self.id(doc) else {
+            return Ok(false);
+        };
+        self.engine.export_print_pdf_when(
+            id,
+            plan.clone(),
+            grayscale,
+            out.to_path_buf(),
+            move || wanted(),
+        )
+    }
+
     fn shrink_caches(&self) {
         let _ = self.engine.shrink_caches(0);
     }

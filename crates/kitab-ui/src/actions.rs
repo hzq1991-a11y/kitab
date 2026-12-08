@@ -11,6 +11,8 @@ actions!(
     [
         // Files and tabs
         OpenFile,
+        // Copy the active file's full local path, without quoting or URL encoding.
+        CopyFilePath,
         // Make a PDF from pictures (one page each).
         ImagesToPdf,
         CloseTab,
@@ -167,12 +169,17 @@ fn key<A: Action>(keys: &str, action: A, context: Option<&str>) -> KeyBinding {
     }
 }
 
-pub fn bind_default_keys(cx: &mut App) {
+/// The default bindings, with no application attached: what
+/// [`bind_default_keys`] installs, and what the tests can inspect without a
+/// window (a keymap answers which keys reach an action, and which a
+/// keymap.json entry removes).
+pub fn default_bindings() -> Vec<KeyBinding> {
     let r = Some(READER);
     let w = Some(WORKSPACE);
-    cx.bind_keys([
+    vec![
         // Files and tabs
         key("ctrl-o", OpenFile, w),
+        key("ctrl-shift-c", CopyFilePath, w),
         key("ctrl-w", CloseTab, w),
         key("ctrl-tab", NextTab, w),
         key("ctrl-shift-tab", PrevTab, w),
@@ -274,7 +281,11 @@ pub fn bind_default_keys(cx: &mut App) {
         // Password prompt
         key("enter", SubmitPassword, Some(PROMPT)),
         key("escape", DismissPrompt, Some(PROMPT)),
-    ]);
+    ]
+}
+
+pub fn bind_default_keys(cx: &mut App) {
+    cx.bind_keys(default_bindings());
     // Inside the find field these keys type (or move nothing): unbind the
     // reader's page keys there.
     let typing = Some(FIND_BAR);
@@ -402,4 +413,60 @@ pub fn bind_default_keys(cx: &mut App) {
         ]
         .map(|k| key(k, NoAction, field)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Keymap, Keystroke};
+
+    /// The chord as the platform spells it: Cmd on a Mac, Ctrl elsewhere.
+    fn chord(keys: &str) -> Keystroke {
+        let keys = if cfg!(target_os = "macos") {
+            crate::shortcuts::mac_keys(keys)
+        } else {
+            keys.to_string()
+        };
+        Keystroke::parse(&keys).expect("a default chord parses")
+    }
+
+    fn reaches(keymap: &Keymap, action: &dyn Action, keys: &str) -> bool {
+        let typed = [chord(keys)];
+        keymap
+            .bindings_for_action(action)
+            .any(|binding| binding.match_keystrokes(&typed) == Some(false))
+    }
+
+    #[test]
+    fn copy_file_path_has_ctrl_shift_c_and_a_keymap_can_move_it() {
+        let keymap = Keymap::new(default_bindings());
+        assert!(
+            reaches(&keymap, &CopyFilePath, "ctrl-shift-c"),
+            "the default shortcut copies the active tab's path"
+        );
+        // The same keymap a user gets: defaults first, then keymap.json's
+        // entries, whose null removes the default (keymap.rs adds them last).
+        let mut keymap = Keymap::new(default_bindings());
+        keymap.add_bindings(vec![
+            KeyBinding::new("ctrl-alt-c", CopyFilePath, Some(WORKSPACE)),
+            KeyBinding::new("ctrl-shift-c", NoAction, Some(WORKSPACE)),
+        ]);
+        assert!(reaches(&keymap, &CopyFilePath, "ctrl-alt-c"));
+        assert!(
+            !reaches(&keymap, &CopyFilePath, "ctrl-shift-c"),
+            "null removes the default, so Settings can move the shortcut"
+        );
+    }
+
+    /// The Settings › Shortcuts list shows the chord the keymap binds, so the
+    /// two never drift apart.
+    #[test]
+    fn the_shortcuts_list_names_the_copy_path_chord() {
+        let row = crate::shortcuts::GROUPS
+            .iter()
+            .flat_map(|group| group.rows.iter())
+            .find(|(what, _)| *what == "Copy the full file path")
+            .expect("Settings › Shortcuts lists Copy the full file path");
+        assert_eq!(row.1, "Ctrl+Shift+C");
+    }
 }

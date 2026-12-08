@@ -15,6 +15,7 @@ pub const GROUPS: &[Group] = &[
         title: "Files and tabs",
         rows: &[
             ("Open a file", "Ctrl+O"),
+            ("Copy the full file path", "Ctrl+Shift+C"),
             ("Close tab", "Ctrl+W / Ctrl+F4"),
             ("Reopen closed tab", "Ctrl+Shift+T"),
             ("Next tab", "Ctrl+Tab / Ctrl+PgDn"),

@@ -87,6 +87,9 @@ fn main() {
     // `--tool merge a.pdf b.pdf`: the file manager's right-click menu asks
     // for one of Kitab's tools on the files.
     let mut tool = None;
+    // `--print-ui file`: open the file and Kitab's print sheet (Explorer's
+    // Print verb); `--print file` stays the silent, windowless command above.
+    let mut print_ui = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -98,6 +101,10 @@ fn main() {
             tool = args
                 .next()
                 .and_then(|t| kitab_os::instance::Tool::from_word(&t.to_string_lossy()));
+            continue;
+        }
+        if s == "--print-ui" {
+            print_ui = true;
             continue;
         }
         if !s.starts_with("--") {
@@ -117,6 +124,7 @@ fn main() {
                 }
             })
             .collect(),
+        print: print_ui,
     };
     // A tool's files aren't opened as tabs: the tool takes them, once the
     // window is up.
@@ -256,7 +264,9 @@ fn main() {
             cx.quit();
         }
         // Launched for a tool (the right-click menu): it opens in the window.
-        if request.tool.is_some() {
+        // Print asks for the sheet once its file has loaded (the tabs may still
+        // be opening, so the request goes through the same path).
+        if request.tool.is_some() || request.print {
             let _ = tx.send_blocking(request);
         }
     });

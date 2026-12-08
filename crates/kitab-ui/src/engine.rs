@@ -131,6 +131,36 @@ pub trait DocEngine: Send + Sync + 'static {
             Ok(None)
         }
     }
+    /// Render a print page or tile at the requested scale, on white paper. Screen
+    /// image/text settings and generations apply only to screen renders.
+    /// `wanted` and document closure may cancel the job (`Ok(None)`). Large pages
+    /// require tiles. Backends opt in by implementing this method.
+    fn render_print_when(
+        &self,
+        doc: DocHandle,
+        req: RenderRequest,
+        wanted: Wanted,
+    ) -> Result<Option<Bitmap>, String> {
+        let _ = (doc, req, wanted);
+        Err("this engine does not support print rendering".into())
+    }
+    /// Export the physical sheets in `plan` through a vector PDF device.
+    /// Uses the open document, including its current form state and embedded
+    /// annotations. UI-only pending marks must be saved before calling this.
+    /// Returns false on cancellation; the destination then remains unchanged.
+    /// Backends must reject unsupported grayscale conversion explicitly.
+    fn export_print_pdf_when(
+        &self,
+        doc: DocHandle,
+        plan: &kitab_print::layout::PrintPlan,
+        grayscale: bool,
+        out: &Path,
+        wanted: Wanted,
+    ) -> Result<bool, String> {
+        let _ = (doc, plan, grayscale, out, wanted);
+        Err("this engine does not support vector print PDF export".into())
+    }
+
     /// [`DocEngine::render`], but allowed to hand back a texture that is already
     /// on the GPU instead of pixels (decisions D20: the GPU path).
     ///

@@ -26,8 +26,10 @@ use crate::find::{PageText, SourceChar};
 pub const MAX_PAGES: u32 = 500_000;
 /// Longest side of one rendered bitmap, in device pixels.
 pub const MAX_SIDE_PX: u32 = 32_768;
-/// Most pixels in one rendered bitmap: 64 Mpx, 256 MB of BGRA. Ask for tiles beyond that.
+/// Most pixels in one screen bitmap: 64 Mpx, 256 MiB of BGRA. Ask for tiles beyond that.
 pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+/// The RGB pixmap and BGRA output coexist during conversion. Allow 64 MiB for both.
+const MAX_PRINT_PIXELS: u64 = (64 * 1024 * 1024) / (3 + 4);
 /// Outline entries kept, and how deep the tree may go.
 const MAX_OUTLINE_ITEMS: usize = 100_000;
 const MAX_OUTLINE_DEPTH: usize = 64;
@@ -470,7 +472,43 @@ fn page_size(doc: &Document, index: u32) -> SizePt {
 /// order MuPDF walks /First and /Next.
 struct OpenNode {
     open: bool,
+    title: Option<String>,
     children: Vec<OpenNode>,
+}
+
+/// MuPDF encodes U+0000 as the non-standard UTF-8 sequence C0 80. The
+/// `mupdf` crate's outline walker uses `to_string_lossy`, turning each NUL
+/// into two replacement characters. Recover from the source object, never
+/// by deleting replacement characters from already lossy Unicode text.
+/// Reparse a detached string so MuPDF still owns PDFDocEncoding, BOMs and
+/// language escape handling. The document and its outline are not modified.
+fn outline_title_without_nuls(pdf: &PdfDocument, obj: &PdfObject) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let raw = obj.get_dict("Title").ok()??.as_bytes().ok()?;
+    let mut clean = Vec::with_capacity(raw.len());
+    if raw.starts_with(&[0xfe, 0xff]) || raw.starts_with(&[0xff, 0xfe]) {
+        clean.extend_from_slice(&raw[..2]);
+        let (units, tail) = raw[2..].as_chunks::<2>();
+        for unit in units {
+            if *unit != [0, 0] {
+                clean.extend_from_slice(unit);
+            }
+        }
+        clean.extend_from_slice(tail);
+    } else {
+        clean.extend(raw.iter().copied().filter(|&b| b != 0));
+    }
+    if clean.len() == raw.len() {
+        return None;
+    }
+    let mut hex = String::with_capacity(clean.len().saturating_mul(2).saturating_add(2));
+    hex.push('<');
+    for byte in clean {
+        write!(hex, "{byte:02X}").ok()?;
+    }
+    hex.push('>');
+    pdf.new_object_from_str(&hex).ok()?.as_string().ok()
 }
 
 fn outline_open_flags(pdf: &PdfDocument) -> Vec<OpenNode> {
@@ -482,12 +520,13 @@ fn outline_open_flags(pdf: &PdfDocument) -> Vec<OpenNode> {
     let mut seen = HashSet::new();
     let mut budget = MAX_OUTLINE_ITEMS;
     match first {
-        Some(first) => walk_open_flags(first, 0, &mut seen, &mut budget),
+        Some(first) => walk_open_flags(pdf, first, 0, &mut seen, &mut budget),
         None => Vec::new(),
     }
 }
 
 fn walk_open_flags(
+    pdf: &PdfDocument,
     first: PdfObject,
     depth: usize,
     seen: &mut HashSet<i32>,
@@ -512,12 +551,13 @@ fn walk_open_flags(
             .unwrap_or(0);
         let children = match obj.get_dict("First").ok().flatten() {
             Some(child) if depth < MAX_OUTLINE_DEPTH => {
-                walk_open_flags(child, depth + 1, seen, budget)
+                walk_open_flags(pdf, child, depth + 1, seen, budget)
             }
             _ => Vec::new(),
         };
         out.push(OpenNode {
             open: count > 0,
+            title: outline_title_without_nuls(pdf, &obj),
             children,
         });
         node = obj.get_dict("Next").ok().flatten();
@@ -562,7 +602,7 @@ fn convert_outline(
             Vec::new()
         };
         out.push(OutlineItem {
-            title: item.title,
+            title: flag.and_then(|f| f.title.clone()).unwrap_or(item.title),
             page,
             uri,
             open: flag.is_some_and(|f| f.open),
@@ -579,13 +619,23 @@ fn page_index(doc: &OpenDoc, page: u32) -> Result<i32, String> {
     i32::try_from(page).map_err(|e| e.to_string())
 }
 
-/// Render one page, or one tile of it, to BGRA on white paper. Runs on a worker.
-/// `cookie`: lets another thread stop the page part-way (`abort.rs`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderMode {
+    Screen,
+    Print,
+}
+
+/// Render one page or tile to opaque BGRA on a worker.
+/// `cookie` lets another thread stop the page part-way (`abort.rs`).
 pub(crate) fn render(
     doc: &OpenDoc,
     req: &RenderRequest,
     cookie: Option<&mupdf::Cookie>,
+    mode: RenderMode,
 ) -> Result<Bitmap, String> {
+    if mode == RenderMode::Print && !matches!(&doc.pdf, Handle::Pdf(_)) {
+        return Err("print rendering is only supported for PDFs".into());
+    }
     if !(req.scale.is_finite() && req.scale > 0.0) {
         return Err(format!("bad scale {}", req.scale));
     }
@@ -598,11 +648,33 @@ pub(crate) fn render(
         .map_err(|e| e.to_string())?;
     let bounds = page.bounds().map_err(|e| e.to_string())?;
 
+    let rotation = req.rotation % 360;
     let mut ctm = Matrix::new_scale(req.scale, req.scale);
-    ctm.concat(Matrix::new_rotate(f32::from(req.rotation % 360)));
+    ctm.concat(Matrix::new_rotate(f32::from(rotation)));
     let placed = bounds.transform(&ctm);
     ctm.concat(Matrix::new_translate(-placed.x0, -placed.y0));
-    let full = Rect::new(0.0, 0.0, placed.x1 - placed.x0, placed.y1 - placed.y0).round();
+    let full = match mode {
+        RenderMode::Screen => {
+            Rect::new(0.0, 0.0, placed.x1 - placed.x0, placed.y1 - placed.y0).round()
+        }
+        RenderMode::Print => {
+            let (w, h) = if rotation.is_multiple_of(180) {
+                (bounds.width(), bounds.height())
+            } else {
+                (bounds.height(), bounds.width())
+            };
+            // Match the print layout's source raster extent, including a partial edge pixel.
+            let w = (w * req.scale).ceil();
+            let h = (h * req.scale).ceil();
+            if ![w, h]
+                .into_iter()
+                .all(|side| side > 0.0 && side < i32::MAX as f32)
+            {
+                return Err("the print page is outside the raster coordinate range".into());
+            }
+            IRect::new(0, 0, w as i32, h as i32)
+        }
+    };
 
     let area = match req.tile {
         None => full,
@@ -619,17 +691,29 @@ pub(crate) fn render(
         return Err("the requested area is empty".to_string());
     }
     let (wu, hu) = (w.unsigned_abs(), h.unsigned_abs());
-    if wu > MAX_SIDE_PX || hu > MAX_SIDE_PX || u64::from(wu) * u64::from(hu) > MAX_PIXELS {
-        return Err(format!(
-            "{wu} x {hu} px is over the bitmap limit; render tiles"
-        ));
+    let pixels = u64::from(wu) * u64::from(hu);
+    match mode {
+        RenderMode::Screen if wu > MAX_SIDE_PX || hu > MAX_SIDE_PX || pixels > MAX_PIXELS => {
+            return Err(format!(
+                "{wu} x {hu} px is over the bitmap limit; render tiles"
+            ));
+        }
+        RenderMode::Print if pixels > MAX_PRINT_PIXELS => {
+            return Err(format!(
+                "{wu} x {hu} px is over the print bitmap limit; render smaller tiles"
+            ));
+        }
+        _ => {}
     }
 
     // Draw straight onto white paper: no alpha, so no compositing afterwards,
     // and blend modes and soft masks behave as they would on a printed page.
     let mut pixmap = Pixmap::new(&Colorspace::device_rgb(), area.x0, area.y0, w, h, false)
         .map_err(|e| e.to_string())?;
-    match doc.paper.filter(|_| doc.reflowable) {
+    match doc
+        .paper
+        .filter(|_| mode == RenderMode::Screen && doc.reflowable)
+    {
         Some(rgb) => {
             for px in pixmap.samples_mut().as_chunks_mut::<3>().0 {
                 px.copy_from_slice(&rgb);
@@ -639,6 +723,8 @@ pub(crate) fn render(
     }
     {
         let device = Device::from_pixmap(&pixmap).map_err(|e| e.to_string())?;
+        // MuPDF 0.8 exposes View usage here. Annotation and optional-content
+        // visibility therefore follows the page's View rules in both modes.
         match cookie {
             Some(c) => page.run_with_cookie(&device, &ctm, c),
             None => page.run(&device, &ctm),

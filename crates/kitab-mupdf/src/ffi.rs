@@ -9,8 +9,9 @@
 //! the struct) parses to `None` and the caller falls back to a safe default.
 //! `debug_format_is_understood` in the tests fails loudly if that happens.
 //!
-//! Only functions that cannot throw (no `fz_try` needed) are called here: a
-//! MuPDF exception would `longjmp` across Rust frames.
+//! Raw calls below cannot throw; writer finalization is the sole exception and
+//! is isolated inside `writer_close.c`'s `fz_try` boundary. A MuPDF exception must
+//! never `longjmp` across Rust frames.
 
 #![allow(unsafe_code)]
 
@@ -35,6 +36,50 @@ fn parse_inner(debug: &str, name: &str) -> Option<usize> {
 pub(crate) fn context_ptr() -> Option<*mut fz_context> {
     let ctx = Context::get();
     parse_inner(&format!("{ctx:?}"), "Context").map(|p| p as *mut fz_context)
+}
+
+/// Resolve the writer pointer without assuming Rust's private memory layout.
+/// The exact Debug shape is pinned by a regression test, as for Context above.
+pub(crate) fn writer_addr(writer: &mupdf::DocumentWriter) -> Option<usize> {
+    parse_inner(&format!("{writer:?}"), "DocumentWriter")
+}
+
+unsafe extern "C" {
+    fn kitab_close_writer(
+        ctx: *mut fz_context,
+        writer: *mut mupdf_sys::fz_document_writer,
+        error: *mut std::ffi::c_char,
+        capacity: usize,
+    ) -> i32;
+}
+
+/// Explicitly close under a C fz_try boundary, then release exactly once.
+pub(crate) fn finish_writer(ctx: *mut fz_context, writer: usize) -> Result<(), String> {
+    let mut error = [0u8; 1024];
+    // SAFETY: SafeWriter uniquely owns this writer and its creation context.
+    let ok = unsafe {
+        kitab_close_writer(
+            ctx,
+            writer as *mut _,
+            error.as_mut_ptr().cast(),
+            error.len(),
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let len = error.iter().position(|&b| b == 0).unwrap_or(error.len());
+        Err(format!(
+            "could not finish vector PDF: {}",
+            String::from_utf8_lossy(&error[..len])
+        ))
+    }
+}
+
+/// Abort a writer. MuPDF's drop releases resources without close/save.
+pub(crate) fn abort_writer(ctx: *mut fz_context, writer: usize) {
+    // SAFETY: SafeWriter uniquely owns this writer; fz_drop_document_writer cannot throw.
+    unsafe { mupdf_sys::fz_drop_document_writer(ctx, writer as *mut _) };
 }
 
 /// A cookie's `fz_cookie` address, to abort its render from another thread
@@ -120,6 +165,70 @@ pub(crate) fn clean_obj(obj: &mupdf::pdf::PdfObject) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_abort_does_not_save_and_close_errors_stay_in_c() {
+        unsafe extern "C" {
+            fn kitab_test_close_writer_failure(
+                ctx: *mut fz_context,
+                writer: *mut mupdf_sys::fz_document_writer,
+                error: *mut std::ffi::c_char,
+                capacity: usize,
+            ) -> i32;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context_ptr().expect("context Debug contract");
+        let make = |name: &str| {
+            let path = dir.path().join(name);
+            let mut writer = std::mem::ManuallyDrop::new(
+                mupdf::DocumentWriter::new(path.to_str().expect("utf8"), "pdf", "compress")
+                    .expect("writer"),
+            );
+            let raw = writer_addr(&writer).expect("DocumentWriter Debug contract");
+            let device = writer
+                .begin_page(mupdf::Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 40.0,
+                    y1: 40.0,
+                })
+                .expect("page");
+            writer.end_page(device).expect("end");
+            (path, raw)
+        };
+        let (aborted, raw) = make("cancelled.pdf");
+        abort_writer(context, raw);
+        assert_eq!(
+            std::fs::metadata(&aborted)
+                .expect("empty staging file")
+                .len(),
+            0,
+            "abort must not save accumulated pages"
+        );
+        let (failed, raw) = make("failed.pdf");
+        let mut error = [0u8; 1024];
+        // SAFETY: this test owns the live writer; C catches the injected exception and drops it.
+        let result = unsafe {
+            kitab_test_close_writer_failure(
+                context,
+                raw as *mut _,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        assert_eq!(result, 0);
+        assert!(String::from_utf8_lossy(&error).contains("injected vector PDF close failure"));
+        assert_eq!(
+            std::fs::metadata(&failed)
+                .expect("empty failed staging")
+                .len(),
+            0
+        );
+        // A subsequent close still succeeds in this process and thread/context.
+        let (saved, raw) = make("saved.pdf");
+        finish_writer(context, raw).expect("safe close after exception");
+        assert!(saved.exists());
+    }
 
     #[test]
     fn parses_only_the_exact_shape() {

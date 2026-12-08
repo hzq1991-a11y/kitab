@@ -473,14 +473,15 @@ mod imp {
                 &format!("\"{exe}\",-{}", t.icon_id),
             )?;
             set(&format!(r"{classes}\shell\open\command"), None, &open)?;
-            // Explorer's Print: printed without opening a window. Not Markdown
-            // or AsciiDoc (which print from a later version), nor text and
-            // data files (which Kitab doesn't claim).
+            // Explorer's Print: the window opens on the file and its print
+            // sheet, so paper, layout and booklet choices come first. Not
+            // Markdown or AsciiDoc (which print from a later version), nor
+            // text and data files (which Kitab doesn't claim).
             if t.claim_default && !matches!(t.prog_id, "Kitab.Markdown" | "Kitab.AsciiDoc") {
                 set(
                     &format!(r"{classes}\shell\print\command"),
                     None,
-                    &format!("\"{exe}\" --print \"%1\""),
+                    &format!("\"{exe}\" --print-ui \"%1\""),
                 )?;
             }
             for ext in t.extensions {

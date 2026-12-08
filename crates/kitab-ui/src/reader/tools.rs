@@ -57,7 +57,10 @@ impl Reader {
                 0,
                 "sidebar",
                 "Sidebar  Ctrl+B",
-                false,
+                {
+                    let st = crate::style::Style::get(cx);
+                    st.sidebar_open && st.shows_sidebar()
+                },
                 act(Box::new(ToggleSidebar)),
             )],
             Tool::History => vec![

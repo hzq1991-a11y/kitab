@@ -15,7 +15,9 @@
 //! and sends the pages with `lp`, which scales and turns them for the paper.
 
 pub mod cups;
+pub mod layout;
 pub mod native;
+pub mod raster;
 
 /// A new temporary file for the pages to print. Older ones (a sheet on macOS
 /// reads its file after the call returns) are removed here, after an hour.
@@ -179,6 +181,170 @@ pub fn print_pages(
 /// text and images look the same at 300, at a quarter of the memory.
 pub const MAX_DPI: f32 = 300.0;
 
+/// Rows of the physical sheet composed at once. A band is bounded, and its
+/// integer paper rows are shared with the next band, so adjacent bands do not
+/// leave a gap or overlap by rounding.
+pub const PRINT_BAND_ROWS: u32 = 512;
+
+/// Draw `plan` onto `printer`, one bounded band of each sheet at a time.
+/// `render(page, scale, rotation, source_pixels)` must return BGRA pixels for
+/// exactly the requested source rectangle, identically for tiles and whole
+/// pages. Returns the number of sheet faces printed.
+pub fn print_sheets(
+    printer: &mut Printer,
+    plan: &layout::PrintPlan,
+    settings: &layout::PrintSettings,
+    title: &str,
+    to_file: Option<&std::path::Path>,
+    render: impl FnMut(u32, f32, u16, raster::PixelRect) -> Result<(Vec<u8>, u32, u32), String>,
+    progress: impl FnMut(usize, usize),
+) -> Result<usize, String> {
+    print_sheets_when(
+        printer,
+        plan,
+        settings,
+        title,
+        to_file,
+        render,
+        progress,
+        || true,
+    )
+}
+
+/// [`print_sheets`], cooperatively cancelled when `wanted` returns false.
+/// Cancellation is checked around every band and before starting or finishing
+/// a sheet or job, including blank faces that never call the source renderer.
+pub fn print_sheets_when(
+    printer: &mut Printer,
+    plan: &layout::PrintPlan,
+    settings: &layout::PrintSettings,
+    title: &str,
+    to_file: Option<&std::path::Path>,
+    render: impl FnMut(u32, f32, u16, raster::PixelRect) -> Result<(Vec<u8>, u32, u32), String>,
+    progress: impl FnMut(usize, usize),
+    wanted: impl FnMut() -> bool,
+) -> Result<usize, String> {
+    print_sheets_on(
+        printer, plan, settings, title, to_file, render, progress, wanted,
+    )
+}
+
+/// The small output boundary lets orchestration tests observe real band and
+/// cancellation ordering without a printer, a driver, or a native dialog.
+trait SheetOutput {
+    fn begin(&mut self, title: &str, to_file: Option<&std::path::Path>) -> Result<(), String>;
+    fn start_sheet(&mut self) -> Result<(), String>;
+    fn sheet_band(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        row: u32,
+        full_height: u32,
+    ) -> Result<(), String>;
+    fn finish_sheet(&mut self) -> Result<(), String>;
+    fn end(&mut self) -> Result<(), String>;
+    fn abort(&mut self);
+}
+
+impl SheetOutput for Printer {
+    fn begin(&mut self, title: &str, to_file: Option<&std::path::Path>) -> Result<(), String> {
+        Printer::begin(self, title, to_file)
+    }
+    fn start_sheet(&mut self) -> Result<(), String> {
+        Printer::start_sheet(self)
+    }
+    fn sheet_band(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        row: u32,
+        full_height: u32,
+    ) -> Result<(), String> {
+        Printer::sheet_band(self, bgra, width, height, row, full_height)
+    }
+    fn finish_sheet(&mut self) -> Result<(), String> {
+        Printer::finish_sheet(self)
+    }
+    fn end(&mut self) -> Result<(), String> {
+        Printer::end(self)
+    }
+    fn abort(&mut self) {
+        Printer::abort(self);
+    }
+}
+
+fn check_print_wanted(
+    printer: &mut impl SheetOutput,
+    wanted: &mut impl FnMut() -> bool,
+) -> Result<(), String> {
+    if !wanted() {
+        printer.abort();
+        return Err("Printing was cancelled.".into());
+    }
+    Ok(())
+}
+
+fn print_sheets_on(
+    printer: &mut impl SheetOutput,
+    plan: &layout::PrintPlan,
+    settings: &layout::PrintSettings,
+    title: &str,
+    to_file: Option<&std::path::Path>,
+    mut render: impl FnMut(u32, f32, u16, raster::PixelRect) -> Result<(Vec<u8>, u32, u32), String>,
+    mut progress: impl FnMut(usize, usize),
+    mut wanted: impl FnMut() -> bool,
+) -> Result<usize, String> {
+    if plan.sheets.is_empty() {
+        return Err("there are no pages to print".into());
+    }
+    let dpi = settings.dpi as f32;
+    let (_, paper_height) = raster::sheet_pixels(plan, dpi)?;
+    check_print_wanted(printer, &mut wanted)?;
+    if let Err(error) = printer.begin(title, to_file) {
+        printer.abort();
+        return Err(error);
+    }
+    for sheet in 0..plan.sheets.len() {
+        check_print_wanted(printer, &mut wanted)?;
+        if let Err(error) = printer.start_sheet() {
+            printer.abort();
+            return Err(error);
+        }
+        let mut row = 0u32;
+        while row < paper_height {
+            check_print_wanted(printer, &mut wanted)?;
+            let height = PRINT_BAND_ROWS.min(paper_height - row);
+            let band = raster::render_band(plan, sheet, settings, dpi, row, height, &mut render);
+            check_print_wanted(printer, &mut wanted)?;
+            let output = band.and_then(|(pixels, width, height)| {
+                printer.sheet_band(&pixels, width, height, row, paper_height)
+            });
+            if let Err(error) = output {
+                printer.abort();
+                return Err(format!("sheet {}: {error}", sheet + 1));
+            }
+            row = row.saturating_add(height);
+        }
+        check_print_wanted(printer, &mut wanted)?;
+        if let Err(error) = printer.finish_sheet() {
+            printer.abort();
+            return Err(error);
+        }
+        progress(sheet + 1, plan.sheets.len());
+    }
+    check_print_wanted(printer, &mut wanted)?;
+    if let Err(error) = printer.end() {
+        printer.abort();
+        return Err(error);
+    }
+    Ok(plan.sheets.len())
+}
+
+#[cfg(test)]
+mod sheet_tests;
+
 #[cfg(not(windows))]
 mod other {
     use super::Paper;
@@ -210,6 +376,25 @@ mod other {
                 dpi_x: 72.0,
                 dpi_y: 72.0,
             }
+        }
+        pub fn geometry(&self) -> Result<super::layout::PaperGeometry, String> {
+            Err("Printing on this system comes in a later version of Kitab.".into())
+        }
+        pub fn start_sheet(&mut self) -> Result<(), String> {
+            Err("Printing on this system comes in a later version of Kitab.".into())
+        }
+        pub fn sheet_band(
+            &mut self,
+            _bgra: &[u8],
+            _width: u32,
+            _height: u32,
+            _row: u32,
+            _full_height: u32,
+        ) -> Result<(), String> {
+            Err("Printing on this system comes in a later version of Kitab.".into())
+        }
+        pub fn finish_sheet(&mut self) -> Result<(), String> {
+            Err("Printing on this system comes in a later version of Kitab.".into())
         }
         pub fn begin(
             &mut self,

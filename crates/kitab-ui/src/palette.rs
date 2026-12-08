@@ -47,6 +47,13 @@ pub const COMMANDS: &[Command] = &[
         false,
         ImagesToPdf
     ),
+    cmd!(
+        "File",
+        "Copy the full file path",
+        "copy path local full absolute location clipboard",
+        true,
+        CopyFilePath
+    ),
     cmd!("File", "Close tab", "close", true, CloseTab),
     #[cfg(windows)]
     cmd!(

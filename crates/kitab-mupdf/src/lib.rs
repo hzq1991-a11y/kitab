@@ -58,15 +58,17 @@ pub mod rar;
 mod script_ap;
 pub mod sigs;
 pub mod tools;
+mod vector_print;
 mod zip;
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use doc::RenderMode;
 use kitab_core::{
     Bitmap, BookLayout, DocInfo, FindHit, FindOptions, Link, OpenError, RenderRequest,
 };
@@ -142,6 +144,8 @@ struct DocEntry {
     layout: BookLayout,
     /// The newest generation the caller set; older render requests are dropped.
     generation: Arc<AtomicU64>,
+    /// Set as soon as close is requested, while worker handles may still exist.
+    closed: Arc<AtomicBool>,
     /// Form fields filled in since it opened, in order: a render helper
     /// that opens the file later fills them in too, so every page it draws
     /// shows them (they reach the file itself on Save).
@@ -309,6 +313,38 @@ impl Engine {
         result?
     }
 
+    /// Export physical sheets from the live owner document, without rasterising.
+    /// False means cancellation, including document closure. UI marks that are
+    /// not in this document must be saved before export.
+    pub fn export_print_pdf_when(
+        &self,
+        doc: DocId,
+        plan: kitab_print::layout::PrintPlan,
+        grayscale: bool,
+        out: PathBuf,
+        wanted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<bool, String> {
+        if !wanted() {
+            return Ok(false);
+        }
+        if grayscale {
+            return Err(
+                "vector PDF export does not support grayscale conversion; turn off grayscale"
+                    .into(),
+            );
+        }
+        let (source, closed) = {
+            let docs = lock(&self.docs);
+            let entry = docs.get(&doc).ok_or("the document is not open")?;
+            (entry.path.clone(), entry.closed.clone())
+        };
+        let wanted: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || !closed.load(Ordering::Relaxed) && wanted());
+        self.with_doc(doc, move |d| {
+            vector_print::export(d, &source, &plan, &out, wanted)
+        })
+    }
+
     /// Whether any page render is queued or running.
     pub fn rendering(&self) -> bool {
         self.rendering.load(Ordering::Relaxed) > 0
@@ -356,6 +392,7 @@ impl Engine {
                 page_count: info.page_count,
                 layout,
                 generation: Arc::new(AtomicU64::new(0)),
+                closed: Arc::new(AtomicBool::new(false)),
                 form: Vec::new(),
             },
         );
@@ -442,10 +479,39 @@ impl Engine {
         wanted: impl Fn() -> bool + Send + Clone + 'static,
     ) -> Result<Option<Bitmap>, String> {
         let (_, _, generation) = self.entry(doc)?;
-        let stale = {
-            let generation = generation.clone();
-            move || req.generation < generation.load(Ordering::Relaxed) || !wanted()
+        let stale = move || req.generation < generation.load(Ordering::Relaxed) || !wanted();
+        self.render_on_worker(doc, req, RenderMode::Screen, stale)
+    }
+
+    /// Render a PDF page or tile for printing. View generations apply only to screen jobs.
+    /// Returns `Ok(None)` if the document closes or `wanted` cancels the render.
+    pub fn render_print_when(
+        &self,
+        doc: DocId,
+        req: RenderRequest,
+        wanted: impl Fn() -> bool + Send + Clone + 'static,
+    ) -> Result<Option<Bitmap>, String> {
+        if !wanted() {
+            return Ok(None);
+        }
+        let closed = lock(&self.docs)
+            .get(&doc)
+            .map(|entry| Arc::clone(&entry.closed));
+        let Some(closed) = closed else {
+            return Ok(None);
         };
+        let stale = move || closed.load(Ordering::Acquire) || !wanted();
+        let result = self.render_on_worker(doc, req, RenderMode::Print, stale.clone());
+        if stale() { Ok(None) } else { result }
+    }
+
+    fn render_on_worker(
+        &self,
+        doc: DocId,
+        req: RenderRequest,
+        mode: RenderMode,
+        stale: impl Fn() -> bool + Send + Clone + 'static,
+    ) -> Result<Option<Bitmap>, String> {
         if stale() {
             return Ok(None);
         }
@@ -468,6 +534,9 @@ impl Engine {
                         let _ = forms::apply(pdf, pages, e);
                     }
                 }
+                if mode == RenderMode::Print && stale_on_worker() {
+                    return Ok(None);
+                }
                 state.docs.insert(
                     doc,
                     DocSlot {
@@ -481,14 +550,14 @@ impl Engine {
                 .get(&doc)
                 .ok_or_else(|| "the document was closed".to_string())?;
             // The store is trimmed as the job ends (`worker_loop`).
-            // A cookie lets the page stop part-way once it's no longer
-            // wanted (scrolled past, zoomed): `abort.rs`.
+            // A cookie lets MuPDF stop part-way when the mode's cancellation
+            // predicate becomes true (`abort.rs`).
             let cookie = mupdf::Cookie::new().ok();
             let watch = cookie
                 .as_ref()
                 .and_then(ffi::cookie_addr)
                 .map(|addr| abort::watch_render(addr, Box::new(stale_on_worker.clone())));
-            let bitmap = doc::render(&slot.doc, &req, cookie.as_ref());
+            let bitmap = doc::render(&slot.doc, &req, cookie.as_ref(), mode);
             let aborted = watch.as_ref().is_some_and(abort::Watch::aborted);
             // The watch goes before the cookie it points at.
             drop(watch);
@@ -722,8 +791,13 @@ impl Engine {
     /// Close a document and free its MuPDF objects. Pending jobs for it fail
     /// with "the document was closed". Returns immediately.
     pub fn close(&self, doc: DocId) {
-        let Some(entry) = lock(&self.docs).remove(&doc) else {
-            return;
+        let entry = {
+            let mut docs = lock(&self.docs);
+            let Some(entry) = docs.remove(&doc) else {
+                return;
+            };
+            entry.closed.store(true, Ordering::Release);
+            entry
         };
         let started: Vec<bool> = lock(&self.workers).iter().map(Option::is_some).collect();
         for w in std::iter::once(entry.worker).chain(entry.helpers.iter().copied()) {

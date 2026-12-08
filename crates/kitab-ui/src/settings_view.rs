@@ -3046,7 +3046,7 @@ fn shortcuts_section(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
                             .flex_1()
                             .text_size(st.px(|m| m.ui_text))
                             .text_color(st.c(|c| c.text))
-                            .child(*what),
+                            .child(crate::i18n::tr(what)),
                     )
                     .child(caps),
             );

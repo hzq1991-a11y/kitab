@@ -105,11 +105,9 @@ const ZOOM_STEPS: &[f32] = &[
     0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.4,
 ];
 /// Rendered pages kept per tab (bytes), at least.
-// The floor of the rendered-page cache. It always grows to hold the pages
-// on screen and the next three (see the budget in `layout`), so this only
-// decides how many pages further away are kept: 32 MB is a few at a typical
-// size. 96 MB kept up to ~16 pages that were drawn again in 20 ms anyway,
-// each costing RAM for its pixels as well as GPU memory.
+// The floor of the rendered-page cache. It grows to hold visible rows, the
+// next row and the previous row, so this only decides how many images further
+// away are kept: 32 MB is a few pages at a typical size.
 const CACHE_BUDGET: usize = 32 * 1024 * 1024;
 /// A page with nothing to show yet first gets a quick render at this share of
 /// its sharp scale, so fast scrolling shows the page (soft) instead of paper.
@@ -117,6 +115,175 @@ const PREVIEW_SCALE: f32 = 0.25;
 /// Pages kept wanted either side of the visible ones; queued renders further
 /// away are skipped when their turn comes.
 const WANTED_MARGIN: u32 = 2;
+
+/// Renderers round each output axis independently (some use ceil). Budget
+/// those integer extents, not the fractional area: even a few missing bytes
+/// make two neighbouring pages evict one another on every completion.
+fn page_image_bytes(width: f32, height: f32, scale: f32) -> usize {
+    let width = (width * scale).ceil().max(0.0) as usize;
+    let height = (height * scale).ceil().max(0.0) as usize;
+    width.saturating_mul(height).saturating_mul(4)
+}
+
+/// A laid-out row and the full-resolution images it needs (device bytes).
+struct CacheRow {
+    first: usize,
+    last: usize,
+    height: f32,
+    bytes: usize,
+}
+
+/// Keep every visible row, one row ahead and the row just left. `offset`
+/// includes the hidden part of the first row, in logical pixels. Counting
+/// actual rows also handles Book's single cover followed by paired pages.
+fn page_cache_window(
+    offset: f32,
+    viewport: f32,
+    previous_bytes: usize,
+    rows: impl IntoIterator<Item = CacheRow>,
+) -> (u64, u64, usize) {
+    let target = offset.max(0.0) + viewport.max(0.0);
+    let mut covered = 0.0;
+    let mut lo = None;
+    let mut hi = 0;
+    let mut bytes = previous_bytes;
+    let mut ahead = false;
+    for row in rows {
+        lo.get_or_insert(row.first as u64);
+        hi = row.last as u64;
+        bytes = bytes.saturating_add(row.bytes);
+        if ahead {
+            break;
+        }
+        covered += row.height.max(1.0);
+        ahead = covered >= target;
+    }
+    (lo.unwrap_or(0), hi, bytes)
+}
+
+#[cfg(test)]
+mod cache_window_tests {
+    use super::{CacheRow, page_cache_window, page_image_bytes};
+
+    #[test]
+    fn fractional_page_sizes_keep_visible_and_prefetched_images_resident() {
+        use crate::cache::{PageCache, PageKey, scale_key};
+        use gpui::RenderImage;
+        use image::{Frame, RgbaImage};
+        use std::sync::Arc;
+
+        // A fit-width cover and its taller neighbour, both over the 32 MiB
+        // floor together. Fractional area used to under-budget by 10,000 bytes.
+        let sizes = [(2107.6_f32, 3081.6_f32), (2107.6, 3188.6)];
+        let (_, _, need) = page_cache_window(
+            0.0,
+            1000.0,
+            0,
+            sizes
+                .into_iter()
+                .enumerate()
+                .map(|(p, (w, h))| row(p, p, h, page_image_bytes(w, h, 1.0))),
+        );
+        let mut cache = PageCache::new(need.max(super::CACHE_BUDGET));
+        let key = |page| PageKey {
+            page,
+            scale_key: scale_key(1.0),
+            rotation: 0,
+        };
+        let old_need: usize = sizes.iter().map(|(w, h)| (w * h * 4.0) as usize).sum();
+        let mut old_cache = PageCache::new(old_need.max(super::CACHE_BUDGET));
+        for (p, (w, h)) in sizes.into_iter().enumerate() {
+            let image = Arc::new(RenderImage::new([Frame::new(RgbaImage::new(1, 1))]));
+            let bytes = (w.round() as usize) * (h.round() as usize) * 4;
+            old_cache.insert(key(p as u32), image.clone(), bytes);
+            cache.insert(key(p as u32), image, bytes);
+        }
+        assert!(
+            !old_cache.contains(&key(0)),
+            "fixture must reproduce the old eviction"
+        );
+        for _ in 0..100 {
+            assert!(
+                cache.get(&key(0)).is_some(),
+                "cover was evicted by its neighbour"
+            );
+            assert!(cache.contains(&key(1)), "prefetched neighbour was evicted");
+        }
+        assert!(cache.take_evicted().is_empty());
+    }
+
+    #[test]
+    fn page_budget_covers_independently_rounded_axes() {
+        for scale in [0.35, 1.0, 1.5, 4.617] {
+            let (w, h) = (456.61_f32 * scale, 667.47_f32 * scale);
+            let budget = page_image_bytes(456.61, 667.47, scale);
+            for axis in [f32::round, f32::ceil] {
+                assert!(budget >= (axis(w) as usize) * (axis(h) as usize) * 4);
+            }
+        }
+        assert_eq!(page_image_bytes(100.0, 200.0, 1.5), 150 * 300 * 4);
+        assert_eq!(page_image_bytes(f32::MAX, f32::MAX, 2.0), usize::MAX);
+    }
+
+    fn row(first: usize, last: usize, height: f32, bytes: usize) -> CacheRow {
+        CacheRow {
+            first,
+            last,
+            height,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn single_pages_keep_visible_ahead_and_previous_images() {
+        let rows = [
+            row(2, 2, 100.0, 10),
+            row(3, 3, 100.0, 20),
+            row(4, 4, 100.0, 30),
+        ];
+        assert_eq!(page_cache_window(75.0, 50.0, 5, rows), (2, 4, 65));
+    }
+
+    #[test]
+    fn two_page_rows_include_both_partners() {
+        let rows = [
+            row(0, 1, 100.0, 30),
+            row(2, 3, 100.0, 70),
+            row(4, 5, 100.0, 110),
+        ];
+        assert_eq!(page_cache_window(0.0, 100.0, 0, rows), (0, 3, 100));
+    }
+
+    #[test]
+    fn book_cover_does_not_undercount_the_following_spread() {
+        let rows = [
+            row(0, 0, 80.0, 10),
+            row(1, 2, 100.0, 50),
+            row(3, 4, 100.0, 90),
+        ];
+        assert_eq!(page_cache_window(0.0, 120.0, 0, rows), (0, 4, 150));
+    }
+
+    #[test]
+    fn mixed_row_heights_and_sizes_do_not_use_the_first_row_as_a_template() {
+        let rows = [
+            row(2, 3, 200.0, 100),
+            row(4, 5, 25.0, 20),
+            row(6, 7, 30.0, 40),
+            row(8, 8, 80.0, 15),
+        ];
+        assert_eq!(page_cache_window(190.0, 60.0, 7, rows), (2, 8, 182));
+    }
+
+    #[test]
+    fn final_unpaired_page_and_empty_documents_stay_in_bounds() {
+        assert_eq!(
+            page_cache_window(5.0, 500.0, 30, [row(4, 4, 100.0, 10)]),
+            (4, 4, 40)
+        );
+        assert_eq!(page_cache_window(0.0, 500.0, 0, []), (0, 0, 0));
+    }
+}
 
 /// A page point held at the pointer (or viewport centre) throughout a zoom burst.
 /// Both immediate and post-layout positioning use this single anchor.
@@ -2281,8 +2448,10 @@ impl Reader {
         if !info.permissions.print {
             return Err("This PDF's owner doesn't allow printing it.");
         }
+        // Print layout supplies its own rotation to the engine. Keep source sizes
+        // in document coordinates, independent of the reader's view rotation.
         let sizes = (0..self.page_count())
-            .map(|i| self.page_size_pt(i))
+            .map(|i| self.raw_page_size(i))
             .collect();
         Ok((doc, sizes))
     }
@@ -3450,27 +3619,41 @@ impl Reader {
                 self.last_top = top;
                 self.scrolled = true;
             }
-            let lo = top as u64;
-            let ppt = self.px_per_pt(lo as usize);
-            let page_h = (self.page_size(lo as usize).h * ppt + GAP).max(1.0);
-            let on_screen = (self.viewport.1 / page_h).ceil() as u64 + 1;
-            let hi = (lo + on_screen).min(self.page_count().saturating_sub(1) as u64);
+            let lead = self.row_lead(top);
+            let row_bytes = |lead| {
+                [Some(lead), self.row_partner(lead)]
+                    .into_iter()
+                    .flatten()
+                    .map(|p| {
+                        let s = self.page_size(p);
+                        let dev = self.px_per_pt(p) * window.scale_factor();
+                        page_image_bytes(s.w, s.h, dev)
+                    })
+                    .fold(0usize, usize::saturating_add)
+            };
+            let previous_bytes = if lead > 0 {
+                row_bytes(self.row_lead(lead - 1))
+            } else {
+                0
+            };
+            // Walk actual rows: the Book cover has one page, the next row
+            // two; mixed-size rows need their own pad-aware heights too.
+            let rows = (lead..self.page_count())
+                .filter(|&p| self.row_lead(p) == p)
+                .map(|p| CacheRow {
+                    first: p,
+                    last: self.row_partner(p).unwrap_or(p),
+                    height: self.row_height(p),
+                    bytes: row_bytes(p),
+                });
+            let (lo, hi, need) = page_cache_window(
+                f32::from(self.list.logical_scroll_top().offset_in_item),
+                self.viewport.1,
+                previous_bytes,
+                rows,
+            );
             self.visible
                 .store((hi << 32) | lo, std::sync::atomic::Ordering::Relaxed);
-
-            // The cache must hold the pages on screen and the next ones,
-            // whatever the window and screen: at fit width on a large
-            // high-DPI screen one page is ~30 MB, and a fixed 64 MB evicted
-            // pages still on screen while scrolling (they flickered as they
-            // were drawn again).
-            let s = self.page_size(lo as usize);
-            let dev = ppt * window.scale_factor();
-            let page_bytes = (s.w * dev) * (s.h * dev) * 4.0;
-            // On screen, the one drawn ahead, and the one just left (so
-            // turning back never redraws). Each is a texture of tens of
-            // megabytes on a large screen; a third spare one was rarely
-            // shown again before it was drawn anyway.
-            let need = (page_bytes as usize).saturating_mul(on_screen as usize + 2);
             self.cache.set_budget(CACHE_BUDGET.max(need));
         }
         let page = self.current_page();

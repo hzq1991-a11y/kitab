@@ -20,6 +20,8 @@ const MAGIC: &str = "KITAB1";
 /// The line that names a tool. An older Kitab reads it as a relative path
 /// and skips it, so it just opens the files.
 const TOOL_LINE: &str = "@tool ";
+/// The line that asks for the print sheet once the file has loaded.
+const PRINT_LINE: &str = "@print";
 
 /// A tool a launch can open on its files (the file manager's right-click
 /// menu: `kitab --tool merge a.pdf b.pdf`).
@@ -79,11 +81,18 @@ impl Tool {
 pub struct Request {
     pub tool: Option<Tool>,
     pub paths: Vec<PathBuf>,
+    /// Open Kitab's print sheet on the file once it has loaded (Explorer's
+    /// Print verb). The silent `--print` command keeps its own path.
+    pub print: bool,
 }
 
 impl Request {
     pub fn open(paths: Vec<PathBuf>) -> Request {
-        Request { tool: None, paths }
+        Request {
+            tool: None,
+            paths,
+            print: false,
+        }
     }
 
     /// macOS's Quick Actions hand files over as `kitab://tool/WORD?list=FILE`
@@ -119,6 +128,7 @@ impl Request {
         Some(Request {
             tool: Some(tool),
             paths,
+            print: false,
         })
     }
 }
@@ -140,6 +150,10 @@ fn message(req: &Request) -> Vec<u8> {
         text.push('\n');
         text.push_str(TOOL_LINE);
         text.push_str(tool.word());
+    }
+    if req.print {
+        text.push('\n');
+        text.push_str(PRINT_LINE);
     }
     for f in &req.paths {
         let abs = if f.is_absolute() {
@@ -171,6 +185,10 @@ pub fn parse(bytes: &[u8]) -> Option<Request> {
     for line in lines.filter(|l| !l.is_empty()) {
         if let Some(word) = line.strip_prefix(TOOL_LINE) {
             req.tool = Tool::from_word(word);
+            continue;
+        }
+        if line == PRINT_LINE {
+            req.print = true;
             continue;
         }
         let p = PathBuf::from(line);
@@ -537,7 +555,15 @@ relative.pdf"
         // A tool and its files (the right-click menu).
         let req = Request {
             tool: Some(Tool::Merge),
-            paths: vec![abs.clone(), abs],
+            paths: vec![abs.clone(), abs.clone()],
+            print: false,
+        };
+        assert_eq!(parse(&message(&req)), Some(req));
+        // Explorer's Print: the file, then Kitab's sheet once it loads.
+        let req = Request {
+            tool: None,
+            paths: vec![abs],
+            print: true,
         };
         assert_eq!(parse(&message(&req)), Some(req));
         // A tool this Kitab doesn't know: the files still open.

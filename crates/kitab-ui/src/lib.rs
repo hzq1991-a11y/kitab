@@ -94,8 +94,12 @@ pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) {
 /// A launch's request: open its files, or (the file manager's right-click
 /// menu) open a tool on them in the main window, which comes to the front.
 pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) {
-    let Some(tool) = req.tool else {
-        open_paths(cx, req.paths);
+    let kitab_os::instance::Request { tool, paths, print } = req;
+    let Some(tool) = tool else {
+        open_paths(cx, paths);
+        if print {
+            print_active(cx);
+        }
         return;
     };
     // The window first (macOS keeps running without one), then the tool.
@@ -109,7 +113,18 @@ pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) {
     if let Some(handle) = cx.try_global::<MainWindow>().map(|w| w.0) {
         let _ = handle.update(cx, |ws, window, cx| {
             window.activate_window();
-            ws.run_tool(tool, req.paths, window, cx);
+            ws.run_tool(tool, paths, window, cx);
+        });
+    }
+}
+
+/// Explorer's Print: the window is up on the file; open its sheet as soon as
+/// the pages are known (the reader may still be loading it).
+pub fn print_active(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<MainWindow>().map(|w| w.0) {
+        let _ = handle.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.request_print(window, cx);
         });
     }
 }

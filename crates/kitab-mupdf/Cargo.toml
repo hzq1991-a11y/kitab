@@ -11,6 +11,10 @@ publish = false
 
 [dependencies]
 kitab-core = { workspace = true }
+# Layout is independent of core/engines; consume its exact physical sheet plan.
+kitab-print = { path = "../kitab-print" }
+tempfile = "3"
+same-file = "1"
 mupdf = { workspace = true }
 # The raw MuPDF calls the safe crate does not expose (store shrinking, permissions,
 # repair flag). Same version the `mupdf` crate pins, so it adds no code.
@@ -43,6 +47,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # only the glyphs used embedded. MIT; MIT OR Apache-2.0.
 rustybuzz = "0.20.1"
 subsetter = { version = "0.2.6", default-features = false }
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 # Tests make a large PNG to put in a PDF.

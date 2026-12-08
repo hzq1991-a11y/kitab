@@ -1658,8 +1658,9 @@ impl Reader {
                     .h(px(line_px()))
                     .w_full()
                     .flex()
-                    // Room for the minimap on the right (text and data files).
-                    .pr(px(edit.minimap_w()))
+                    // The scroll bar overlays the lines: keep the text
+                    // column clear of it as well as the minimap.
+                    .pr(px(edit.minimap_w() + BAR))
                     .when(ix == caret_line && focused, |d| {
                         d.bg(st.c(|c| c.hover).opacity(0.6))
                     })

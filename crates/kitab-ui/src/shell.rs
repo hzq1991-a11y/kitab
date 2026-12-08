@@ -31,6 +31,7 @@ use std::time::Duration;
 
 mod arrange_ui;
 mod combine;
+mod copy_path;
 mod home_ui;
 mod library_ui;
 mod lookup_card;
@@ -185,9 +186,6 @@ pub struct Workspace {
     left_tab: Option<gpui::EntityId>,
     /// The width the tabs got last frame (crowded tabs fill the strip).
     tab_w: f32,
-    /// How many tabs there were last frame: the strip's measured width is
-    /// for that many.
-    tab_n: usize,
     /// Tabs pinned to the front of the strip: always the first this many
     /// (`MAX_PINNED` at most), drawn before the strip's scrolling part.
     pinned_n: usize,
@@ -244,7 +242,11 @@ pub struct Workspace {
     /// The print sheet (Ctrl+P), when open.
     print: Option<print_ui::PrintSheet>,
     print_serial: u64,
-    /// Linux without a print portal: Ctrl+P opens Kitab's own sheet.
+    /// Explorer's Print asked for the sheet before the file finished loading:
+    /// open it when the reader says it is ready.
+    print_after_open: bool,
+    /// Linux without a print portal: Ctrl+P opens the system's dialog anyway.
+    #[cfg_attr(windows, allow(dead_code))]
     print_no_portal: bool,
     /// A Markdown document laid out on paper while it prints.
     md_print: Option<print_ui::MdPrint>,
@@ -363,7 +365,6 @@ impl Workspace {
             shown_tab: None,
             left_tab: None,
             tab_w: 0.0,
-            tab_n: 0,
             pinned_n: 0,
             tab_snap: None,
             tab_glide: None,
@@ -387,6 +388,7 @@ impl Workspace {
             window_active: true,
             title_squeezed: false,
             print: None,
+            print_after_open: false,
             print_serial: 0,
             print_no_portal: false,
             md_print: None,
@@ -846,7 +848,33 @@ impl Workspace {
                     // The library knows the document only once it has opened; save again.
                     ReaderEvent::Opened => {
                         this.save_session(cx);
+                        // Explorer's Print: the file is ready, so the sheet can
+                        // read its page sizes and preview it.
+                        let print_now = this.print_after_open
+                            && this
+                                .active_reader()
+                                .is_some_and(|r| r.entity_id() == reader.entity_id());
+                        if let Some(path) = std::env::var_os("KITAB_PRINT_TRACE") {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(path)
+                            {
+                                let _ = writeln!(
+                                    f,
+                                    "opened: pending={} print_now={print_now}",
+                                    this.print_after_open
+                                );
+                            }
+                        }
+                        if print_now {
+                            this.print_after_open = false;
+                        }
                         cx.notify();
+                        if print_now {
+                            this.open_print(window, cx);
+                        }
                     }
                     ReaderEvent::PageChanged => cx.notify(),
                     ReaderEvent::ContextMenu(at) => this.page_menu(reader.clone(), *at, window, cx),
@@ -964,6 +992,13 @@ impl Workspace {
             let title = t.read(cx).title();
             window.set_window_title(&format!("{title} · Kitab"));
             window.focus(&t.focus_handle(cx));
+            // Explorer's Print may have asked before this tab was active (a
+            // restored session or a slow file): open the sheet now if its
+            // pages are already known.
+            if self.print_after_open && t.read(cx).print_source().is_ok() {
+                self.print_after_open = false;
+                self.open_print(window, cx);
+            }
             // Reading, not browsing: after a while Home's covers go (the
             // disk cache brings them back quickly).
             self.after(Duration::from_secs(30), cx, |ws, _| {
@@ -1555,15 +1590,26 @@ impl Workspace {
         // end looked like a gap after Home). Scrolling to the active tab then
         // lands on a tab's edge too.
         let measured = f32::from(self.tab_scroll.bounds().size.width);
-        // Tabs came or went since it was measured (a restore adds them all
-        // at once): last frame's width is for the old strip, which took
-        // three frames of tabs changing width to settle. Crowded, the strip
-        // takes the room, so start from that; the next frame refines it by
-        // a pixel or two.
-        let stale = self.tabs.len() != self.tab_n;
-        self.tab_n = self.tabs.len();
-        let strip_w = if stale && crowded { room } else { measured };
+        // Crowded, the strip is the room, decided by the same frame that sets
+        // the widths. A painted width would carry last frame's layout back
+        // into this one — k dips, the tabs widen, k grows, they narrow — and
+        // the tabs drift while anything repaints (a scroll, a resize).
+        let strip_w = if crowded { room } else { measured };
         let tab_w = tab_width_of(n, room, strip_w, tab_max);
+        if let Some(path) = std::env::var_os("KITAB_TRACE_TABS") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(
+                    file,
+                    "tabs n={n} room={room:.4} measured={measured:.4} width={tab_w:.4} crowded={crowded} arrows={arrows} offset={:.4}",
+                    f32::from(self.tab_scroll.offset().x)
+                );
+            }
+        }
         // The strip's arrows or the wheel: on towards where they're taking it.
         self.tab_glide_step(window);
         let resized = (tab_w - self.tab_w).abs() > 0.5;
@@ -1642,8 +1688,9 @@ impl Workspace {
         }
         let mut strip = div()
             .id("tab-strip")
-            // As wide as its tabs, at most what the bar has left (the drag
-            // area keeps DRAG_MIN): it gives way first, then scrolls.
+            // A crowded strip fills an independently sized viewport: its own
+            // rounded tab widths must not determine next frame's measurement.
+            .when(crowded, |d| d.w_full())
             .flex_shrink()
             .flex()
             .items_center()
@@ -1993,6 +2040,10 @@ impl Workspace {
         let strip = div()
             .relative()
             .flex()
+            // Keep the viewport independent of the widths calculated from
+            // its previous measurement. Short, uncrowded titles still size
+            // naturally, keeping the new-tab button beside the last title.
+            .when(crowded, |d| d.w(px(n * (tab_max + 4.0) - 4.0)))
             .flex_shrink()
             .min_w_0()
             .h_full()
@@ -4355,6 +4406,7 @@ impl Workspace {
             .text_color(st.c(|c| c.text))
             .font_family("Segoe UI")
             .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
+            .on_action(cx.listener(|ws, _: &CopyFilePath, _, cx| ws.copy_file_path(cx)))
             .on_action(cx.listener(|ws, _: &ImagesToPdf, window, cx| ws.images_to_pdf(window, cx)))
             .on_action(cx.listener(|ws, _: &MoveToTrash, window, cx| ws.trash_key(window, cx)))
             .on_action(cx.listener(|ws, _: &MoveToTrashAsk, window, cx| ws.trash_asked(window, cx)))
@@ -7001,7 +7053,7 @@ impl Workspace {
         out.extend(self.combine_view(st, window, cx));
         out.extend(self.save_page_view(st, window, cx));
         out.extend(self.palette_view(st, cx));
-        out.extend(self.print_view(st, cx));
+        out.extend(self.print_view(st, window, cx));
         out.extend(self.password_view(st, cx));
         out.extend(self.sign_view(st, cx));
         out.extend(self.sign_confirm_view(st, cx));
