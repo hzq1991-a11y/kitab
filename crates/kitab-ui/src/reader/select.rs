@@ -425,7 +425,11 @@ impl Reader {
         let a = if page == p0 { i0 } else { 0 };
         let b = if page == p1 { i1 } else { chars.len() };
         let size = self.raw_page_size(ix);
-        let color = st.c(|c| c.accent).opacity(0.3);
+        let color = {
+            let mut color = st.c(|c| c.accent);
+            color.a = 0.3;
+            color
+        };
         let mut out = Vec::new();
         let mut run: Option<(u32, RectPt)> = None;
         let flush = |r: RectPt, out: &mut Vec<AnyElement>| {
@@ -474,6 +478,15 @@ pub(super) fn union(a: RectPt, b: RectPt) -> RectPt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_opacity_is_independent_of_accent_alpha() {
+        let accent = gpui::hsla(0.0, 0.0, 0.0, 0.0);
+        let broken = accent.opacity(0.3);
+        let fixed = gpui::hsla(accent.h, accent.s, accent.l, 0.3);
+        assert_eq!(broken.a, 0.0);
+        assert_eq!(fixed.a, 0.3);
+    }
 
     #[test]
     fn select_all_runs_to_the_last_page_end() {

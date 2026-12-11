@@ -44,6 +44,32 @@ def unescape(s: str) -> str:
     )
 
 
+def looks_like_text(text: str) -> bool:
+    """Whether a literal written where a widget is made shows as text.
+
+    Icons, element ids, shortcuts and format strings sit next to real labels in
+    the same calls; this keeps them out of the catalogs.
+    """
+    if len(text) < 2 or len(text) > 160 or not re.search(r"[A-Za-z]", text):
+        return False
+    if re.search(r"[{}<>_]|::|\\.rs|\.exe|\.pdf|^[a-z0-9-]+$", text):
+        return False
+    return " " in text.strip() or text[:1].isupper()
+
+
+def body_of(src: str, open_brace: int) -> str:
+    """The text inside the braces starting at `open_brace` (which is a `{`)."""
+    depth = 0
+    for i in range(open_brace, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_brace + 1 : i]
+    return src[open_brace + 1 :]
+
+
 def texts() -> list[str]:
     found: list[str] = []
 
@@ -57,8 +83,33 @@ def texts() -> list[str]:
         src = path.read_text(encoding="utf-8")
         # Text only the tests use isn't shown.
         src = src.split("#[cfg(test)]\nmod tests")[0]
-        for m in re.finditer(r"\btrf?\(\s*" + lit, src):
+        for m in re.finditer(r"\btr(?:_any|f)?\(\s*" + lit, src):
             add(m.group(1))
+        # Widgets translate what they are given (the interface language is
+        # applied in tooltip, menu, text field, section and settings helpers),
+        # so the English written at the call site is the text to translate.
+        for pattern in (
+            r"\.tip\(\s*" + lit,
+            r"MenuItem::(?:new|Heading|Submenu)\(\s*" + lit,
+            r"TextField::new\(\s*" + lit + r"\s*,\s*false\s*,\s*" + lit,
+            r"\.child\(\s*" + lit,
+            # Labels kept as strings and passed on (a shelf chip's name).
+            lit + r"\.to_string\(\)",
+            # A placeholder kept in a const and handed to a widget. Only the
+            # names that hold words: other consts are element ids and keymap
+            # contexts.
+            r"const\s+[A-Z_0-9]*(?:PLACEHOLDER|LABEL|TITLE)[A-Z_0-9]*:\s*&(?:'static\s+)?str\s*=\s*" + lit,
+        ):
+            for m in re.finditer(pattern, src):
+                for group in m.groups():
+                    if group and looks_like_text(unescape(group)):
+                        add(group)
+        # Every `fn label()` builds the name a menu, tip or settings row shows.
+        for m in re.finditer(r"fn label\([^)]*\)[^{]*\{", src):
+            body = body_of(src, m.end() - 1)
+            for s in re.finditer(lit, body):
+                if looks_like_text(unescape(s.group(1))):
+                    add(s.group(1))
     menu = (UI / "shell" / "menu_bar.rs").read_text(encoding="utf-8")
     menu = menu[menu.index("const MENUS") :]
     menu = menu[: menu.index("\n];")]

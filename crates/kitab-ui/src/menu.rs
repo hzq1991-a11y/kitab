@@ -308,7 +308,7 @@ pub fn panel(
                     .pb(px(4.0))
                     .text_size(px(11.0))
                     .text_color(st.c(|c| c.faint))
-                    .child(t.clone())
+                    .child(crate::i18n::tr_any(t).to_owned())
                     .into_any_element(),
             ),
             MenuItem::Custom(f) => rows.push(f(st, cx)),
@@ -370,7 +370,16 @@ pub fn panel(
                         ))
                         // A long label (a document title, a collection name)
                         // ends in "…" rather than pushing the key off the menu.
-                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        // Menu labels are written in English at their call
+                        // sites; the interface's language shows them translated
+                        // (an unknown label, a file name, comes back as itself).
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(crate::i18n::tr_any(label).to_owned()),
+                        )
                         .when(*checked && ic.is_some(), |d| {
                             d.child(
                                 svg()

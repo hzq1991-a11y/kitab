@@ -57,6 +57,8 @@ pub struct Style {
     pub scroll_bar: bool,
     /// It shows only while the pages move, then fades out.
     pub scroll_bar_fade: bool,
+    /// Blank-page drags pan; text drags still select (opt-in).
+    pub smart_pan_select: bool,
     pub smooth_scroll: bool,
     pub scroll_60hz: bool,
     /// The open-tab count in the title bar.
@@ -226,6 +228,7 @@ impl Style {
             status_items: s.status_items,
             scroll_bar: s.scroll_bar,
             scroll_bar_fade: s.scroll_bar_fade,
+            smart_pan_select: s.smart_pan_select,
             smooth_scroll: s.smooth_scroll,
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
@@ -347,6 +350,7 @@ impl Style {
             status_items: self.status_items,
             scroll_bar: self.scroll_bar,
             scroll_bar_fade: self.scroll_bar_fade,
+            smart_pan_select: self.smart_pan_select,
             smooth_scroll: self.smooth_scroll,
             scroll_60hz: self.scroll_60hz,
             tab_count: self.tab_count,

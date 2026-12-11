@@ -39,6 +39,9 @@ pub trait Tip: Sized {
 impl Tip for Stateful<Div> {
     fn tip(self, text: impl Into<SharedString>) -> Self {
         let text: SharedString = text.into();
+        // Tips are written in English at the call site; the interface's
+        // language shows them translated.
+        let text: SharedString = crate::i18n::tr_any(&text).to_owned().into();
         // Shortcuts in tips are written for Windows and Linux; a Mac shows Cmd.
         let text: SharedString = crate::shortcuts::for_os(&text).into_owned().into();
         self.tooltip(move |_: &mut Window, cx: &mut App| -> AnyView {

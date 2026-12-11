@@ -102,7 +102,7 @@ pub(super) struct Tiles {
     pub(super) seen: HashMap<usize, (f32, f32, f32, f32)>,
     map: HashMap<TileKey, Arc<RenderImage>>,
     order: VecDeque<TileKey>,
-    pending: HashSet<TileKey>,
+    pending: crate::render_schedule::Pending<TileKey>,
     /// Retry deadlines and counts; cancellations wait too but do not count as errors.
     failures: HashMap<TileKey, TileRetry>,
     /// Updated from the sheet's actual paint bounds. These tiles must survive
@@ -129,28 +129,22 @@ impl Drop for Tiles {
 
 impl Tiles {
     fn publish_wanted(&mut self) {
+        self.pending.retain(|key| self.wanted.contains(key));
         self.live_wanted.retain(|key, weak| {
             let Some(flag) = weak.upgrade() else {
                 return false;
             };
-            flag.store(
-                self.wanted.contains(key),
-                std::sync::atomic::Ordering::Release,
-            );
+            if !self.wanted.contains(key) {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+            }
             true
         });
     }
 
     fn wanted_for(&mut self, key: TileKey) -> crate::engine::Wanted {
-        let flag = self
-            .live_wanted
-            .get(&key)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_else(|| {
-                Arc::new(std::sync::atomic::AtomicBool::new(
-                    self.wanted.contains(&key),
-                ))
-            });
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(
+            self.wanted.contains(&key),
+        ));
         self.live_wanted.insert(key, Arc::downgrade(&flag));
         Arc::new(move || flag.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -275,6 +269,12 @@ impl Reader {
             if sheet.top() > view.bottom() {
                 break;
             }
+            if sheet.bottom() <= view.top()
+                || sheet.right() <= view.left()
+                || sheet.left() >= view.right()
+            {
+                continue;
+            }
             self.tiles.seen.insert(
                 ix,
                 (
@@ -286,6 +286,21 @@ impl Reader {
             );
         }
         let seen = &self.tiles.seen;
+        self.pending.generation(self.generation);
+        self.pending.priorities(|key| {
+            if seen.contains_key(&(key.page as usize)) {
+                0
+            } else {
+                2
+            }
+        });
+        if !crate::render_schedule::legacy() && !seen.is_empty() {
+            let lo = *seen.keys().min().unwrap() as u32;
+            let hi = *seen.keys().max().unwrap() as u32;
+            self.pending.retain_viewport(|key| {
+                key.page.saturating_add(1) >= lo && key.page <= hi.saturating_add(1)
+            });
+        }
         self.tiles
             .wanted
             .retain(|key| seen.contains_key(&(key.page as usize)));
@@ -603,7 +618,9 @@ impl Reader {
                 return;
             }
         }
-        self.tiles.pending.insert(key);
+        let Some(ticket) = self.tiles.pending.insert(key, 1) else {
+            return;
+        };
         let wanted = self.tiles.wanted_for(key);
         let engine = self.engine.clone();
         let tint = self.page_tint(cx);
@@ -614,12 +631,34 @@ impl Reader {
             tile: Some(rect),
             generation: key.generation,
         };
+        let mut timing = RenderTrace::enqueue(doc, req, "tile_demand");
+        let live_ticket = ticket.clone();
+        let wanted: crate::engine::Wanted = Arc::new(move || live_ticket.live() && wanted());
+        let wanted = timing.observe_wanted(&ticket, wanted);
         cx.spawn(async move |this, cx| {
-            let rendered = cx
+            timing.first_poll();
+            let permit = crate::render_schedule::acquire(ticket.clone()).await;
+            if permit.is_none() {
+                timing.cancelled_before_run();
+                if let Some(line) = timing.received(&Ok(None)) {
+                    cx.background_spawn(async move {
+                        crate::render_trace::write_terminal_line(line);
+                    })
+                    .detach();
+                }
+                let _ = this.update(cx, |r, cx| {
+                    if r.tiles.pending.remove(&key, &ticket) {
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            let (rendered, timing) = cx
                 .background_spawn(async move {
+                    let _permit = permit;
                     // Tinted tiles are recoloured on the CPU; untinted ones can
                     // arrive as the GPU texture (decisions D20).
-                    match tint {
+                    let rendered = timing.run(|| match tint {
                         Some(t) => engine.render_when(doc, req, wanted).map(|rendered| {
                             rendered.map(|mut bitmap| {
                                 t.apply(&mut bitmap.bgra);
@@ -627,11 +666,17 @@ impl Reader {
                             })
                         }),
                         None => engine.render_shared_when(doc, req, wanted),
-                    }
+                    });
+                    (rendered, timing)
                 })
                 .await;
+            if let Some(line) = timing.received(&rendered) {
+                crate::render_trace::write_line(line);
+            }
             let _ = this.update(cx, |r, cx| {
-                r.tiles.pending.remove(&key);
+                if !r.tiles.pending.remove(&key, &ticket) {
+                    return;
+                }
                 // A hidden tab has cleared its working set, so late results must not refill it.
                 if key.generation != r.generation || r.parked || !r.tiles.wanted.contains(&key) {
                     return;
@@ -745,6 +790,23 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_same_tile_never_revives_cancelled_work() {
+        let mut tiles = Tiles::default();
+        tiles.wanted.insert(key(0));
+        let old_ticket = tiles.pending.insert(key(0), 1).unwrap();
+        let old_wanted = tiles.wanted_for(key(0));
+        tiles.clear();
+        tiles.wanted.insert(key(0));
+        let replacement = tiles.pending.insert(key(0), 1).unwrap();
+        let replacement_wanted = tiles.wanted_for(key(0));
+        tiles.publish_wanted();
+        assert!(!old_ticket.live() && !old_wanted());
+        assert!(replacement.live() && replacement_wanted());
+        assert!(!tiles.pending.remove(&key(0), &old_ticket));
+        assert!(tiles.pending.contains(&key(0)));
+    }
+
+    #[test]
     fn finished_worker_flags_are_pruned_from_ui_state() {
         let mut tiles = Tiles::default();
         tiles.wanted.insert(key(0));
@@ -794,7 +856,7 @@ mod tests {
     #[test]
     fn generation_change_clears_pending_and_visible_keys_without_images() {
         let mut tiles = Tiles::default();
-        tiles.pending.insert(key(0));
+        tiles.pending.insert(key(0), 1);
         tiles.wanted.insert(key(0));
         assert!(!tiles.drop_other_generations(2));
         assert!(tiles.pending.is_empty());
@@ -910,7 +972,7 @@ mod tests {
             };
             tiles.insert(key, Arc::new(RenderImage::new([image::Frame::new(buffer)])));
         }
-        tiles.pending.insert(key(0));
+        tiles.pending.insert(key(0), 1);
         tiles.wanted.insert(key(0));
         tiles
             .failures

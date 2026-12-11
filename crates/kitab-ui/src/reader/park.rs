@@ -22,6 +22,9 @@ impl Reader {
         // Reading aloud in a tab you can't see: paused until you're back.
         self.pause_read_aloud(cx);
         let was_parked = std::mem::replace(&mut self.parked, true);
+        if !crate::render_schedule::legacy() {
+            self.pending.clear();
+        }
         if !was_parked && let Some(doc) = self.doc {
             // Off the UI thread: it only queues a message per helper.
             let engine = self.engine.clone();
@@ -62,6 +65,7 @@ impl Reader {
 
     /// Every rendered page, for a tab that is closing.
     pub fn release_all(&mut self) -> Vec<Arc<RenderImage>> {
+        self.pending.clear();
         self.cache.clear();
         self.tiles.clear();
         if let Some(md) = self.md.as_mut() {

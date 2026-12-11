@@ -19,6 +19,43 @@ use std::time::{Duration, Instant};
 /// The thumb is never shorter than this, in pixels.
 const MIN_THUMB: f32 = 28.0;
 
+/// The horizontal thumb's width and its left edge in a track `width` wide, for
+/// a page overhanging the window by `over` on each side, drawn at `pan_x`
+/// (-`over` shows the left edge, `over` the right).
+fn hbar_thumb_at(width: f32, viewport: f32, over: f32, pan_x: f32) -> (f32, f32) {
+    if width <= 0.0 || over <= 0.0 {
+        return (width.max(0.0), 0.0);
+    }
+    let thumb =
+        (width * viewport.max(0.0) / (viewport + 2.0 * over)).clamp(MIN_THUMB.min(width), width);
+    let travel = (width - thumb).max(0.0);
+    let left = (travel * ((pan_x + over) / (2.0 * over))).clamp(0.0, travel);
+    (thumb, left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hbar_thumb_at;
+
+    #[test]
+    fn the_horizontal_thumb_shrinks_with_the_overhang_and_stops_at_its_ends() {
+        // Half the page is hidden: the thumb is half the track, and moves
+        // from the left end to the right one with the pages.
+        let (thumb, left) = hbar_thumb_at(1000.0, 800.0, 200.0, 0.0);
+        assert!((thumb - 1000.0 * 800.0 / 1200.0).abs() < 0.01, "{thumb}");
+        assert!((left - (1000.0 - thumb) / 2.0).abs() < 0.01, "{left}");
+        let (_, at_left) = hbar_thumb_at(1000.0, 800.0, 200.0, -200.0);
+        assert!(at_left.abs() < 0.01, "{at_left}");
+        let (_, at_right) = hbar_thumb_at(1000.0, 800.0, 200.0, 200.0);
+        assert!((at_right - (1000.0 - thumb)).abs() < 0.01, "{at_right}");
+        // A longer page is a shorter thumb, but never shorter than the rule.
+        let (long, _) = hbar_thumb_at(1000.0, 200.0, 20_000.0, 0.0);
+        assert!((long - 28.0).abs() < 0.01, "{long}");
+        // No overhang (a page that fits): the whole track counts as the thumb.
+        assert_eq!(hbar_thumb_at(1000.0, 800.0, 0.0, 0.0), (1000.0, 0.0));
+    }
+}
+
 /// A fading scroll bar stays this long after the pages stop moving.
 const SHOW_FOR: Duration = Duration::from_millis(1000);
 /// Then fades out over this long.
@@ -135,6 +172,115 @@ impl Reader {
         let travel = (h - th).max(1.0);
         let f = (f32::from(y - b.origin.y) - grab) / travel;
         self.scroll_to_fraction(f, cx);
+    }
+
+    /// Where the horizontal thumb starts in a track `w` wide: the overhang,
+    /// the thumb's width and its left edge, as one calculation for the bar
+    /// and its drags.
+    fn hbar_thumb(&self, w: f32, over: f32) -> (f32, f32) {
+        hbar_thumb_at(w, self.viewport.0, over, self.pan_x)
+    }
+
+    /// Drag the horizontal thumb to reveal the overhanging part of a zoomed page.
+    pub(super) fn hbar_drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let (Some(b), Some(grab)) = (self.hbar.get(), self.hbar_grab) else {
+            return;
+        };
+        let over = self.row_overhang(self.row_lead(self.current_page()));
+        if over <= 0.0 {
+            return;
+        }
+        let w = f32::from(b.size.width);
+        let (thumb, _) = self.hbar_thumb(w, over);
+        let travel = (w - thumb).max(1.0);
+        let f = (f32::from(x - b.origin.x) - grab) / travel;
+        self.pan_x = ((f.clamp(0.0, 1.0) * 2.0 - 1.0) * over).clamp(-over, over);
+        self.scrolled = true;
+        cx.notify();
+    }
+
+    /// A horizontal bar appears only when a page is wider than the viewport.
+    pub(super) fn horizontal_scroll_bar(
+        &self,
+        st: &Style,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // The bar's bounds are the pointer's hit area: they go stale as soon
+        // as it isn't drawn (a press at the bottom would still land on it).
+        if !st.scroll_bar || self.md.is_some() || self.page_count() == 0 {
+            self.hbar.set(None);
+            return None;
+        }
+        let over = self.row_overhang(self.row_lead(self.current_page()));
+        if over <= 0.5 {
+            self.hbar.set(None);
+            return None;
+        }
+        let cell = self.hbar.clone();
+        let width = self.viewport.0.max(1.0);
+        let (thumb, left) = self.hbar_thumb(width, over);
+        let dragging = self.hbar_grab.is_some();
+        // A page wider than the window is white under the bar, so a thumb
+        // tinted from the theme's text alone all but vanishes there: the bar
+        // carries a solid track of the window's own colour, and the thumb
+        // keeps its weight on top of that.
+        let track = st.ca(|c| c.bg, 0.92);
+        let color = if dragging {
+            st.ca(|c| c.text, 0.75)
+        } else {
+            st.ca(|c| c.text, 0.55)
+        };
+        let bar = div()
+            .id("horizontal-scroll-bar")
+            .absolute()
+            .left(px(2.0))
+            .right(px(16.0))
+            .bottom(px(2.0))
+            .h(px(14.0))
+            .rounded_full()
+            .bg(track)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |r, e: &MouseDownEvent, _, cx| {
+                    let Some(b) = r.hbar.get() else { return };
+                    let w = f32::from(b.size.width);
+                    let over = r.row_overhang(r.row_lead(r.current_page()));
+                    if over <= 0.0 || w <= 0.0 {
+                        return;
+                    }
+                    // On the thumb: the grab keeps the point under the pointer.
+                    // On the track: the thumb's middle jumps to the pointer.
+                    let (thumb, start) = r.hbar_thumb(w, over);
+                    let at = f32::from(e.position.x - b.origin.x);
+                    r.hbar_grab = Some(if at >= start && at <= start + thumb {
+                        at - start
+                    } else {
+                        thumb / 2.0
+                    });
+                    cx.stop_propagation();
+                    r.hbar_drag_to(e.position.x, cx);
+                }),
+            )
+            // The whole 14 px strip is the hit area, thumb or track.
+            .child(
+                canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(4.0))
+                    .w(px(thumb))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(color),
+            );
+        Some(bar.into_any_element())
     }
 
     /// The scroll bar along the right edge of the pages, when the document

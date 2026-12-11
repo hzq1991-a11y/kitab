@@ -285,12 +285,13 @@ pub enum SidePane {
 
 impl SidePane {
     fn label(self) -> &'static str {
+        // Written in English and shown in the interface's language.
         match self {
-            SidePane::Contents => "Contents",
-            SidePane::Pages => "Pages",
-            SidePane::Marks => "Marks",
-            SidePane::Bookmarks => "Bookmarks",
-            SidePane::Signatures => "Signatures",
+            SidePane::Contents => crate::i18n::tr_any("Contents"),
+            SidePane::Pages => crate::i18n::tr_any("Pages"),
+            SidePane::Marks => crate::i18n::tr_any("Marks"),
+            SidePane::Bookmarks => crate::i18n::tr_any("Bookmarks"),
+            SidePane::Signatures => crate::i18n::tr_any("Signatures"),
         }
     }
 }
@@ -2258,9 +2259,9 @@ impl Workspace {
                         .text_size(st.px(|m| m.ui_text))
                         .text_color(st.c(|c| c.faint))
                         .child(if query.is_empty() {
-                            "This document has no contents list."
+                            crate::i18n::tr_any("This document has no contents list.")
                         } else {
-                            "No headings match."
+                            crate::i18n::tr_any("No headings match.")
                         }),
                 )
                 .into_any_element();
@@ -2497,7 +2498,7 @@ impl Workspace {
                     .pb(px(6.0))
                     .text_size(px(11.5))
                     .text_color(st.c(|c| c.faint))
-                    .child("Export")
+                    .child(crate::i18n::tr_any("Export"))
                     .child(export("marks-md", "Markdown", false))
                     .child(export("marks-csv", "CSV", true)),
             );
@@ -2509,7 +2510,9 @@ impl Workspace {
                     .py(px(6.0))
                     .text_size(st.px(|m| m.ui_text))
                     .text_color(st.c(|c| c.faint))
-                    .child("No marks yet. Select text and press H, or draw with Ctrl+Shift+D."),
+                    .child(crate::i18n::tr_any(
+                        "No marks yet. Select text and press H, or draw with Ctrl+Shift+D.",
+                    )),
             );
         }
         for (ix, row) in rows.into_iter().enumerate() {
@@ -2581,7 +2584,7 @@ impl Workspace {
                             .text_size(px(11.5))
                             .text_color(st.c(|c| c.accent))
                             .hover(|d| d.underline())
-                            .child("Keep its own text")
+                            .child(crate::i18n::tr_any("Keep its own text"))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 r.update(cx, |r, cx| r.revert_file_annot_text(page, index, cx));
@@ -2935,7 +2938,8 @@ impl Workspace {
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(st.c(|c| c.muted))
-                .child(text)
+                // Headings are written in English where they are made.
+                .child(crate::i18n::tr_any(text))
         };
         let has_tabs = tabs_panel.is_some();
         // The Signatures pane shows for a signed PDF only.
@@ -3359,13 +3363,15 @@ impl Workspace {
                         .text_size(px(22.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(st.c(|c| c.text))
-                        .child("No books yet"),
+                        .child(crate::i18n::tr_any("No books yet")),
                 )
                 .child(
                     div()
                         .text_size(st.px(|m| m.ui_text))
                         .text_color(st.c(|c| c.muted))
-                        .child("Drop a PDF here, or press Ctrl+O. Kitab remembers where you stop."),
+                        .child(crate::i18n::tr_any(
+                            "Drop a PDF here, or press Ctrl+O. Kitab remembers where you stop.",
+                        )),
                 )
                 .child(div().mt(px(14.0)).child(self.welcome_card(st, cx)))
                 .child(
@@ -3412,14 +3418,14 @@ impl Workspace {
                                     .text_size(px(22.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(st.c(|c| c.text))
-                                    .child("Home"),
+                                    .child(crate::i18n::tr_any("Home")),
                             )
                             .when(self.shelves.scanning, |d| {
                                 d.child(
                                     div()
                                         .text_size(px(12.5))
                                         .text_color(st.c(|c| c.muted))
-                                        .child("Looking in your folders…"),
+                                        .child(crate::i18n::tr_any("Looking in your folders…")),
                                 )
                             }),
                     )
@@ -3552,20 +3558,22 @@ impl Workspace {
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(st.c(|c| c.text))
-                            .child("Welcome to Kitab"),
+                            .child(crate::i18n::tr_any("Welcome to Kitab")),
                     )
                     .child(
                         div()
                             .text_size(px(12.5))
                             .text_color(st.c(|c| c.muted))
-                            .child("A four-page guide to try Kitab on: finding your way, marking up, themes and focus mode."),
+                            .child(crate::i18n::tr_any(
+                                "A four-page guide to try Kitab on: finding your way, marking up, themes and focus mode.",
+                            )),
                     )
                     .child(
                         div()
                             .pt(px(2.0))
                             .text_size(px(12.0))
                             .text_color(st.c(|c| c.accent))
-                            .child("Open the guide"),
+                            .child(crate::i18n::tr_any("Open the guide")),
                     ),
             )
             .into_any_element()
@@ -3873,7 +3881,9 @@ fn section_title(text: &str, st: &Style) -> AnyElement {
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(st.c(|c| c.muted))
-        .child(text.to_string())
+        // Section titles are written in English where they are made; a
+        // collection's own name comes back as itself.
+        .child(crate::i18n::tr_any(text).to_string())
         .into_any_element()
 }
 

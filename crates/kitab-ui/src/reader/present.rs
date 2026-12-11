@@ -162,7 +162,7 @@ impl Reader {
             let now = on_screen.load(Ordering::Relaxed);
             page + 1 >= now && page <= now + 1
         });
-        self.request_for(ix, key, scale, RenderFor::Thumbnail(wanted), cx);
+        self.request_for(ix, key, scale, RenderFor::Presentation(wanted), cx);
         (self.cache.any_for_page(ix as u32, self.rotation), shown)
     }
 

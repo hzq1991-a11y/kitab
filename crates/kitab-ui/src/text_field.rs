@@ -131,7 +131,8 @@ impl TextField {
             buf,
             focus: cx.focus_handle(),
             multiline,
-            placeholder: placeholder.to_string().into(),
+            // Placeholders are written in English where the field is made.
+            placeholder: crate::i18n::tr_any(placeholder).to_string().into(),
             secret: false,
             font_size: FONT_SIZE,
             tab_out: false,

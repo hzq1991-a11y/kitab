@@ -73,6 +73,7 @@ use crate::engine::{DocEngine, DocHandle};
 use crate::icons::icon;
 use crate::library::Library;
 use crate::motion;
+use crate::render_trace::RenderTrace;
 use crate::settings::{DockAt, PageNav};
 use crate::style::Style;
 use crate::tooltip::Tip;
@@ -88,7 +89,6 @@ use kitab_core::{
     DocInfo, Locator, OpenError, OutlineItem, ReadingState, RectPt, RenderRequest, SizePt, ZoomMode,
 };
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -415,7 +415,7 @@ pub struct Reader {
     painted: Rc<std::cell::RefCell<Vec<PageKey>>>,
     /// `gpui::kitab_image_misses` when this tab last looked.
     seen_misses: usize,
-    pending: HashSet<PageKey>,
+    pending: crate::render_schedule::Pending<PageKey>,
     generation: u64,
     focus: FocusHandle,
     password: String,
@@ -459,6 +459,9 @@ pub struct Reader {
     bar_grab: Option<f32>,
     /// The scroll bar that fades when the pages stop (Settings › Reading).
     bar_fade: scrollbar::BarFade,
+    /// The horizontal scroll bar's bounds and grab point.
+    hbar: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hbar_grab: Option<f32>,
     /// How far the pages are moved sideways, in pixels (more shows more of
     /// their right side), when zoomed wider than the window (issue #14).
     /// Each row keeps it within its own overhang, so a narrower page stays
@@ -727,6 +730,8 @@ const WHEEL_LINE: f32 = 33.0;
 /// is still wanted.
 enum RenderFor {
     Page { quick: bool },
+    Prefetch,
+    Presentation(crate::engine::Wanted),
     Thumbnail(crate::engine::Wanted),
 }
 
@@ -761,7 +766,7 @@ impl Reader {
             cache: PageCache::new(CACHE_BUDGET),
             painted: Rc::default(),
             seen_misses: gpui::kitab_image_misses(),
-            pending: HashSet::new(),
+            pending: Default::default(),
             generation: 1,
             focus,
             password: String::new(),
@@ -785,6 +790,8 @@ impl Reader {
             bar: Rc::new(Cell::new(None)),
             bar_grab: None,
             bar_fade: Default::default(),
+            hbar: Rc::new(Cell::new(None)),
+            hbar_grab: None,
             pan_x: 0.0,
             hand: false,
             space_hand: None,
@@ -1374,6 +1381,53 @@ impl Reader {
         })
     }
 
+    /// Whether all sheets intersecting the viewport have a render available.
+    /// Hosts can stage a replacement behind the installed reader and swap only
+    /// when this is true; opening a document alone does not mean pixels exist.
+    pub fn viewport_render_ready(&self) -> bool {
+        if self.status != Status::Open
+            || self.viewport.0 <= 0.0
+            || self.viewport.1 <= 0.0
+            || self.restore.is_some()
+            || self.pending_page.is_some()
+            || self.pending_anchor.is_some()
+        {
+            return false;
+        }
+        let visible = self.visible.load(std::sync::atomic::Ordering::Relaxed);
+        let lo = (visible & 0xffff_ffff) as u32;
+        let hi = ((visible >> 32) as u32).min(self.page_count().saturating_sub(1) as u32);
+        lo <= hi && (lo..=hi).all(|page| self.cache.any_for_page(page, self.rotation).is_some())
+    }
+
+    /// Restore a host-owned reading position after layout has measured rows.
+    /// Returns false until the viewport exists. Unlike show_page this preserves
+    /// the offset inside a page, including the list's top gap.
+    pub fn restore_reading_position(
+        &mut self,
+        state: ReadingState,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.status != Status::Open || self.viewport.0 <= 0.0 || self.viewport.1 <= 0.0 {
+            return false;
+        }
+        if self.zoom != state.zoom {
+            self.set_zoom_mode(state.zoom, cx);
+        }
+        let Locator::Fixed { page, y, .. } = state.locator;
+        let page = (page as usize).min(self.page_count().saturating_sub(1));
+        self.restore = None;
+        self.pending_page = None;
+        self.pending_anchor = None;
+        self.list.scroll_to(ListOffset {
+            item_ix: page,
+            offset_in_item: px(y.max(0.0) * self.px_per_pt(page)),
+        });
+        self.last_page = page;
+        cx.notify();
+        true
+    }
+
     /// Save now (tab closing, app quitting). Runs the store call off the UI thread.
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.reading_state() {
@@ -1514,6 +1568,32 @@ impl Reader {
         (h(lead) - h(partner)).abs() < 0.5
     }
 
+    /// Hit an actual PDF sheet using a window-logical-pixel position. The
+    /// returned point is in the page's unrotated point space, as used by links
+    /// and compiler source maps. Gaps and margins outside sheets are not hits.
+    /// This query neither scrolls nor loads characters or changes selection.
+    pub fn hit_test_page(&self, p: Point<Pixels>) -> Option<(u32, kitab_core::PointPt)> {
+        if self.status != Status::Open
+            || !self.is_pdf()
+            || self.viewport.0 <= 0.0
+            || self.viewport.1 <= 0.0
+            || self.bar.get().is_some_and(|b| b.contains(&p))
+            || self.hbar.get().is_some_and(|b| b.contains(&p))
+        {
+            return None;
+        }
+        let visible = self.visible.load(std::sync::atomic::Ordering::Relaxed);
+        let lo = (visible & 0xffff_ffff) as usize;
+        let hi = ((visible >> 32) as usize).min(self.page_count().saturating_sub(1));
+        (lo..=hi).find_map(|ix| {
+            let bounds = self.sheet_bounds(ix)?;
+            if !bounds.contains(&p) {
+                return None;
+            }
+            self.page_point(ix, p).map(|at| (ix as u32, at))
+        })
+    }
+
     /// Where page `ix`'s sheet was drawn last frame, in window pixels.
     fn sheet_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
         let lead = self.row_lead(ix);
@@ -1615,6 +1695,31 @@ impl Reader {
         self.scrolled = true;
         cx.notify();
         true
+    }
+
+    /// Whether a pointer is over an actual extracted character, rather than
+    /// the blank area around a page.
+    fn text_at_point(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some((page, _)) = self.end_at(p, cx) else {
+            return false;
+        };
+        let page_ix = page as usize;
+        let Some(b) = self.sheet_bounds(page_ix) else {
+            return false;
+        };
+        let Some(chars) = self.layers.chars.get(&page).cloned() else {
+            return false;
+        };
+        let (x, y) = crate::reader::geom::view_to_point(
+            f32::from(p.x - b.origin.x),
+            f32::from(p.y - b.origin.y),
+            self.raw_page_size(page_ix),
+            self.rotation,
+            self.px_per_pt(page_ix),
+        );
+        chars.iter().any(|c| {
+            x >= c.rect.x && x <= c.rect.x + c.rect.w && y >= c.rect.y && y <= c.rect.y + c.rect.h
+        })
     }
 
     /// The hand is out: the hand tool, or Space held.
@@ -2628,9 +2733,23 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         let Some(doc) = self.doc else { return };
-        if !self.pending.insert(key) {
+        self.pending.generation(self.generation);
+        if self.parked || self.closing {
             return;
         }
+        let priority =
+            if matches!(&what, RenderFor::Presentation(_)) || self.tiles.seen.contains_key(&ix) {
+                0
+            } else {
+                2
+            };
+        let viewport_managed = matches!(&what, RenderFor::Page { .. } | RenderFor::Prefetch);
+        let Some(ticket) = self
+            .pending
+            .insert_with_policy(key, priority, viewport_managed)
+        else {
+            return;
+        };
         kitab_os::trace::mark(&format!("request page={ix} scale={scale:.3}"));
         let engine = self.engine.clone();
         let req = RenderRequest {
@@ -2643,28 +2762,59 @@ impl Reader {
         let page = ix as u32;
         let tint = self.page_tint(cx);
         // Only the reading view's renders feed the preview timing.
+        let source = match &what {
+            RenderFor::Page { quick: false } => "page_demand",
+            RenderFor::Page { quick: true } => "quick_demand",
+            RenderFor::Prefetch => "prefetch",
+            RenderFor::Thumbnail(_) => "thumbnail",
+            RenderFor::Presentation(_) => "presentation",
+        };
+        let mut timing = RenderTrace::enqueue(doc, req, source);
+        let is_quick = matches!(&what, RenderFor::Page { quick: true });
         let (wanted, quick): (crate::engine::Wanted, Option<bool>) = match what {
-            RenderFor::Page { quick } => {
+            RenderFor::Page { .. } | RenderFor::Prefetch => {
                 let visible = self.visible.clone();
                 let wanted: crate::engine::Wanted = Arc::new(move || {
                     let v = visible.load(std::sync::atomic::Ordering::Relaxed);
                     let (lo, hi) = ((v & 0xFFFF_FFFF) as u32, (v >> 32) as u32);
                     page + WANTED_MARGIN >= lo && page <= hi + WANTED_MARGIN
                 });
-                (wanted, Some(quick))
+                (wanted, Some(is_quick))
             }
-            RenderFor::Thumbnail(wanted) => (wanted, None),
+            RenderFor::Thumbnail(wanted) | RenderFor::Presentation(wanted) => (wanted, None),
         };
         let trace = self.trace;
         let requested_generation = self.generation;
+        let live_ticket = ticket.clone();
+        let wanted: crate::engine::Wanted =
+            Arc::new(move || (crate::render_schedule::legacy() || live_ticket.live()) && wanted());
+        let wanted = timing.observe_wanted(&ticket, wanted);
         cx.spawn(async move |this, cx| {
+            timing.first_poll();
+            let permit = crate::render_schedule::acquire(ticket.clone()).await;
+            if permit.is_none() {
+                timing.cancelled_before_run();
+                if let Some(line) = timing.received(&Ok(None)) {
+                    cx.background_spawn(async move {
+                        crate::render_trace::write_terminal_line(line);
+                    })
+                    .detach();
+                }
+                let _ = this.update(cx, |this, cx| {
+                    if this.pending.remove(&key, &ticket) {
+                        cx.notify();
+                    }
+                });
+                return;
+            }
             let result = cx
                 .background_spawn(async move {
+                    let _permit = permit;
                     let started = std::time::Instant::now();
                     // A tinted page is recoloured on the CPU, so it must come
                     // back as bytes; an untinted one can arrive as the GPU
                     // texture itself (decisions D20).
-                    let r = match tint {
+                    let r = timing.run(|| match tint {
                         Some(t) => engine.render_when(doc, req, wanted).map(|rendered| {
                             rendered.map(|mut bitmap| {
                                 t.apply(&mut bitmap.bgra);
@@ -2672,7 +2822,7 @@ impl Reader {
                             })
                         }),
                         None => engine.render_shared_when(doc, req, wanted),
-                    };
+                    });
                     let took = started.elapsed().as_secs_f32() * 1000.0;
                     if trace {
                         let what = match &r {
@@ -2689,12 +2839,17 @@ impl Reader {
                             started.elapsed().as_millis()
                         );
                     }
-                    (r, took)
+                    (r, took, timing)
                 })
                 .await;
-            let (result, took) = result;
+            let (result, took, timing) = result;
+            if let Some(line) = timing.received(&result) {
+                crate::render_trace::write_line(line);
+            }
             let _ = this.update(cx, |this, cx| {
-                this.pending.remove(&key);
+                if !this.pending.remove(&key, &ticket) {
+                    return;
+                }
                 // The scale, rotation or colours changed while this drew: the
                 // picture belongs to a generation nothing shows now.
                 if requested_generation != this.generation {
@@ -2984,7 +3139,7 @@ impl Reader {
                 rotation: self.rotation,
             };
             if !self.cache.contains(&k) {
-                self.request(ahead, k, s, cx);
+                self.request_for(ahead, k, s, RenderFor::Prefetch, cx);
             }
         }
         let tile_els = if deep {
@@ -3012,6 +3167,11 @@ impl Reader {
             .relative()
             .cursor(if self.hand_on() {
                 self.hand_cursor()
+            } else if Style::get(cx).smart_pan_select
+                && !self.placing
+                && !(self.markup.open && self.markup.tool.is_some())
+            {
+                gpui::CursorStyle::OpenHand
             } else if self.placing || self.markup.open && self.markup.tool.is_some() {
                 gpui::CursorStyle::Crosshair
             } else {
@@ -3029,7 +3189,13 @@ impl Reader {
                     if r.placing {
                         r.place_signature(ix, e, cx);
                     } else if !r.markup_down(ix, e, window, cx) {
-                        r.select_down(ix, e, window, cx)
+                        if Style::get(cx).smart_pan_select && !r.text_at_point(e.position, cx) {
+                            r.hand_drag = Some(e.position);
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else {
+                            r.select_down(ix, e, window, cx)
+                        }
                     }
                 }),
             )
@@ -3967,6 +4133,14 @@ impl Reader {
                         cx.notify();
                     }
                 }
+                if r.hbar_grab.is_some() {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        r.hbar_drag_to(e.position.x, cx);
+                    } else {
+                        r.hbar_grab = None;
+                        cx.notify();
+                    }
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -3976,6 +4150,9 @@ impl Reader {
                         cx.notify();
                     }
                     if r.bar_grab.take().is_some() {
+                        cx.notify();
+                    }
+                    if r.hbar_grab.take().is_some() {
                         cx.notify();
                     }
                     r.select_up();
@@ -4052,7 +4229,8 @@ impl Reader {
                     // The hand takes a press on the pages (not the scroll
                     // bar) before text selection, links or fields see it.
                     .capture_any_mouse_down(cx.listener(|r, e: &MouseDownEvent, _, cx| {
-                        let on_bar = r.bar.get().is_some_and(|b| b.contains(&e.position));
+                        let on_bar = r.bar.get().is_some_and(|b| b.contains(&e.position))
+                            || r.hbar.get().is_some_and(|b| b.contains(&e.position));
                         if e.button == MouseButton::Left
                             && r.hand_on()
                             && !on_bar
@@ -4068,6 +4246,31 @@ impl Reader {
                     }))
                     .child(body)
                     .children(if code { None } else { self.scroll_bar(&st, cx) })
+                    .children(if code {
+                        None
+                    } else {
+                        let bar = self.horizontal_scroll_bar(&st, cx);
+                        if let Some(path) = std::env::var_os("KITAB_BAR_DEBUG") {
+                            use std::io::Write as _;
+                            let line = format!(
+                                "bar={} hbar_bounds={:?} vbar_bounds={:?} vp={:?} over={:.1} pan_x={:.1}\n",
+                                bar.is_some(),
+                                self.hbar.get(),
+                                self.bar.get(),
+                                self.viewport,
+                                self.row_overhang(self.row_lead(self.current_page())),
+                                self.pan_x
+                            );
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(path)
+                            {
+                                let _ = f.write_all(line.as_bytes());
+                            }
+                        }
+                        bar
+                    })
                     .children(status.map(|s| div().absolute().inset_0().child(s)))
             })
             .children(self.status_bar(&st, cx))
@@ -4118,6 +4321,25 @@ impl Reader {
                             }
                             cx.stop_propagation();
                             return;
+                        }
+                        // Shift and the wheel scroll sideways, as most readers
+                        // do; a page no wider than the window keeps scrolling
+                        // up and down.
+                        if e.modifiers.shift && !e.modifiers.control && !e.modifiers.platform {
+                            let step = e.delta.pixel_delta(px(20.0));
+                            let by = if step.x != px(0.0) {
+                                f32::from(step.x)
+                            } else {
+                                f32::from(step.y)
+                            };
+                            if by != 0.0
+                                && r.present.is_none()
+                                && r.list.viewport_bounds().contains(&e.position)
+                                && r.pan_by(-by, cx)
+                            {
+                                cx.stop_propagation();
+                                return;
+                            }
                         }
                         // Sideways (a tilting wheel, Shift+wheel, a touchpad
                         // or touch screen): the pages move when they're wider

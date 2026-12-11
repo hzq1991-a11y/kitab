@@ -268,18 +268,22 @@ impl Workspace {
     }
 
     fn shelf_name(&self, kind: ShelfKind) -> String {
+        // The shelf names are English keys; a collection shows its own name.
         match kind {
-            ShelfKind::Recent => "Recent".into(),
-            ShelfKind::All => "All documents".into(),
-            ShelfKind::Favourites => "Favourites".into(),
-            ShelfKind::InProgress => "In progress".into(),
-            ShelfKind::Finished => "Finished".into(),
+            ShelfKind::Recent => crate::i18n::tr_any("Recent").into(),
+            ShelfKind::All => crate::i18n::tr_any("All documents").into(),
+            ShelfKind::Favourites => crate::i18n::tr_any("Favourites").into(),
+            ShelfKind::InProgress => crate::i18n::tr_any("In progress").into(),
+            ShelfKind::Finished => crate::i18n::tr_any("Finished").into(),
             ShelfKind::Collection(id) => self
                 .shelves
                 .collections
                 .iter()
                 .find(|c| c.id == id)
-                .map_or_else(|| "Collection".into(), |c| c.name.clone()),
+                .map_or_else(
+                    || crate::i18n::tr_any("Collection").into(),
+                    |c| c.name.clone(),
+                ),
         }
     }
 
@@ -342,7 +346,12 @@ impl Workspace {
                         )
                         .tip("Follows a folder: new files join it, files gone from the folder leave it")
                 })
-                .child(div().min_w_0().truncate().child(label));
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(crate::i18n::tr_any(&label).to_owned()),
+                );
             if let ShelfKind::Collection(id) = kind {
                 chip = chip.on_mouse_down(
                     MouseButton::Right,
@@ -368,7 +377,7 @@ impl Workspace {
                 .on_click(
                     cx.listener(|ws, _, window, cx| ws.name_collection(None, None, window, cx)),
                 )
-                .child("+ Collection"),
+                .child(crate::i18n::tr_any("+ Collection")),
         );
         row = row.child(
             div()
@@ -384,7 +393,7 @@ impl Workspace {
                 .hover(|d| d.bg(st.hover_bg()).text_color(st.c(|c| c.text)))
                 .tip("A new collection with every document in a folder, kept in step with it")
                 .on_click(cx.listener(|ws, _, _, cx| ws.collect_folder(None, cx)))
-                .child("+ From folder"),
+                .child(crate::i18n::tr_any("+ From folder")),
         );
         if self.shelves.collections.iter().any(|c| c.synced) {
             let syncing = self.shelves.syncing;
@@ -415,9 +424,9 @@ impl Workspace {
                             .text_color(st.c(|c| c.faint)),
                     )
                     .child(if syncing {
-                        "Syncing…"
+                        crate::i18n::tr_any("Syncing…")
                     } else {
-                        "Sync folders"
+                        crate::i18n::tr_any("Sync folders")
                     }),
             );
         }
@@ -454,7 +463,7 @@ impl Workspace {
                             .path(crate::icons::icon("sort"))
                             .text_color(st.c(|c| c.muted)),
                     )
-                    .child(sort.label()),
+                    .child(crate::i18n::tr_any(sort.label())),
             );
         }
         let missing = self.shown_missing().len();
@@ -474,9 +483,10 @@ impl Workspace {
                     .hover(|d| d.bg(st.hover_bg()).text_color(st.c(|c| c.text)))
                     .on_click(cx.listener(|ws, _, window, cx| ws.clear_missing(window, cx)))
                     .child(if missing == 1 {
-                        "Remove 1 missing file".to_string()
+                        crate::i18n::tr_any("Remove 1 missing file").to_string()
                     } else {
-                        format!("Remove {missing} missing files")
+                        crate::i18n::tr_any("Remove {count} missing files")
+                            .replace("{count}", &missing.to_string())
                     }),
             );
         }
@@ -629,16 +639,16 @@ impl Workspace {
                         .text_color(st.c(|c| c.faint))
                         .child(match self.shelves.kind {
                             ShelfKind::Favourites => {
-                                "No favourites yet. Right-click a book on Home and choose Favourite."
+                                crate::i18n::tr_any("No favourites yet. Right-click a book on Home and choose Favourite.")
                             }
-                            ShelfKind::InProgress => "Nothing in progress.",
+                            ShelfKind::InProgress => crate::i18n::tr_any("Nothing in progress."),
                             ShelfKind::Finished => {
-                                "Nothing finished yet. Books count as finished at the last page, or when you mark them."
+                                crate::i18n::tr_any("Nothing finished yet. Books count as finished at the last page, or when you mark them.")
                             }
                             ShelfKind::Collection(_) => {
-                                "This collection is empty. Right-click a book on Home to add it."
+                                crate::i18n::tr_any("This collection is empty. Right-click a book on Home to add it.")
                             }
-                            _ => "No documents yet. Open some, or add a watched folder in Settings › Library.",
+                            _ => crate::i18n::tr_any("No documents yet. Open some, or add a watched folder in Settings › Library."),
                         }),
                 )
                 .into_any_element(),
