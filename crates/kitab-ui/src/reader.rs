@@ -526,6 +526,85 @@ const HISTORY_MAX: usize = 100;
 
 impl EventEmitter<ReaderEvent> for Reader {}
 
+/// Earliest outstanding redraw; superseded callbacks cannot consume its slot.
+#[derive(Default)]
+struct RenderWake {
+    pending: Option<(std::time::Instant, u64)>,
+    serial: u64,
+}
+
+impl RenderWake {
+    fn arm(&mut self, now: std::time::Instant, delay: Duration) -> Option<u64> {
+        let deadline = now + delay;
+        if self.pending.is_some_and(|(at, _)| at <= deadline) {
+            return None;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = Some((deadline, self.serial));
+        Some(self.serial)
+    }
+
+    fn fired(&mut self, token: u64) -> bool {
+        if !self.pending.is_some_and(|(_, current)| current == token) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
+/// Failed whole-page requests keep a cooldown even if another redraw arrives.
+/// Time is supplied by the caller so retry/wake ordering can be tested directly.
+#[derive(Default)]
+struct RenderRetries {
+    generation: Option<u64>,
+    entries: std::collections::HashMap<PageKey, (std::time::Instant, Duration)>,
+}
+
+impl RenderRetries {
+    fn generation(&mut self, generation: u64) {
+        if self.generation != Some(generation) {
+            self.entries.clear();
+            self.generation = Some(generation);
+        }
+    }
+
+    fn remaining(
+        &mut self,
+        generation: u64,
+        key: &PageKey,
+        now: std::time::Instant,
+    ) -> Option<Duration> {
+        self.generation(generation);
+        self.entries
+            .get(key)
+            .and_then(|(at, _)| at.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    fn failed(
+        &mut self,
+        generation: u64,
+        key: PageKey,
+        now: std::time::Instant,
+        wanted: bool,
+    ) -> Option<Duration> {
+        self.generation(generation);
+        if !wanted {
+            self.entries.remove(&key);
+            return None;
+        }
+        let delay = self
+            .entries
+            .get(&key)
+            .map_or(Duration::from_millis(50), |(_, d)| {
+                (*d * 2).min(Duration::from_secs(1))
+            });
+        self.entries.insert(key, (now + delay, delay));
+        Some(delay)
+    }
+}
+
 pub struct Reader {
     pub path: PathBuf,
     engine: Arc<dyn DocEngine>,
@@ -637,8 +716,9 @@ pub struct Reader {
     /// Each page's last sharp render cost, milliseconds per megapixel: a page
     /// that is slow at the zoom in hand waits out a run of zoom steps.
     page_ms: std::collections::HashMap<u32, f32>,
-    /// A wake-up is booked for when slow pages may render sharp again.
-    settle_wake: bool,
+    /// Earliest redraw for zoom settling or a render retry.
+    settle_wake: RenderWake,
+    render_retries: RenderRetries,
     /// Unsaved work from a crash, put back once the document has opened.
     pending_recovery: Option<crate::recovery::Unsaved>,
     last_frame: Option<std::time::Instant>,
@@ -941,7 +1021,8 @@ impl Reader {
             pinch_serial: 0,
             zoomed_at: None,
             page_ms: std::collections::HashMap::new(),
-            settle_wake: false,
+            settle_wake: RenderWake::default(),
+            render_retries: RenderRetries::default(),
             pending_recovery: None,
             last_frame: None,
             unlock: None,
@@ -2880,6 +2961,15 @@ impl Reader {
                 2
             };
         let viewport_managed = matches!(&what, RenderFor::Page { .. } | RenderFor::Prefetch);
+        if viewport_managed {
+            if let Some(delay) =
+                self.render_retries
+                    .remaining(self.generation, &key, std::time::Instant::now())
+            {
+                self.wake_after(delay, cx);
+                return;
+            }
+        }
         let Some(ticket) = self
             .pending
             .insert_with_policy(key, priority, viewport_managed)
@@ -2992,6 +3082,27 @@ impl Reader {
                     cx.notify();
                     return;
                 }
+                if viewport_managed {
+                    if matches!(&result, Ok(Some(_))) {
+                        this.render_retries.entries.remove(&key);
+                    } else {
+                        let visible = this.visible.load(std::sync::atomic::Ordering::Relaxed);
+                        let (lo, hi) = ((visible & 0xFFFF_FFFF) as u32, (visible >> 32) as u32);
+                        let wanted = !this.parked
+                            && !this.closing
+                            && this.doc == Some(doc)
+                            && page + WANTED_MARGIN >= lo
+                            && page <= hi.saturating_add(WANTED_MARGIN);
+                        if let Some(delay) = this.render_retries.failed(
+                            this.generation,
+                            key,
+                            std::time::Instant::now(),
+                            wanted,
+                        ) {
+                            this.wake_after(delay, cx);
+                        }
+                    }
+                }
                 if let (Ok(Some(_)), Some(false)) = (&result, quick) {
                     // Milliseconds per megapixel, not milliseconds: the same
                     // page at 4x costs sixteen times what it does at 1x, and
@@ -3061,17 +3172,20 @@ impl Reader {
         .detach();
     }
 
-    /// Draw again after `d` (once, however many pages ask), so pages that
-    /// waited out a zoom render sharp.
+    /// Draw at the earliest requested deadline; a later request never delays it.
     fn wake_after(&mut self, d: Duration, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.settle_wake, true) {
+        let now = std::time::Instant::now();
+        let Some(token) = self.settle_wake.arm(now, d) else {
             return;
-        }
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(d).await;
+            cx.background_executor()
+                .timer((now + d).saturating_duration_since(std::time::Instant::now()))
+                .await;
             let _ = this.update(cx, |r, cx| {
-                r.settle_wake = false;
-                cx.notify();
+                if r.settle_wake.fired(token) && !r.parked && !r.closing {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -4975,6 +5089,91 @@ pub fn is_markdown_path(path: &std::path::Path) -> bool {
                 "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx"
             ) || kitab_md::ASCIIDOC_EXTENSIONS.contains(&e.as_str())
         })
+}
+
+#[cfg(test)]
+mod render_wake_tests {
+    use super::{PageKey, RenderRetries, RenderWake};
+    use std::time::{Duration, Instant};
+
+    fn key(page: u32) -> PageKey {
+        PageKey {
+            page,
+            scale_key: 1000,
+            rotation: 0,
+        }
+    }
+
+    #[test]
+    fn earlier_deadline_replaces_later_without_being_postponed() {
+        let now = Instant::now();
+        let mut wake = RenderWake::default();
+        let late = wake.arm(now, Duration::from_secs(1)).unwrap();
+        let early = wake.arm(now, Duration::from_millis(50)).unwrap();
+        assert_ne!(early, late);
+        assert_eq!(wake.arm(now, Duration::from_millis(100)), None);
+        assert_eq!(wake.arm(now, Duration::from_millis(50)), None);
+        assert!(!wake.fired(late));
+        assert!(wake.fired(early));
+        assert!(!wake.fired(early));
+    }
+
+    #[test]
+    fn old_callback_cannot_clear_new_timer_after_early_wake() {
+        let now = Instant::now();
+        let mut wake = RenderWake::default();
+        let old = wake.arm(now, Duration::from_secs(1)).unwrap();
+        let early = wake.arm(now, Duration::from_millis(50)).unwrap();
+        assert!(wake.fired(early));
+        let new = wake
+            .arm(now + Duration::from_millis(50), Duration::from_secs(2))
+            .unwrap();
+        assert!(!wake.fired(old));
+        assert_eq!(wake.pending, Some((now + Duration::from_millis(2050), new)));
+        assert!(wake.fired(new));
+    }
+
+    #[test]
+    fn empty_or_error_retry_survives_unrelated_redraw_and_wakes_when_due() {
+        let now = Instant::now();
+        let mut retries = RenderRetries::default();
+        let mut wake = RenderWake::default();
+        // Both Ok(None) and Err take this failure path after removing pending.
+        let delay = retries.failed(1, key(272), now, true).unwrap();
+        assert_eq!(delay, Duration::from_millis(50));
+        let token = wake.arm(now, delay).unwrap();
+        assert_eq!(retries.remaining(1, &key(272), now), Some(delay));
+        assert_eq!(retries.remaining(1, &key(273), now), None);
+        let redraw = now + Duration::from_millis(20);
+        let remaining = retries.remaining(1, &key(272), redraw).unwrap();
+        assert_eq!(remaining, Duration::from_millis(30));
+        assert_eq!(wake.arm(redraw, remaining), None);
+        assert!(wake.fired(token));
+        assert_eq!(retries.remaining(1, &key(272), now + delay), None);
+    }
+
+    #[test]
+    fn retry_backoff_is_capped_and_resets_for_new_demand_or_generation() {
+        let mut now = Instant::now();
+        let mut retries = RenderRetries::default();
+        for millis in [50, 100, 200, 400, 800, 1000, 1000] {
+            let delay = retries.failed(1, key(272), now, true).unwrap();
+            assert_eq!(delay, Duration::from_millis(millis));
+            now += delay;
+        }
+        assert_eq!(retries.failed(1, key(272), now, false), None);
+        assert!(retries.entries.is_empty());
+        assert_eq!(
+            retries.failed(1, key(272), now, true),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(retries.remaining(2, &key(272), now), None);
+        assert!(retries.entries.is_empty());
+        assert_eq!(
+            retries.failed(2, key(272), now, true),
+            Some(Duration::from_millis(50))
+        );
+    }
 }
 
 #[cfg(test)]
