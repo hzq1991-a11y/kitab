@@ -285,9 +285,30 @@ mod cache_window_tests {
     }
 }
 
+/// Run a zoom transition only when it can change the mode. Keep anchor sampling
+/// and list reset inside `apply`: even an equal layout signature can reset
+/// measured rows and cancel the tiles still wanted on screen.
+fn apply_zoom_change(
+    current: ZoomMode,
+    requested: ZoomMode,
+    idempotent: bool,
+    apply: impl FnOnce(),
+) {
+    if idempotent && current == requested {
+        return;
+    }
+    apply();
+}
+
+/// Same executable, separate process environments for the window A/B.
+fn pdf_zoom_idempotent_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("KITAB_PDF_ZOOM_IDEMPOTENT").as_deref() != Ok("0"))
+}
+
 /// A page point held at the pointer (or viewport centre) throughout a zoom burst.
 /// Both immediate and post-layout positioning use this single anchor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ZoomAnchor {
     page: usize,
     point_pt: f32,
@@ -295,6 +316,112 @@ struct ZoomAnchor {
     across: f32,
     down: f32,
     viewport: (f32, f32),
+}
+
+#[cfg(test)]
+mod zoom_idempotent_tests {
+    use super::{ZoomAnchor, ZoomMode, apply_zoom_change};
+    use gpui::{ListAlignment, ListOffset, ListState, px};
+    use std::time::Instant;
+
+    #[test]
+    fn repeated_mode_preserves_anchor_clock_and_list_layout() {
+        for mode in [
+            ZoomMode::FitWidth,
+            ZoomMode::FitPage,
+            ZoomMode::ActualSize,
+            ZoomMode::Custom(0.1),
+            ZoomMode::Custom(6.4),
+        ] {
+            // A pending burst anchor and a nonzero list position expose both
+            // resampling the pointer and resetting the list, even when scale
+            // and generation would otherwise stay the same (D93).
+            let list = ListState::new(40, ListAlignment::Top, px(800.0));
+            let top = ListOffset {
+                item_ix: 12,
+                offset_in_item: px(137.0),
+            };
+            list.scroll_to(top);
+            let anchor = ZoomAnchor {
+                page: 12,
+                point_pt: 321.0,
+                x_pt: 98.0,
+                across: -24.0,
+                down: 405.0,
+                viewport: (1000.0, 800.0),
+            };
+            let mut pending_anchor = Some(anchor);
+            let clock = Instant::now();
+            let mut zoom_at = Some(clock);
+            let mut layout_sig = Some((8533_i64, 90_u16));
+            let mut generation = 7_u64;
+            let mut saves = 0;
+            for _ in 0..6 {
+                apply_zoom_change(mode, mode, true, || {
+                    pending_anchor = None;
+                    zoom_at = None;
+                    list.reset(40);
+                    layout_sig = None;
+                    generation += 1;
+                    saves += 1;
+                });
+            }
+            assert_eq!(pending_anchor, Some(anchor));
+            assert_eq!(zoom_at, Some(clock));
+            assert_eq!(list.logical_scroll_top().item_ix, top.item_ix);
+            assert_eq!(list.logical_scroll_top().offset_in_item, top.offset_in_item);
+            assert_eq!(layout_sig, Some((8533, 90)));
+            assert_eq!(generation, 7);
+            assert_eq!(saves, 0);
+        }
+    }
+
+    #[test]
+    fn different_modes_apply_even_when_their_numeric_scale_matches() {
+        let modes = [
+            ZoomMode::FitWidth,
+            ZoomMode::FitPage,
+            ZoomMode::ActualSize,
+            ZoomMode::Custom(1.0),
+            ZoomMode::Custom(6.4),
+        ];
+        // FitWidth and FitPage may both resolve to 100%, as does ActualSize.
+        // All pairs still need the full transition; comparing only px_per_pt
+        // would incorrectly leave a fit mode attached to future viewport sizes.
+        for current in modes {
+            for requested in modes {
+                if current == requested {
+                    continue;
+                }
+                let mut mode = current;
+                let mut applied = 0;
+                apply_zoom_change(current, requested, true, || {
+                    mode = requested;
+                    applied += 1;
+                });
+                assert_eq!(mode, requested);
+                assert_eq!(applied, 1, "{current:?} -> {requested:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_gate_keeps_the_legacy_same_mode_transition() {
+        // The environment switch and non-PDF readers both pass false.
+        let list = ListState::new(40, ListAlignment::Top, px(800.0));
+        list.scroll_to(ListOffset {
+            item_ix: 12,
+            offset_in_item: px(137.0),
+        });
+        let mut applied = 0;
+        apply_zoom_change(ZoomMode::Custom(6.4), ZoomMode::Custom(6.4), false, || {
+            list.reset(40);
+            applied += 1;
+        });
+        assert_eq!(applied, 1);
+        assert_eq!(list.logical_scroll_top().item_ix, 0);
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(0.0));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1946,42 +2073,51 @@ impl Reader {
             }
             return;
         }
-        // Where the spot to keep is: across from the middle, and down from
-        // the top of the view.
-        let view = self.list.viewport_bounds();
-        let (across, down) = match at {
-            Some(p) if view.contains(&p) => (
-                f32::from(p.x - view.origin.x) - f32::from(view.size.width) / 2.0,
-                f32::from(p.y - view.origin.y),
-            ),
-            _ => (0.0, f32::from(view.size.height) / 2.0),
-        };
-        let burst = self
-            .zoom_at
-            .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300));
-        let anchor = self
-            .pending_anchor
-            .filter(|anchor| {
-                burst && (anchor.across - across).abs() < 1.0 && (anchor.down - down).abs() < 1.0
-            })
-            .unwrap_or_else(|| {
-                let (page, point_pt) = self.spot_at(down);
-                ZoomAnchor {
-                    page,
-                    point_pt,
-                    x_pt: (self.row_shift(self.row_lead(page)) + across)
-                        / self.px_per_pt(page).max(0.01),
-                    across,
-                    down,
-                    viewport: self.viewport,
-                }
-            });
-        self.pending_anchor = Some(anchor);
-        self.zoom_at = Some(std::time::Instant::now());
-        self.zoom = zoom;
-        self.relayout(cx);
-        self.settle_anchor();
-        self.schedule_save(cx);
+        apply_zoom_change(
+            self.zoom,
+            zoom,
+            self.is_pdf() && pdf_zoom_idempotent_enabled(),
+            || {
+                // Where the spot to keep is: across from the middle, and down from
+                // the top of the view.
+                let view = self.list.viewport_bounds();
+                let (across, down) = match at {
+                    Some(p) if view.contains(&p) => (
+                        f32::from(p.x - view.origin.x) - f32::from(view.size.width) / 2.0,
+                        f32::from(p.y - view.origin.y),
+                    ),
+                    _ => (0.0, f32::from(view.size.height) / 2.0),
+                };
+                let burst = self
+                    .zoom_at
+                    .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300));
+                let anchor = self
+                    .pending_anchor
+                    .filter(|anchor| {
+                        burst
+                            && (anchor.across - across).abs() < 1.0
+                            && (anchor.down - down).abs() < 1.0
+                    })
+                    .unwrap_or_else(|| {
+                        let (page, point_pt) = self.spot_at(down);
+                        ZoomAnchor {
+                            page,
+                            point_pt,
+                            x_pt: (self.row_shift(self.row_lead(page)) + across)
+                                / self.px_per_pt(page).max(0.01),
+                            across,
+                            down,
+                            viewport: self.viewport,
+                        }
+                    });
+                self.pending_anchor = Some(anchor);
+                self.zoom_at = Some(std::time::Instant::now());
+                self.zoom = zoom;
+                self.relayout(cx);
+                self.settle_anchor();
+                self.schedule_save(cx);
+            },
+        );
     }
 
     /// A pinch (touch screen or touchpad): zoom by `factor`, continuously.

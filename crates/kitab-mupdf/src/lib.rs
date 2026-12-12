@@ -28,8 +28,12 @@
 //! context. The `mupdf` crate creates the base context with
 //! `FZ_STORE_DEFAULT`, so the store is bounded at [`STORE_LIMIT_BYTES`]
 //! (256 MiB) and cannot be resized through the crate. [`Engine::shrink_caches`]
-//! evicts it further under memory pressure. The engine keeps no caches of its
-//! own; rendered bitmaps belong to the caller's tile cache.
+//! evicts it further under memory pressure. Fixed PDF screen renders also share
+//! up to eight completed or building display-list entries across the engine.
+//! This is an entry bound, not a byte cap: list size follows page complexity,
+//! and active renders may retain an Arc after eviction. Close, helper release
+//! and pressure clear the entries and revoke older builders' publication rights.
+//! Rendered bitmaps belong to the caller's tile cache.
 //!
 //! # Safety
 //!
@@ -42,6 +46,9 @@ mod comic;
 pub mod compress;
 mod djvu;
 mod doc;
+mod display_lists;
+#[cfg(test)]
+mod display_list_tests;
 pub mod export;
 mod source;
 pub use source::{open_first_page, reads_itself, register as register_handlers, zip_reads_itself};
@@ -66,7 +73,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use doc::RenderMode;
 use kitab_core::{
@@ -144,12 +151,53 @@ struct DocEntry {
     layout: BookLayout,
     /// The newest generation the caller set; older render requests are dropped.
     generation: Arc<AtomicU64>,
+    /// Content changes invalidate all pages, independently of zoom/scroll.
+    revision: Arc<AtomicU64>,
+    /// Resource clears revoke renders that started before release/pressure.
+    cache_epoch: Arc<AtomicU64>,
+    /// Parallel renders are readers; a form mutation holds the writer until
+    /// all helper updates have completed, so no new render overtakes them.
+    operations: Arc<RwLock<()>>,
+    display_lists: bool,
     /// Set as soon as close is requested, while worker handles may still exist.
     closed: Arc<AtomicBool>,
     /// Form fields filled in since it opened, in order: a render helper
     /// that opens the file later fills them in too, so every page it draws
     /// shows them (they reach the file itself on Save).
     form: Vec<kitab_core::FieldEdit>,
+}
+
+/// Keeps a render counted as busy from just after its entry checks to its
+/// answer, including a wait for a shared recording and the recording itself.
+struct RenderingGauge<'a>(&'a AtomicU64);
+
+impl<'a> RenderingGauge<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for RenderingGauge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What one screen request does about a shareable recording.
+enum ScreenList {
+    Ready(Arc<doc::RecordedPage>),
+    /// Draw directly: the page cannot be recorded cleanly, and nothing from
+    /// this attempt may be published.
+    Direct,
+    Cancelled,
+}
+
+/// One recording attempt, still inside the worker job.
+enum RecordOutcome {
+    Ready(doc::RecordedPage),
+    Direct,
+    Cancelled,
 }
 
 /// The document engine: a pool of MuPDF workers. Cheap to create; threads
@@ -164,6 +212,8 @@ pub struct Engine {
     rendering: AtomicU64,
     docs: Mutex<HashMap<DocId, DocEntry>>,
     next_id: AtomicU64,
+    display_lists: Arc<display_lists::Cache<doc::RecordedPage>>,
+    display_lists_enabled: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,6 +258,9 @@ impl Engine {
             rendering: AtomicU64::new(0),
             docs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            display_lists: display_lists::Cache::new(display_lists::CAPACITY),
+            display_lists_enabled: std::env::var_os("KITAB_PDF_MUPDF_DISPLAY_LIST")
+                .is_none_or(|v| v != "0"),
         }
     }
 
@@ -392,6 +445,11 @@ impl Engine {
                 page_count: info.page_count,
                 layout,
                 generation: Arc::new(AtomicU64::new(0)),
+                revision: Arc::new(AtomicU64::new(0)),
+                cache_epoch: Arc::new(AtomicU64::new(0)),
+                operations: Arc::new(RwLock::new(())),
+                display_lists: self.display_lists_enabled
+                    && info.format == kitab_core::Format::Pdf && !info.reflowable,
                 closed: Arc::new(AtomicBool::new(false)),
                 form: Vec::new(),
             },
@@ -505,6 +563,89 @@ impl Engine {
         if stale() { Ok(None) } else { result }
     }
 
+    /// Reserve on the calling thread; workers never wait for a recording.
+    fn screen_list(
+        &self,
+        id: DocId,
+        page: u32,
+        revision: u64,
+        stale: impl Fn() -> bool + Send + Clone + 'static,
+    ) -> Result<ScreenList, String> {
+        let key = display_lists::Key { doc: id, revision, page };
+        match self.display_lists.acquire(key, &stale) {
+            display_lists::Acquired::Cancelled => {
+                display_lists::trace("wait_cancel", Some(key));
+                Ok(ScreenList::Cancelled)
+            }
+            display_lists::Acquired::Ready(list) => {
+                display_lists::trace("hit", Some(key));
+                Ok(ScreenList::Ready(list))
+            }
+            display_lists::Acquired::Build(ticket) => {
+                display_lists::trace("build", Some(key));
+                let cancelled = stale.clone();
+                let recorded = self.with_doc(id, move |doc| {
+                    if cancelled() { return Ok(RecordOutcome::Cancelled); }
+                    let cookie = mupdf::Cookie::new().map_err(|e| e.to_string())?;
+                    let watch = ffi::cookie_addr(&cookie)
+                        .map(|addr| abort::watch_render(addr, Box::new(cancelled.clone())));
+                    let result = doc::record(doc, page, &cookie);
+                    let aborted = watch.as_ref().is_some_and(abort::Watch::aborted);
+                    // The watch must go before the cookie (also on error).
+                    drop(watch);
+                    if aborted || cancelled() { return Ok(RecordOutcome::Cancelled); }
+                    // A recording that raised recoverable errors may be partial.
+                    // Draw this request the old way rather than cache its pixels.
+                    if cookie.incomplete() || cookie.errors() > 0 {
+                        return Ok(RecordOutcome::Direct);
+                    }
+                    match result {
+                        Ok(list) => Ok(RecordOutcome::Ready(list)),
+                        Err(_) => Ok(RecordOutcome::Direct),
+                    }
+                });
+                // A document closed mid-recording is a cancelled request, not
+                // an engine error (`with_doc` cannot tell the two apart).
+                let outcome = match recorded {
+                    Ok(outcome) => outcome,
+                    Err(_) if stale() => {
+                        display_lists::trace("record_cancel", Some(key));
+                        return Ok(ScreenList::Cancelled);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if stale() {
+                    display_lists::trace("record_cancel", Some(key));
+                    return Ok(ScreenList::Cancelled);
+                }
+                match outcome {
+                    RecordOutcome::Cancelled => {
+                        display_lists::trace("record_cancel", Some(key));
+                        Ok(ScreenList::Cancelled)
+                    }
+                    RecordOutcome::Direct => {
+                        // Dropping the ticket wakes waiters, which retry and
+                        // then take the same direct path for this page.
+                        drop(ticket);
+                        display_lists::trace("record_fallback", Some(key));
+                        Ok(ScreenList::Direct)
+                    }
+                    RecordOutcome::Ready(list) => {
+                        let result = ticket.publish(list, stale);
+                        display_lists::trace(
+                            if result.is_some() { "complete" } else { "publish_cancel" },
+                            Some(key),
+                        );
+                        Ok(match result {
+                            Some(list) => ScreenList::Ready(list),
+                            None => ScreenList::Cancelled,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     fn render_on_worker(
         &self,
         doc: DocId,
@@ -515,16 +656,44 @@ impl Engine {
         if stale() {
             return Ok(None);
         }
-        let (worker, helper, path, password, layout, form) = self.render_worker(doc)?;
+        let (operations, revision, closed, use_list, cache_epoch, resource_epoch) = {
+            let docs = lock(&self.docs);
+            let Some(entry) = docs.get(&doc) else { return Ok(None); };
+            (entry.operations.clone(), entry.revision.clone(), entry.closed.clone(),
+                mode == RenderMode::Screen && entry.display_lists,
+                entry.cache_epoch.clone(), entry.cache_epoch.load(Ordering::Acquire))
+        };
+        let _operation = operations.read().unwrap_or_else(PoisonError::into_inner);
+        // Waiting for a shared recording and the recording itself are renders
+        // too: background search must not treat them as idle time.
+        let _rendering = RenderingGauge::enter(&self.rendering);
+        let content_revision = revision.load(Ordering::Acquire);
+        let stale = move || closed.load(Ordering::Acquire)
+            || (mode == RenderMode::Screen && cache_epoch.load(Ordering::Acquire) != resource_epoch)
+            || revision.load(Ordering::Acquire) != content_revision || stale();
+        if stale() { return Ok(None); }
+        let recorded = if use_list {
+            let list = match self.screen_list(doc, req.page, content_revision, stale.clone())? {
+                ScreenList::Ready(list) => Some(list),
+                ScreenList::Direct => None,
+                ScreenList::Cancelled => return Ok(None),
+            };
+            if stale() { return Ok(None); }
+            list
+        } else { None };
+        let (worker, helper, path, password, layout, form) = match self.render_worker(doc) {
+            Ok(worker) => worker,
+            Err(_) if stale() => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let stale_on_worker = stale.clone();
         let counter = &self.inflight[worker];
         counter.fetch_add(1, Ordering::Relaxed);
-        self.rendering.fetch_add(1, Ordering::Relaxed);
         let result = self.call(worker, Some(doc), move |state| {
             if stale_on_worker() {
                 return Ok::<_, String>(None);
             }
-            if helper && !state.docs.contains_key(&doc) {
+            if recorded.is_none() && helper && !state.docs.contains_key(&doc) {
                 let mut opened = doc::open_doc(&path, password.as_deref(), layout)
                     .map_err(|e| format!("a render helper could not open the file: {e:?}"))?;
                 // The form as the reader has filled it in so far.
@@ -545,10 +714,6 @@ impl Engine {
                     },
                 );
             }
-            let slot = state
-                .docs
-                .get(&doc)
-                .ok_or_else(|| "the document was closed".to_string())?;
             // The store is trimmed as the job ends (`worker_loop`).
             // A cookie lets MuPDF stop part-way when the mode's cancellation
             // predicate becomes true (`abort.rs`).
@@ -557,7 +722,12 @@ impl Engine {
                 .as_ref()
                 .and_then(ffi::cookie_addr)
                 .map(|addr| abort::watch_render(addr, Box::new(stale_on_worker.clone())));
-            let bitmap = doc::render(&slot.doc, &req, cookie.as_ref(), mode);
+            let bitmap = match &recorded {
+                Some(list) => doc::replay(list, &req, cookie.as_ref()),
+                None => state.docs.get(&doc)
+                    .ok_or_else(|| "the document was closed".to_string())
+                    .and_then(|slot| doc::render(&slot.doc, &req, cookie.as_ref(), mode)),
+            };
             let aborted = watch.as_ref().is_some_and(abort::Watch::aborted);
             // The watch goes before the cookie it points at.
             drop(watch);
@@ -569,7 +739,6 @@ impl Engine {
             Ok((!stale_on_worker()).then_some(bitmap))
         });
         counter.fetch_sub(1, Ordering::Relaxed);
-        self.rendering.fetch_sub(1, Ordering::Relaxed);
         let bitmap = result??;
         Ok(bitmap.filter(|_| !stale()))
     }
@@ -650,6 +819,18 @@ impl Engine {
     /// render them again. Render helpers fill it in too, in order, before
     /// any page they draw after this.
     pub fn set_field(&self, doc: DocId, edit: kitab_core::FieldEdit) -> Result<Vec<u32>, String> {
+        let (operations, revision, closed) = {
+            let docs = lock(&self.docs);
+            let entry = docs.get(&doc).ok_or("the document is not open")?;
+            (entry.operations.clone(), entry.revision.clone(), entry.closed.clone())
+        };
+        let _operation = operations.write().unwrap_or_else(PoisonError::into_inner);
+        if closed.load(Ordering::Acquire) { return Err("the document was closed".into()); }
+        // Invalidate even on failure: MuPDF may have changed a value before an
+        // appearance update reported an error. Linked fields may span pages.
+        revision.fetch_add(1, Ordering::AcqRel);
+        self.display_lists.clear_doc(doc);
+        display_lists::trace("form_clear", None);
         let (worker, _, _) = self.entry(doc)?;
         let mine = edit.clone();
         let changed = self.call(worker, Some(doc), move |state| {
@@ -681,20 +862,12 @@ impl Engine {
             if !started.get(h).copied().unwrap_or(false) {
                 continue;
             }
-            let edit = edit.clone();
-            if let Ok(tx) = self.worker(h) {
-                let _ = tx.send(Job {
-                    doc: Some(doc),
-                    run: Box::new(move |state| {
-                        if let Some(slot) = state.docs.get_mut(&doc) {
-                            let pages = slot.doc.page_count;
-                            if let doc::Handle::Pdf(pdf) = &mut slot.doc.pdf {
-                                let _ = forms::apply(pdf, pages, &edit);
-                            }
-                        }
-                    }),
-                });
-            }
+            // Retire old helper documents under the write guard. On their
+            // next direct/print render they reopen and replay the full edit
+            // journal, so no queued render can overtake a field broadcast.
+            self.call(h, Some(doc), move |state| {
+                state.docs.remove(&doc);
+            })?;
         }
         Ok(changed)
     }
@@ -799,6 +972,8 @@ impl Engine {
             entry.closed.store(true, Ordering::Release);
             entry
         };
+        self.display_lists.clear_doc(doc);
+        display_lists::trace("close_clear", None);
         let started: Vec<bool> = lock(&self.workers).iter().map(Option::is_some).collect();
         for w in std::iter::once(entry.worker).chain(entry.helpers.iter().copied()) {
             if w != entry.worker && !started.get(w).copied().unwrap_or(false) {
@@ -821,10 +996,14 @@ impl Engine {
     /// out of sight). The document stays open on its own worker; a helper
     /// opens it again on its next render, as after a relayout.
     pub fn release_helpers(&self, doc: DocId) {
-        let helpers = match lock(&self.docs).get(&doc) {
-            Some(e) => e.helpers.clone(),
-            None => return,
+        let helpers = {
+            let docs = lock(&self.docs);
+            let Some(entry) = docs.get(&doc) else { return; };
+            entry.cache_epoch.fetch_add(1, Ordering::AcqRel);
+            self.display_lists.clear_doc(doc);
+            entry.helpers.clone()
         };
+        display_lists::trace("release_clear", None);
         let started: Vec<bool> = lock(&self.workers).iter().map(Option::is_some).collect();
         for h in helpers {
             if !started.get(h).copied().unwrap_or(false) {
@@ -848,6 +1027,14 @@ impl Engine {
     /// inactive. Returns whether the store was reached; with no worker started
     /// there is nothing to shrink and it returns `true`.
     pub fn shrink_caches(&self, percent: u32) -> bool {
+        {
+            let docs = lock(&self.docs);
+            for entry in docs.values() {
+                entry.cache_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.display_lists.clear();
+        }
+        display_lists::trace("pressure_clear", None);
         let first = lock(&self.workers).iter().position(Option::is_some);
         match first {
             None => true,

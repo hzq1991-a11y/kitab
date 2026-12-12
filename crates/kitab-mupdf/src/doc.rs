@@ -625,6 +625,45 @@ pub(crate) enum RenderMode {
     Print,
 }
 
+/// A completed page recording. Page and recording device never leave the worker.
+/// Only mupdf's Send + Sync DisplayList wrapper is shared after device closure.
+pub(crate) struct RecordedPage {
+    list: mupdf::DisplayList,
+    bounds: Rect,
+}
+
+pub(crate) fn record(
+    doc: &OpenDoc,
+    index: u32,
+    cookie: &mupdf::Cookie,
+) -> Result<RecordedPage, String> {
+    if doc.reflowable || !matches!(&doc.pdf, Handle::Pdf(_)) {
+        return Err("display lists are only enabled for fixed PDF screen rendering".into());
+    }
+    let page = doc.pdf.load_page(page_index(doc, index)?).map_err(|e| e.to_string())?;
+    let bounds = page.bounds().map_err(|e| e.to_string())?;
+    let mut list = mupdf::DisplayList::new(bounds).map_err(|e| e.to_string())?;
+    {
+        let device = Device::from_display_list(&mut list).map_err(|e| e.to_string())?;
+        page.run_with_cookie(&device, &Matrix::IDENTITY, cookie).map_err(|e| e.to_string())?;
+    }
+    Ok(RecordedPage { list, bounds })
+}
+
+pub(crate) fn replay(
+    recorded: &RecordedPage,
+    req: &RenderRequest,
+    cookie: Option<&mupdf::Cookie>,
+) -> Result<Bitmap, String> {
+    render_pixels(req, RenderMode::Screen, recorded.bounds, None, |device, ctm, area| {
+        let area = Rect::new(area.x0 as f32, area.y0 as f32, area.x1 as f32, area.y1 as f32);
+        match cookie {
+            Some(c) => recorded.list.run_with_cookie(device, ctm, area, c),
+            None => recorded.list.run(device, ctm, area),
+        }.map_err(|e| e.to_string())
+    })
+}
+
 /// Render one page or tile to opaque BGRA on a worker.
 /// `cookie` lets another thread stop the page part-way (`abort.rs`).
 pub(crate) fn render(
@@ -636,17 +675,31 @@ pub(crate) fn render(
     if mode == RenderMode::Print && !matches!(&doc.pdf, Handle::Pdf(_)) {
         return Err("print rendering is only supported for PDFs".into());
     }
+    let page = doc.pdf.load_page(page_index(doc, req.page)?).map_err(|e| e.to_string())?;
+    let bounds = page.bounds().map_err(|e| e.to_string())?;
+    let paper = doc.paper.filter(|_| mode == RenderMode::Screen && doc.reflowable);
+    render_pixels(req, mode, bounds, paper, |device, ctm, _| {
+        // Both paths retain the existing View usage, including annotations.
+        match cookie {
+            Some(c) => page.run_with_cookie(device, ctm, c),
+            None => page.run(device, ctm),
+        }.map_err(|e| e.to_string())
+    })
+}
+
+fn render_pixels(
+    req: &RenderRequest,
+    mode: RenderMode,
+    bounds: Rect,
+    paper: Option<[u8; 3]>,
+    draw: impl FnOnce(&Device, &Matrix, IRect) -> Result<(), String>,
+) -> Result<Bitmap, String> {
     if !(req.scale.is_finite() && req.scale > 0.0) {
         return Err(format!("bad scale {}", req.scale));
     }
     if !req.rotation.is_multiple_of(90) {
         return Err(format!("rotation {} is not a multiple of 90", req.rotation));
     }
-    let page = doc
-        .pdf
-        .load_page(page_index(doc, req.page)?)
-        .map_err(|e| e.to_string())?;
-    let bounds = page.bounds().map_err(|e| e.to_string())?;
 
     let rotation = req.rotation % 360;
     let mut ctm = Matrix::new_scale(req.scale, req.scale);
@@ -710,10 +763,7 @@ pub(crate) fn render(
     // and blend modes and soft masks behave as they would on a printed page.
     let mut pixmap = Pixmap::new(&Colorspace::device_rgb(), area.x0, area.y0, w, h, false)
         .map_err(|e| e.to_string())?;
-    match doc
-        .paper
-        .filter(|_| mode == RenderMode::Screen && doc.reflowable)
-    {
+    match paper {
         Some(rgb) => {
             for px in pixmap.samples_mut().as_chunks_mut::<3>().0 {
                 px.copy_from_slice(&rgb);
@@ -723,13 +773,7 @@ pub(crate) fn render(
     }
     {
         let device = Device::from_pixmap(&pixmap).map_err(|e| e.to_string())?;
-        // MuPDF 0.8 exposes View usage here. Annotation and optional-content
-        // visibility therefore follows the page's View rules in both modes.
-        match cookie {
-            Some(c) => page.run_with_cookie(&device, &ctm, c),
-            None => page.run(&device, &ctm),
-        }
-        .map_err(|e| e.to_string())?;
+        draw(&device, &ctm, area)?;
         // Dropping the device closes it and flushes pending drawing.
     }
     to_bgra(&pixmap)
