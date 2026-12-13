@@ -317,6 +317,7 @@ impl Reader {
 
     /// Follow a link in a Markdown document.
     fn md_follow(&mut self, target: &str, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         let Some(md) = self.md.as_ref() else { return };
         if let Some(label) = target.strip_prefix("fn:") {
             let at = md
@@ -344,9 +345,19 @@ impl Reader {
             return;
         }
         // A relative path: open it in Kitab (another tab).
-        let path = target.split('#').next().unwrap_or("").replace("%20", " ");
+        let (path, fragment) = target
+            .split_once('#')
+            .map_or((target, None), |(p, f)| (p, Some(f.to_owned())));
+        let path = path.replace("%20", " ");
         if !path.is_empty() {
-            cx.emit(ReaderEvent::OpenPath(md.dir.join(path)));
+            if self.read_only {
+                cx.emit(ReaderEvent::OpenLink {
+                    path: md.dir.join(path),
+                    fragment,
+                });
+            } else {
+                cx.emit(ReaderEvent::OpenPath(md.dir.join(path)));
+            }
         }
     }
 
@@ -1864,7 +1875,11 @@ impl Reader {
 
     /// "Edit" over a Markdown document, top right (hidden while editing).
     pub(super) fn edit_button(&self, st: &Style, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.md.is_none() || self.is_editing() || self.status != super::Status::Open {
+        if self.read_only
+            || self.md.is_none()
+            || self.is_editing()
+            || self.status != super::Status::Open
+        {
             return None;
         }
         Some(

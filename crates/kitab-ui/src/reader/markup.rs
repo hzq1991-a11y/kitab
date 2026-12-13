@@ -271,7 +271,8 @@ impl Reader {
     /// Drawing is possible here: a document with fixed pages, and the
     /// setting is on.
     pub fn can_markup(&self, cx: &App) -> bool {
-        Style::get(cx).markup
+        !self.read_only
+            && Style::get(cx).markup
             && self.status == Status::Open
             && !self.is_markdown()
             && !self.is_book()
@@ -284,7 +285,7 @@ impl Reader {
 
     /// Show or hide the markup bar (Ctrl+Shift+D, or the dock's pen).
     pub fn toggle_markup(&mut self, cx: &mut Context<Self>) {
-        if !Style::get(cx).markup {
+        if self.read_only || !Style::get(cx).markup {
             return;
         }
         // The eraser can take out the file's own annotations too.
@@ -340,6 +341,9 @@ impl Reader {
 
     /// Keep a mark: on the page now, in the library in the background.
     fn place(&mut self, mark: Mark, cx: &mut Context<Self>) -> u64 {
+        if self.read_only {
+            return 0;
+        }
         let local = self.next_local();
         self.markup.marks.push(Placed {
             local,
@@ -372,6 +376,9 @@ impl Reader {
 
     /// Take a mark off the page and out of the library.
     fn unplace(&mut self, local: u64, cx: &mut Context<Self>) -> Option<Mark> {
+        if self.read_only {
+            return None;
+        }
         let at = self.markup.marks.iter().position(|p| p.local == local)?;
         let placed = self.markup.marks.remove(at);
         if let Some(id) = placed.id {
@@ -405,6 +412,9 @@ impl Reader {
     }
 
     pub fn markup_undo(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(edit) = self.markup.undo.pop() else {
             return;
         };
@@ -748,7 +758,7 @@ impl Reader {
     /// Throw away everything not saved yet: marks, deletions of the file's
     /// own annotations and form values. The file on disk stays as it is.
     pub fn discard_changes(&mut self, cx: &mut Context<Self>) {
-        if self.markup.saving {
+        if self.read_only || self.markup.saving {
             return;
         }
         let n = self.unsaved_marks();
@@ -801,6 +811,9 @@ impl Reader {
     }
 
     pub fn markup_redo(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(edit) = self.markup.redo.pop() else {
             return;
         };
@@ -1085,6 +1098,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let placeholder = if note {
             "Write a note"
         } else {
@@ -1135,6 +1151,9 @@ impl Reader {
     /// Keep what was written (Ctrl+Enter or Done). Empty text keeps nothing,
     /// and empties an edited note away.
     pub(super) fn finish_writing(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(w) = self.markup.writing.take() else {
             return;
         };
@@ -1185,6 +1204,9 @@ impl Reader {
 
     /// Highlight, underline or strike the selected text: one box per line.
     pub fn mark_selection(&mut self, kind: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(((p0, i0), (p1, i1))) = self.select.range() else {
             return;
         };
@@ -1474,6 +1496,9 @@ impl Reader {
     /// Delete an annotation the PDF already has: outlined on the page until
     /// Save (Ctrl+S) takes it out of the file.
     pub fn delete_file_annot(&mut self, page: u32, index: u32, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if !self.markup.deleted.contains(&(page, index)) {
             self.markup.deleted.push((page, index));
             self.work_serial += 1;
@@ -1483,6 +1508,9 @@ impl Reader {
 
     /// Keep an annotation after all (before saving).
     pub fn restore_file_annot(&mut self, page: u32, index: u32, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.markup.deleted.retain(|d| *d != (page, index));
         self.work_serial += 1;
         cx.notify();
@@ -1512,6 +1540,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let Some(a) = self
             .file_annots
             .as_ref()
@@ -1570,6 +1601,9 @@ impl Reader {
 
     /// Drop the new text given to an annotation the PDF already has.
     pub fn revert_file_annot_text(&mut self, page: u32, index: u32, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.markup.retexted.retain(|t| (t.0, t.1) != (page, index));
         cx.notify();
     }
@@ -1617,6 +1651,9 @@ impl Reader {
     /// document is closed while the file is replaced (Windows can't rename
     /// over an open file), then opened again at the same place.
     pub fn save_marks(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         // A field still being typed in is part of what's saved.
         self.finish_typing(cx);
         if !self.is_pdf()

@@ -377,6 +377,9 @@ impl Reader {
 
     /// "Find" for the selection: put the selected words in the find bar.
     pub fn find_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
+        self.find.suppress_reveal = false;
+        self.find.restored_current = None;
         let Some(text) = self.selected_text_cached() else {
             return;
         };

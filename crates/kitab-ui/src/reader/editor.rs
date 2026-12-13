@@ -802,6 +802,9 @@ impl Reader {
 
     /// Ctrl+E: open the editor beside the preview, or close it.
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.is_text_book() {
             self.start_text_edit(cx);
             return;
@@ -884,6 +887,9 @@ impl Reader {
 
     /// Ctrl+S: write the file off the UI thread (temp file, then rename).
     pub fn save_markdown(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(edit) = self.md.as_ref().and_then(|m| m.edit.as_ref()) else {
             return;
         };
@@ -992,6 +998,9 @@ impl Reader {
 
     /// The editor's Undo and Redo (its menu).
     pub fn editor_undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };
@@ -1029,6 +1038,9 @@ impl Reader {
 
     /// Ctrl+X with the focus outside the editor: the editor's selection.
     pub fn editor_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };
@@ -1043,6 +1055,9 @@ impl Reader {
 
     /// Ctrl+V with the focus outside the editor: into the editor at its caret.
     pub fn editor_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };
@@ -1121,6 +1136,26 @@ impl Reader {
     /// Keyboard: movement, deletion, Enter and Tab, and the Ctrl shortcuts.
     /// Printable text arrives through the input handler (IMEs too).
     fn on_editor_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            let key = e.keystroke.key.as_str();
+            let command = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+            if !matches!(
+                key,
+                "left"
+                    | "right"
+                    | "up"
+                    | "down"
+                    | "pageup"
+                    | "pagedown"
+                    | "home"
+                    | "end"
+                    | "escape"
+            ) && !(command && matches!(key, "a" | "c" | "f"))
+            {
+                cx.stop_propagation();
+                return;
+            }
+        }
         let Some(edit) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };
@@ -2218,6 +2253,9 @@ impl EntityInputHandler for Reader {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         // Control characters arrive as keys (Enter, Tab, Backspace) instead.
         if text.chars().any(|c| c.is_control()) {
             return;
@@ -2242,6 +2280,9 @@ impl EntityInputHandler for Reader {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let Some(e) = self.md.as_mut().and_then(|m| m.edit.as_mut()) else {
             return;
         };

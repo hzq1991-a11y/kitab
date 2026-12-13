@@ -41,7 +41,7 @@ pub(super) fn title_for(page: u32, outline: &[OutlineItem], pages: bool) -> Stri
 impl Reader {
     /// Bookmarks are possible here (fixed pages or Markdown blocks).
     pub fn can_bookmark(&self) -> bool {
-        self.status == Status::Open && !self.is_book()
+        !self.read_only && self.status == Status::Open && !self.is_book()
     }
 
     pub fn bookmarks(&self) -> &[BookmarkRow] {
@@ -125,6 +125,9 @@ impl Reader {
 
     /// Remove one bookmark (the pane's ×).
     pub fn remove_bookmark(&mut self, page: u32, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let current = self.current_page();
         // toggle_bookmark works on the current page; go there quietly first.
         if let Some(at) = self.bookmark_rows.iter().position(|b| b.page == page) {

@@ -56,9 +56,12 @@ an environment switch to turn it off so it can still be benchmarked:
           size, no bytes) stands in for it. Painting a husk whose texture is
           gone (device lost) paints nothing and counts in gpui::kitab_image_misses,
           so the app renders the page again.
-  Hands   Windows: CursorStyle::OpenHand and ClosedHand (the hand tool, dragging
-          a page or a row) were the arrow, Windows having no grab cursors.
-          They are the system's hand now.
+  Hands   Windows: distinct embedded open/closed hands for grab gestures, with
+          shape changes applied immediately after layout or mouse release.
+  ICU     Windows: the taskbar Jump List measured one shell description with
+          Windows' ICU u_strlen, so icuuc.dll became a load-time dependency
+          although nothing else needs it, and Windows only ships it from
+          version 10 1703 on. Kitab finds the terminator itself (D96).
   Taskbar Windows: a maximised window with the taskbar set to hide itself
           filled the screen less one row of pixels at the taskbar's edge, so
           the taskbar could still slide in, and the desktop showed through
@@ -1774,6 +1777,7 @@ struct WindowInvalidatorInner {"""),
     atlas_usage_patch()
     atlas_frame_patch()
     hand_cursor_patch()
+    icu_strlen_patch()
     taskbar_patch()
     x11_maximize_patch()
     print(f"patched gpui copy: {DEST}")
@@ -1869,15 +1873,70 @@ def x11_maximize_patch() -> None:
 
 
 def hand_cursor_patch() -> None:
-    """Hands: Windows has no open or closed hand cursor, so gpui showed the
-    arrow for both. They take the system's hand, as links do."""
+    """Distinct embedded grab cursors; apply shape changes without another move."""
     edit("src/platform/windows/util.rs", [
+        ("""pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {""",
+         """pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
+    if matches!(style, CursorStyle::OpenHand | CursorStyle::ClosedHand) {
+        if let Some(cursor) = kitab_hand_cursor(matches!(style, CursorStyle::ClosedHand)) {
+            return Some(cursor);
+        }
+    }"""),
         ("""        CursorStyle::PointingHand | CursorStyle::DragLink => (&HAND, IDC_HAND),""",
-         """        // Kitab: the open and closed hands too (Windows has neither).
+         """        // Fall back to the system hand if creating a grab cursor fails.
         CursorStyle::PointingHand
         | CursorStyle::DragLink
         | CursorStyle::OpenHand
         | CursorStyle::ClosedHand => (&HAND, IDC_HAND),"""),
+    ])
+    path = DEST / "src/platform/windows/util.rs"
+    artwork = (ROOT / "tools/windows_hand_cursors.rs").read_text(encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + artwork,
+                    encoding="utf-8")
+    edit("src/platform/windows/events.rs", [
+        ("WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),",
+         "WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(handle, lparam),"),
+        ("fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {",
+         "fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {"),
+        ("        let had_cursor = state.current_cursor.is_some();\n", ""),
+        ("""        if had_cursor != state.current_cursor.is_some() {
+            unsafe { SetCursor(state.current_cursor) };
+        }""",
+         """        // Shape changes can arrive after the last mouse message (characters
+        // loaded, zoomed, or a drag ended). Apply them while this window is
+        // under the pointer, without changing another window's cursor.
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_ok()
+            && unsafe { WindowFromPoint(point) } == handle
+        {
+            unsafe { SetCursor(state.current_cursor) };
+        }"""),
+    ])
+
+
+def icu_strlen_patch() -> None:
+    """Drop the ICU import: find the shell description's terminator here.
+
+    `IShellLinkW::GetDescription` fills a fixed UTF-16 buffer and terminates
+    it. Windows' ICU `u_strlen` measured it, but icuuc.dll only exists from
+    Windows 10 1703 on and a plain import is resolved at load time, so the
+    whole app refused to start on older systems. The scan is bounded by the
+    buffer, which is what the API guarantees anyway.
+    """
+    edit("src/platform/windows/destination_list.rs", [
+        ("""        Foundation::PROPERTYKEY,
+        Globalization::u_strlen,
+        System::Com::""",
+         """        Foundation::PROPERTYKEY,
+        System::Com::"""),
+        ("""            let len = unsafe { u_strlen(buffer.as_ptr()) };
+            String::from_utf16_lossy(&buffer[..len as usize])""",
+         """            // Kitab patch (D96): find the terminator here. Windows' ICU has
+            // this function, but only since Windows 10 1703, and importing it
+            // made icuuc.dll a load-time requirement: on older systems Kitab
+            // refused to start at all. `GetDescription` always terminates.
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            String::from_utf16_lossy(&buffer[..len])"""),
     ])
 
 

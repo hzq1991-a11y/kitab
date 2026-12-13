@@ -113,7 +113,10 @@ impl Reader {
             .items_center()
             .justify_center()
             .gap(px(6.0))
-            .on_click(cx.listener(move |r, _, _, cx| r.jump(ix, cx)))
+            .on_click(cx.listener(move |r, _, _, cx| {
+                cx.emit(super::ReaderEvent::UserNavigation { reading: true });
+                r.jump(ix, cx)
+            }))
             .child(
                 div()
                     .w(px(THUMB_W))

@@ -8,10 +8,11 @@ Run after generating vendor/gpui-0.2.2:
 
 The reference scripts are read-only inputs. The test independently generates the
 upstream vendor into a fresh temporary directory, replays the original six local
-patches and the image feature patch there, and compares every file with the
-merged script's existing output. It also checks that the upstream Python AST
-and six original patch definitions survived unchanged, their dependency order,
-and that image keeps every default decoder and Rayon while removing AVIF encoding.
+patches and the image feature patch there, substitutes the explicit D96 hand
+cursor override, and compares every file with the merged script's existing
+output. The upstream Python AST (apart from that hand override), six original
+patch definitions and their dependency order must remain unchanged. Image keeps
+every default decoder and Rayon while removing AVIF encoding.
 """
 import argparse
 import ast
@@ -31,7 +32,8 @@ LOCAL_PATCHES = (
     "atlas_frame_patch",
 )
 MANIFEST_PATCH = "image_features_patch"
-ALLOWED_PATCHES = (*LOCAL_PATCHES, MANIFEST_PATCH)
+ICU_PATCH = "icu_strlen_patch"
+ALLOWED_PATCHES = (*LOCAL_PATCHES, MANIFEST_PATCH, ICU_PATCH)
 SCRIPT = pathlib.Path(__file__).with_name("patch_gpui.py")
 
 
@@ -136,11 +138,41 @@ def check_source_merge(upstream: pathlib.Path, local: pathlib.Path) -> None:
         for node in merged_tree.body
         if not (isinstance(node, ast.FunctionDef) and node.name in ALLOWED_PATCHES)
     ]
+    # D96 intentionally replaces the upstream system-hand fallback with two
+    # embedded grab cursors and immediate shape application. Everything else
+    # in the upstream script must still compare byte-for-byte at AST level.
+    upstream_hand = next(
+        node for node in upstream_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "hand_cursor_patch"
+    )
+    merged_tree.body = [
+        upstream_hand if isinstance(node, ast.FunctionDef) and node.name == "hand_cursor_patch"
+        else node for node in merged_tree.body
+    ]
+    merged_tree.body[0].value.value = merged_tree.body[0].value.value.replace(
+        "  Hands   Windows: distinct embedded open/closed hands for grab gestures, with\n"
+        "          shape changes applied immediately after layout or mouse release.",
+        "  Hands   Windows: CursorStyle::OpenHand and ClosedHand (the hand tool, dragging\n"
+        "          a page or a row) were the arrow, Windows having no grab cursors.\n"
+        "          They are the system's hand now.",
+    )
+    # D96 also replaces the ICU length call with a bounded terminator scan, so
+    # icuuc.dll stops being a load-time import; the header says so.
+    merged_tree.body[0].value.value = merged_tree.body[0].value.value.replace(
+        "  ICU     Windows: the taskbar Jump List measured one shell description with\n"
+        "          Windows' ICU u_strlen, so icuuc.dll became a load-time dependency\n"
+        "          although nothing else needs it, and Windows only ships it from\n"
+        "          version 10 1703 on. Kitab finds the terminator itself (D96).\n",
+        "",
+    )
     assert ast.dump(merged_tree) == ast.dump(upstream_tree), (
-        "merged script differs from upstream beyond the six local patches and image manifest patch"
+        "merged script differs beyond the six local patches, image patch, hand and ICU overrides"
     )
     upstream_functions = sum(isinstance(node, ast.FunctionDef) for node in upstream_tree.body)
-    print(f"PASS source merge: {upstream_functions} upstream functions, 6 local patches, ordered once")
+    print(
+        f"PASS source merge: {upstream_functions} upstream functions, 6 local patches, "
+        "hand and ICU overrides"
+    )
 
 
 def check_generated(upstream_path: pathlib.Path, local_path: pathlib.Path, vendor: pathlib.Path) -> None:
@@ -179,11 +211,14 @@ def check_generated(upstream_path: pathlib.Path, local_path: pathlib.Path, vendo
         original_edit = upstream.edit
         with patch.object(upstream, "registry_copy", return_value=registry), patch.object(
             upstream, "xim_ctext_fix"
-        ), patch.object(upstream, "edit", checked_edit), patch.object(local, "edit", checked_edit):
+        ), patch.object(upstream, "edit", checked_edit), patch.object(local, "edit", checked_edit), patch.object(
+            upstream, "hand_cursor_patch", local.hand_cursor_patch
+        ):
             upstream.main()
             for name in LOCAL_PATCHES:
                 getattr(local, name)()
             local.image_features_patch()
+            local.icu_strlen_patch()
 
         expected_files = {
             path.relative_to(expected): path for path in expected.rglob("*") if path.is_file()

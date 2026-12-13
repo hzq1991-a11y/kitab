@@ -12,6 +12,9 @@ mod tint;
 pub(crate) use dock::note_toggle as note_dock_toggle;
 pub(crate) use dock::set_menu_open;
 mod editor;
+mod embedding;
+pub use embedding::ReaderHit;
+pub use find::FindSession;
 mod find;
 mod folding;
 mod footnote;
@@ -56,6 +59,7 @@ mod mermaid;
 pub(crate) use mermaid::draw as draw_mermaid;
 mod pages;
 mod park;
+mod pointer;
 mod place_sig;
 mod present;
 mod raster;
@@ -434,6 +438,13 @@ pub enum Status {
 
 /// Events the shell listens to (tab title, outline).
 pub enum ReaderEvent {
+    /// User intent, sent before scrolling or changing the reading destination.
+    /// Host-driven restore/jump methods do not emit this event.
+    UserNavigation { reading: bool },
+    /// An ordinary printed-page click handed to an embedded host for source sync.
+    SourceClick { point: Point<Pixels> },
+    /// A Markdown file link, retaining its optional anchor for the destination.
+    OpenLink { path: PathBuf, fragment: Option<String> },
     Opened,
     /// The page scrolled, or a link's card opened: the workspace's Look up
     /// card closes (only one floating card at a time).
@@ -606,6 +617,8 @@ impl RenderRetries {
 }
 
 pub struct Reader {
+    /// Host embedding policy; retained through artifact reopen/reload.
+    read_only: bool,
     pub path: PathBuf,
     engine: Arc<dyn DocEngine>,
     library: Arc<dyn Library>,
@@ -961,6 +974,7 @@ impl Reader {
         });
         engine.set_image_render_settings(Style::get(cx).image_render);
         let mut this = Self {
+            read_only: false,
             path,
             engine,
             library,
@@ -1200,6 +1214,16 @@ impl Reader {
     }
 
     fn open(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.find.current.is_some() {
+            self.find.restored_current = self.find.current;
+        }
+        self.find.generation += 1;
+        self.find.hits.clear();
+        self.find.total = 0;
+        self.find.current = None;
+        self.find.scanned = 0;
+        self.find.done = true;
+        self.find.suppress_reveal = true;
         self.status = Status::Opening;
         if let Some(place) = self.as_text {
             self.open_code(kitab_md::code::Lang::Plain, place, true, cx);
@@ -1324,6 +1348,7 @@ impl Reader {
                     this.info = Some(info);
                     this.status = Status::Open;
                     this.take_recovery(cx);
+                    this.research_artifact(cx);
                     cx.emit(ReaderEvent::Opened);
                     cx.notify();
                 }
@@ -1362,14 +1387,14 @@ impl Reader {
     /// Whether Edit (Ctrl+E) has something to do: Markdown, AsciiDoc or a
     /// text book.
     pub fn can_edit(&self) -> bool {
-        (self.md.is_some() && !self.is_code()) || self.is_text_book()
+        !self.read_only && ((self.md.is_some() && !self.is_code()) || self.is_text_book())
     }
 
     /// The text book becomes its text in the editor, at about the place
     /// being read. Its place as a book is saved first, and comes back with
     /// Back to book.
     pub(super) fn start_text_edit(&mut self, cx: &mut Context<Self>) {
-        if !self.is_text_book() {
+        if self.read_only || !self.is_text_book() {
             return;
         }
         let progress = self.reading_state().map_or(0.0, |s| s.progress);
@@ -1494,6 +1519,7 @@ impl Reader {
                     this.info = Some(info);
                     this.status = Status::Open;
                     this.take_recovery(cx);
+                    this.research_artifact(cx);
                     this.index_text_later(cx);
                     cx.emit(ReaderEvent::Opened);
                     cx.notify();
@@ -1547,6 +1573,7 @@ impl Reader {
                 self.watch_gen += 1;
                 self.start_watch(cx);
                 self.present_if_pending(cx);
+                self.research_artifact(cx);
                 cx.emit(ReaderEvent::Opened);
             }
             Err(OpenError::NeedsPassword) => {
@@ -1576,7 +1603,7 @@ impl Reader {
         Some(ReadingState {
             locator: Locator::Fixed {
                 page: page as u32,
-                x: 0.0,
+                x: self.pan_x / ppt,
                 y: f32::from(top.offset_in_item) / ppt,
             },
             zoom: self.zoom,
@@ -1619,11 +1646,18 @@ impl Reader {
         if self.status != Status::Open || self.viewport.0 <= 0.0 || self.viewport.1 <= 0.0 {
             return false;
         }
+        if self.rotation != state.rotation {
+            self.rotation = state.rotation % 360;
+            self.cache.clear();
+            self.relayout(cx);
+        }
         if self.zoom != state.zoom {
             self.set_zoom_mode(state.zoom, cx);
         }
-        let Locator::Fixed { page, y, .. } = state.locator;
+        let Locator::Fixed { page, x, y } = state.locator;
         let page = (page as usize).min(self.page_count().saturating_sub(1));
+        let over = self.row_overhang(self.row_lead(page));
+        self.pan_x = (x * self.px_per_pt(page)).clamp(-over, over);
         self.restore = None;
         self.pending_page = None;
         self.pending_anchor = None;
@@ -1925,14 +1959,12 @@ impl Reader {
             self.rotation,
             self.px_per_pt(page_ix),
         );
-        chars.iter().any(|c| {
-            x >= c.rect.x && x <= c.rect.x + c.rect.w && y >= c.rect.y && y <= c.rect.y + c.rect.h
-        })
+        pointer::text_hit(&chars, x, y)
     }
 
     /// The hand is out: the hand tool, or Space held.
     pub fn hand_on(&self) -> bool {
-        (self.hand || self.space_hand.is_some()) && self.status == Status::Open
+        (self.hand || self.space_hand.is_some()) && self.status == Status::Open && self.md.is_none()
     }
 
     /// The dock's hand, or Ctrl+K › Hand tool.
@@ -2231,6 +2263,7 @@ impl Reader {
     }
 
     fn step_zoom(&mut self, up: bool, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         // A text or data file in the editor: zoom is its text size.
         if self.is_code() {
             cx.emit(ReaderEvent::TextSize(if up { 1.0 } else { -1.0 }));
@@ -2430,6 +2463,7 @@ impl Reader {
     }
 
     pub fn history(&mut self, back: bool, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         self.back_hint = None;
         let here = self.current_page();
         let (from, to) = if back {
@@ -2452,6 +2486,7 @@ impl Reader {
     }
 
     pub fn rotate(&mut self, clockwise: bool, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         self.rotation = (self.rotation + if clockwise { 90 } else { 270 }) % 360;
         self.cache.clear();
         self.relayout(cx);
@@ -2461,6 +2496,7 @@ impl Reader {
     /// Right or left arrow: next or previous page, the other way round in a
     /// book whose pages advance right to left (MANIFEST 04).
     fn page_arrow(&mut self, right: bool, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         // A page wider than the window moves sideways first, as in other
         // readers; at its edge the arrow turns the page as usual.
         if self.pan_by(if right { 60.0 } else { -60.0 }, cx) {
@@ -2523,6 +2559,7 @@ impl Reader {
     }
 
     pub fn next_page(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         // Side by side: the next pair.
         let lead = self.row_lead(self.current_page());
         let last = self.row_partner(lead).unwrap_or(lead);
@@ -2530,12 +2567,14 @@ impl Reader {
     }
 
     pub fn prev_page(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         let lead = self.row_lead(self.current_page());
         self.go_to_page(self.row_lead(lead.saturating_sub(1)), cx);
     }
 
     /// Ctrl+6 / Ctrl+7 / Ctrl+8: one page across, two, or a book's spreads.
     pub fn set_spread(&mut self, spread: Spread, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         // Markdown flows to fit the window: say so, rather than doing
         // nothing (the keys and the palette reached here silently).
         if self.status == Status::Open && !self.can_spread() {
@@ -2577,6 +2616,7 @@ impl Reader {
     }
 
     fn confirm_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: true });
         let labels = self.labels(Style::get(cx)).map(<[String]>::to_vec);
         if let Some(text) = self.page_edit.take()
             && let Some(n) = parse_label(&text, labels.as_deref())
@@ -2628,6 +2668,7 @@ impl Reader {
     /// frames when Settings › Reading › Smooth scrolling is on, at once
     /// otherwise. More turns of the wheel while it glides add up.
     fn glide_by(&mut self, dy: f32, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: false });
         let st = Style::get(cx);
         if st.smooth_scroll && st.animations {
             // Its first step, on the very next frame, covers one frame.
@@ -2694,6 +2735,7 @@ impl Reader {
     /// Start middle-click scrolling at `at`, or end it. It moves a little
     /// at every frame the screen shows ([`Reader::autoscroll_step`]).
     fn toggle_autoscroll(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        cx.emit(ReaderEvent::UserNavigation { reading: false });
         if self.autoscroll.take().is_none() {
             self.autoscroll = Some(crate::autoscroll::AutoScroll::new(at));
         }
@@ -2822,6 +2864,10 @@ impl Reader {
         cx: &mut Context<Self>,
         done: impl FnOnce(Result<PathBuf, String>, &mut App) + 'static,
     ) {
+        if self.read_only {
+            done(Err("Page export is disabled in this preview.".into()), cx);
+            return;
+        }
         let Some(doc) = self.doc else { return };
         let engine = self.engine.clone();
         let (src, unlock, rotation, generation) = (
@@ -3415,21 +3461,16 @@ impl Reader {
             .when(!self.spread_shares_shadow(ix), |d| d.shadow(st.sheet()))
             .overflow_hidden()
             .relative()
-            .cursor(if self.hand_on() {
-                self.hand_cursor()
-            } else if Style::get(cx).smart_pan_select
-                && !self.placing
-                && !(self.markup.open && self.markup.tool.is_some())
-            {
-                gpui::CursorStyle::OpenHand
-            } else if self.placing || self.markup.open && self.markup.tool.is_some() {
-                gpui::CursorStyle::Crosshair
-            } else {
-                gpui::CursorStyle::IBeam
-            })
+            .cursor(self.page_pointer(st.smart_pan_select).cursor(false))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |r, e: &MouseDownEvent, window, cx| {
+                    if r.hand_off_source_click(e.position, e.modifiers.control || e.modifiers.platform, cx) {
+                        return;
+                    }
+                    if r.classify_hit(e.position) == ReaderHit::Link {
+                        return;
+                    }
                     // A click on the page (not a field) keeps what was
                     // typed in a field and closes a list's choices.
                     r.finish_typing(cx);
@@ -3440,6 +3481,7 @@ impl Reader {
                         r.place_signature(ix, e, cx);
                     } else if !r.markup_down(ix, e, window, cx) {
                         if Style::get(cx).smart_pan_select && !r.text_at_point(e.position, cx) {
+                            cx.emit(ReaderEvent::UserNavigation { reading: false });
                             r.hand_drag = Some(e.position);
                             cx.stop_propagation();
                             cx.notify();
@@ -3504,6 +3546,7 @@ impl Reader {
             .children(self.speech_marks(ix, ppt, &st))
             .children(self.selection_marks(ix, ppt, &st))
             .children(self.find_marks(ix, ppt, &st))
+            .child(self.page_cursor_layer(ix, ppt, st.smart_pan_select, cx))
             .children(self.link_marks(ix, ppt, &st, cx))
             .children(self.select_layer(ix, ppt, &st, cx))
             .children(self.form_layer(ix, ppt, &st, cx));
@@ -4005,11 +4048,13 @@ impl Reader {
         }
         if self.status == Status::Open && self.viewport.0 > 0.0 {
             if let Some(ReadingState {
-                locator: Locator::Fixed { page, y, .. },
+                locator: Locator::Fixed { page, x, y },
                 ..
             }) = self.restore.take()
             {
                 let page = (page as usize).min(self.page_count().saturating_sub(1));
+                let over = self.row_overhang(self.row_lead(page));
+                self.pan_x = (x * self.px_per_pt(page)).clamp(-over, over);
                 let offset = y * self.px_per_pt(page);
                 self.list.scroll_to(ListOffset {
                     item_ix: page,
@@ -4108,6 +4153,7 @@ impl Reader {
                 st.c(|c| c.desk)
             })
             .on_action(cx.listener(|r, _: &NextPage, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
                 if r.at_end() {
                     cx.emit(ReaderEvent::PastEnd);
                 } else {
@@ -4115,12 +4161,19 @@ impl Reader {
                 }
             }))
             .on_action(cx.listener(|r, _: &PrevPage, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
                 r.go_to_page(r.current_page().saturating_sub(1), cx)
             }))
             .on_action(cx.listener(|r, _: &PageRight, _, cx| r.page_arrow(true, cx)))
             .on_action(cx.listener(|r, _: &PageLeft, _, cx| r.page_arrow(false, cx)))
-            .on_action(cx.listener(|r, _: &FirstPage, _, cx| r.jump(0, cx)))
-            .on_action(cx.listener(|r, _: &LastPage, _, cx| r.jump(usize::MAX, cx)))
+            .on_action(cx.listener(|r, _: &FirstPage, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
+                r.jump(0, cx)
+            }))
+            .on_action(cx.listener(|r, _: &LastPage, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
+                r.jump(usize::MAX, cx)
+            }))
             .on_action(cx.listener(|r, _: &GoToPage, window, cx| r.edit_page(window, cx)))
             .on_action(cx.listener(|r, _: &Find, window, cx| {
                 // Words selected: look for them (a paragraph is no query).
@@ -4133,6 +4186,17 @@ impl Reader {
                     r.open_find(window, cx)
                 }
             }))
+            .on_action(cx.listener(|r, _: &SaveCopyWithMarks, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &PdfPassword, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &SignPdf, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &PageTools, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &ExtractPages, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &CompressPdf, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &ExportMarkdown, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &ExportText, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &SaveAsPdf, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &MoveToTrashAsk, _, cx| { if !r.read_only { cx.propagate(); } }))
+            .on_action(cx.listener(|r, _: &Print, _, cx| { if !r.read_only { cx.propagate(); } }))
             .on_action(cx.listener(|r, _: &ToggleEdit, window, cx| r.toggle_edit(window, cx)))
             .on_action(cx.listener(|r, _: &Copy, _, cx| r.copy_selection(cx)))
             .on_action(cx.listener(|r, _: &SelectAll, window, cx| r.select_all(window, cx)))
@@ -4167,6 +4231,7 @@ impl Reader {
             // Del with a mark picked deletes the mark; otherwise the
             // workspace takes it (the file to the trash, GitHub #17).
             .on_action(cx.listener(|r, _: &MoveToTrash, _, cx| {
+                if r.read_only { return; }
                 if r.markup.selected.is_some() {
                     r.delete_selected_mark(cx);
                 } else if !r.placing {
@@ -4271,7 +4336,7 @@ impl Reader {
                 }
                 // A text book: typing (not a shortcut) turns it into text to
                 // edit, where it was being read.
-                if r.is_text_book() && r.focus.is_focused(window) && starts_typing(&e.keystroke) {
+                if !r.read_only && r.is_text_book() && r.focus.is_focused(window) && starts_typing(&e.keystroke) {
                     r.start_text_edit(cx);
                     cx.stop_propagation();
                     return;
@@ -4348,6 +4413,7 @@ impl Reader {
                         r.select_move(e.position, cx);
                     } else {
                         r.select_up();
+                        cx.notify();
                     }
                 }
                 if let Some(g) = r.md_hdrag {
@@ -4405,7 +4471,10 @@ impl Reader {
                     if r.hbar_grab.take().is_some() {
                         cx.notify();
                     }
-                    r.select_up();
+                    if r.select.dragging {
+                        r.select_up();
+                        cx.notify();
+                    }
                     r.md_sel.dragging = false;
                     if r.md_hdrag.take().is_some() {
                         cx.notify();
@@ -4443,9 +4512,18 @@ impl Reader {
             .on_action(cx.listener(|r, _: &ScreenUp, _, cx| r.glide_by(-r.viewport.1 * 0.9, cx)))
             .on_action(cx.listener(|r, _: &ZoomIn, _, cx| r.step_zoom(true, None, cx)))
             .on_action(cx.listener(|r, _: &ZoomOut, _, cx| r.step_zoom(false, None, cx)))
-            .on_action(cx.listener(|r, _: &FitPage, _, cx| r.set_zoom(ZoomMode::FitPage, cx)))
-            .on_action(cx.listener(|r, _: &FitWidth, _, cx| r.set_zoom(ZoomMode::FitWidth, cx)))
-            .on_action(cx.listener(|r, _: &ActualSize, _, cx| r.set_zoom(ZoomMode::ActualSize, cx)))
+            .on_action(cx.listener(|r, _: &FitPage, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
+                r.set_zoom(ZoomMode::FitPage, cx)
+            }))
+            .on_action(cx.listener(|r, _: &FitWidth, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
+                r.set_zoom(ZoomMode::FitWidth, cx)
+            }))
+            .on_action(cx.listener(|r, _: &ActualSize, _, cx| {
+                cx.emit(ReaderEvent::UserNavigation { reading: true });
+                r.set_zoom(ZoomMode::ActualSize, cx)
+            }))
             .on_action(cx.listener(|r, _: &SinglePage, _, cx| r.set_spread(Spread::Single, cx)))
             .on_action(cx.listener(|r, _: &TwoPages, _, cx| r.set_spread(Spread::Two, cx)))
             .on_action(cx.listener(|r, _: &BookView, _, cx| r.set_spread(Spread::Book, cx)))
@@ -4479,13 +4557,14 @@ impl Reader {
                     // The hand takes a press on the pages (not the scroll
                     // bar) before text selection, links or fields see it.
                     .capture_any_mouse_down(cx.listener(|r, e: &MouseDownEvent, _, cx| {
-                        let on_bar = r.bar.get().is_some_and(|b| b.contains(&e.position))
-                            || r.hbar.get().is_some_and(|b| b.contains(&e.position));
+                        let hit = r.classify_hit(e.position);
                         if e.button == MouseButton::Left
                             && r.hand_on()
-                            && !on_bar
+                            && !matches!(hit, ReaderHit::Scrollbar | ReaderHit::Link | ReaderHit::Control)
+                            && !(r.read_only && (e.modifiers.control || e.modifiers.platform) && hit == ReaderHit::Page)
                             && r.list.viewport_bounds().contains(&e.position)
                         {
+                            cx.emit(ReaderEvent::UserNavigation { reading: false });
                             r.hand_drag = Some(e.position);
                             if let Some(used) = r.space_hand.as_mut() {
                                 *used = true;
@@ -4532,6 +4611,7 @@ impl Reader {
                     .absolute()
                     .inset_0()
                     .on_scroll_wheel(cx.listener(|r, e: &ScrollWheelEvent, _, cx| {
+                        cx.emit(ReaderEvent::UserNavigation { reading: e.modifiers.control || e.modifiers.platform });
                         r.scrolled = true;
                         // The page moves under the floating cards: they close.
                         r.disarm_peek();
@@ -4636,6 +4716,7 @@ impl Reader {
             .children(self.note_view(&st, cx))
             .children(self.link_preview_view(&st, cx))
             .children(self.back_hint_view(&st, cx))
+            .child(self.page_gesture_cursor(cx))
             .into_any_element()
     }
 }

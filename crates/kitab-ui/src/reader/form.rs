@@ -110,7 +110,7 @@ impl Reader {
 
     /// Whether a click should go to the form (not a markup tool or Sign…).
     fn form_takes_clicks(&self) -> bool {
-        !self.placing && !(self.markup.open && self.markup.tool.is_some())
+        !self.read_only && !self.placing && !(self.markup.open && self.markup.tool.is_some())
     }
 
     /// Fill in a field (a click or typing): recorded for undo (Ctrl+Z).
@@ -169,6 +169,9 @@ impl Reader {
         value: FieldValue,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let Some(doc) = self.doc else { return };
         let edit = FieldEdit { page, index, value };
         if !edit.is_valid() {
@@ -211,6 +214,9 @@ impl Reader {
     /// Fill the fields in again after the document was opened anew (a save
     /// that failed reopens it): what was typed is still to be saved.
     pub(super) fn reapply_fields(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(doc) = self.doc else { return };
         let edits = kitab_core::latest_edits(&self.form.edits);
         if edits.is_empty() {

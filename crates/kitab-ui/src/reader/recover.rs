@@ -55,6 +55,7 @@ impl Reader {
 
     /// Apply the work waiting for this document to open.
     pub(super) fn take_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.read_only { self.pending_recovery = None; return; }
         let Some(work) = self.pending_recovery.take() else {
             return;
         };

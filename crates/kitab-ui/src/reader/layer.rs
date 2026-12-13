@@ -133,6 +133,7 @@ impl Reader {
     /// Follow a link: a page in this document (remembered for Alt+Left), or a
     /// web or mail address in the system browser.
     pub(super) fn follow(&mut self, target: &LinkTarget, cx: &mut Context<Self>) {
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
         match target {
             LinkTarget::Page { page, y } => {
                 let page = *page as usize;
@@ -236,7 +237,7 @@ impl Reader {
                     .w(px(r.w))
                     .h(px(r.h))
                     .rounded(px(2.0))
-                    .cursor(CursorStyle::PointingHand)
+                    .cursor(CursorStyle::Arrow)
                     .hover(|d| d.bg(st.c(|c| c.accent).opacity(0.12)))
                     .tip(tip)
                     .on_click({

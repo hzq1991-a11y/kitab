@@ -18,6 +18,9 @@ pub const SIG_H: f32 = 56.0;
 impl Reader {
     /// Wait for a click on a page.
     pub fn start_placing(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.placing = true;
         cx.notify();
     }

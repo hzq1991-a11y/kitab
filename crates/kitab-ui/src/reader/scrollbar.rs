@@ -132,6 +132,9 @@ impl Reader {
 
     /// Scroll to `f` of the way through (0 = top, 1 = end).
     pub(super) fn scroll_to_fraction(&mut self, f: f32, cx: &mut Context<Self>) {
+        // Dragging the preview bar is reading, like a wheel: the source keeps
+        // its own place until the user touches it.
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
         let f = f.clamp(0.0, 1.0);
         self.scrolled = true;
         if self.md.is_some() {
@@ -183,6 +186,7 @@ impl Reader {
 
     /// Drag the horizontal thumb to reveal the overhanging part of a zoomed page.
     pub(super) fn hbar_drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
         let (Some(b), Some(grab)) = (self.hbar.get(), self.hbar_grab) else {
             return;
         };
@@ -287,10 +291,12 @@ impl Reader {
     /// is longer than the view and the setting is on.
     pub(super) fn scroll_bar(&self, st: &Style, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !st.scroll_bar || self.page_count() == 0 {
+            self.bar.set(None);
             return None;
         }
         let (fraction, shown) = self.scroll_fraction();
         if shown >= 0.999 {
+            self.bar.set(None);
             return None;
         }
         // Fading: shown while the pages move, the pointer is on it or its

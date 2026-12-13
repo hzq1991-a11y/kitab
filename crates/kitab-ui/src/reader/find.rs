@@ -52,7 +52,19 @@ const MAX_HITS: usize = 10_000;
 /// Characters a query may have.
 const MAX_QUERY: usize = 256;
 
+/// Search UI state transferable between artifacts. Hit geometry is never reused.
+#[derive(Clone, Debug)]
+pub struct FindSession {
+    pub open: bool,
+    pub query: String,
+    pub options: FindOptions,
+    pub current: Option<(u32, usize)>,
+}
+
 pub(super) struct FindState {
+    /// Restored searches highlight matches without moving the viewport.
+    pub suppress_reveal: bool,
+    pub restored_current: Option<(u32, usize)>,
     pub open: bool,
     /// Bumped on every opening, so the slide-in plays again.
     pub serial: u64,
@@ -74,9 +86,19 @@ pub(super) struct FindState {
     pub generation: u64,
 }
 
+/// Resolve a retained selection only once its page's fresh hits have arrived.
+fn restored_hit(
+    hits: &BTreeMap<u32, Vec<Vec<RectPt>>>,
+    retained: Option<(u32, usize)>,
+) -> Option<(u32, usize)> {
+    retained.filter(|(page, ix)| hits.get(page).is_some_and(|hits| *ix < hits.len()))
+}
+
 impl FindState {
     pub fn new(field: Entity<TextField>) -> Self {
         Self {
+            suppress_reveal: false,
+            restored_current: None,
             open: false,
             serial: 0,
             closing: false,
@@ -144,6 +166,9 @@ pub(super) fn new_field(
                     field.update(cx, |f, cx| f.set_text(&text, cx));
                 }
                 if text != r.find.query {
+                    cx.emit(super::ReaderEvent::UserNavigation { reading: true });
+                    r.find.suppress_reveal = false;
+                    r.find.restored_current = None;
                     r.find.query = text;
                     r.search(cx);
                 }
@@ -155,11 +180,69 @@ pub(super) fn new_field(
 }
 
 impl Reader {
+    pub fn find_session(&self) -> FindSession {
+        FindSession {
+            open: self.find_open(),
+            query: self.find.query.clone(),
+            options: self.find.options,
+            current: self.find.current,
+        }
+    }
+
+    pub fn find_open(&self) -> bool {
+        self.find.open && !self.find.closing
+    }
+
+    pub fn find_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.find_open()
+            && self
+                .find
+                .field
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+    }
+
+    /// Transfer an existing find field's focus without changing its search state.
+    pub fn focus_find_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_open() {
+            let focus = self.find.field.focus_handle(cx);
+            window.focus(&focus);
+            cx.notify();
+        }
+    }
+
+    /// Rebuild highlights against this artifact without focus changes or reveal.
+    /// May be called before opening; the query is restarted once the artifact is ready.
+    pub fn restore_find_session(&mut self, session: FindSession, cx: &mut Context<Self>) {
+        self.find.open = session.open;
+        self.find.closing = false;
+        self.find.query = session.query.chars().take(MAX_QUERY).collect();
+        self.find.options = session.options;
+        self.find.suppress_reveal = true;
+        self.find.restored_current = session.current;
+        self.find
+            .field
+            .update(cx, |field, cx| field.set_text(&self.find.query, cx));
+        self.search(cx);
+    }
+
+    /// Drop stale artifact geometry and repeat a retained query without revealing it.
+    pub(super) fn research_artifact(&mut self, cx: &mut Context<Self>) {
+        if self.find.current.is_some() {
+            self.find.restored_current = self.find.current;
+        }
+        self.find.suppress_reveal = true;
+        self.search(cx);
+    }
+
     /// Ctrl+F or `/`: open the bar, or select the query in an open one.
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.status != super::Status::Open {
             return;
         }
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
+        self.find.suppress_reveal = false;
+        self.find.restored_current = None;
         let f = &mut self.find;
         if !f.open || f.closing {
             f.open = true;
@@ -211,6 +294,9 @@ impl Reader {
 
     /// F3 / Enter (forward) and Shift+F3 / Shift+Enter.
     pub fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
+        self.find.suppress_reveal = false;
+        self.find.restored_current = None;
         if !self.find.open {
             // F3 with the bar closed reopens it on the last query.
             self.open_find(window, cx);
@@ -224,6 +310,9 @@ impl Reader {
     }
 
     fn toggle_option(&mut self, f: fn(&mut FindOptions), cx: &mut Context<Self>) {
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
+        self.find.suppress_reveal = false;
+        self.find.restored_current = None;
         f(&mut self.find.options);
         self.search(cx);
     }
@@ -377,6 +466,12 @@ impl Reader {
                                 .hits
                                 .insert(page, hits.into_iter().map(|h| h.quads).collect());
                         }
+                        if r.find.suppress_reveal
+                            && let Some(current) =
+                                restored_hit(&r.find.hits, r.find.restored_current)
+                        {
+                            r.find.current = Some(current);
+                        }
                         if r.find.current.is_none()
                             && let Some(first) = first
                         {
@@ -404,6 +499,13 @@ impl Reader {
     /// Scroll so the current hit is in view, about a third of the way down,
     /// unless it is already visible.
     fn reveal_hit(&mut self, cx: &mut Context<Self>) {
+        if self.find.suppress_reveal {
+            if let Some(current) = restored_hit(&self.find.hits, self.find.restored_current) {
+                self.find.current = Some(current);
+            }
+            return;
+        }
+        cx.emit(super::ReaderEvent::UserNavigation { reading: true });
         let Some((page, ix)) = self.find.current else {
             return;
         };
@@ -723,7 +825,22 @@ fn bar_button(
 
 #[cfg(test)]
 mod line_hit_tests {
-    use super::line_hits;
+    use super::{line_hits, restored_hit};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn retained_hit_waits_for_later_batch_and_replaces_fallback() {
+        let retained = Some((18, 1));
+        let mut hits = BTreeMap::new();
+        hits.insert(0, vec![Vec::new()]);
+        let fallback = Some((0, 0));
+        assert_eq!(restored_hit(&hits, retained).or(fallback), fallback);
+
+        hits.insert(18, vec![Vec::new(), Vec::new()]);
+        assert_eq!(restored_hit(&hits, retained).or(fallback), retained);
+        assert_eq!(restored_hit(&hits, Some((18, 2))), None);
+        assert_eq!(restored_hit(&hits, None), None);
+    }
 
     #[test]
     fn hits_ignore_case_and_stay_on_char_boundaries() {

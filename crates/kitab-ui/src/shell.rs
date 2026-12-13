@@ -913,6 +913,8 @@ impl Workspace {
                         }
                         this.locate(path, window, cx);
                     }
+                    ReaderEvent::UserNavigation { .. } | ReaderEvent::SourceClick { .. } => {}
+                    ReaderEvent::OpenLink { path, .. } => this.open_tab(path.clone(), window, cx),
                     ReaderEvent::OpenPath(path) => this.open_tab(path.clone(), window, cx),
                     ReaderEvent::Presenting(on) => this.set_presenting(*on, window, cx),
                     ReaderEvent::Print => this.open_print(window, cx),

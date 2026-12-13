@@ -201,7 +201,7 @@ impl Reader {
             }
         }
         let marks = self.unsaved_marks();
-        let extras = marks > 0 || self.is_markdown();
+        let extras = !self.read_only && (marks > 0 || self.is_markdown());
         // A hidden page navigator still shows while a page number is typed (Ctrl+G).
         let nav = at == DockAt::Bottom
             && !code
