@@ -1899,6 +1899,10 @@ def hand_cursor_patch() -> None:
         ("fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {",
          "fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {"),
         ("        let had_cursor = state.current_cursor.is_some();\n", ""),
+        ("""        let mut state = self.state.borrow_mut();
+
+        state.current_cursor = if lparam.0 == 0 {""",
+         """        let cursor = if lparam.0 == 0 {"""),
         ("""        if had_cursor != state.current_cursor.is_some() {
             unsafe { SetCursor(state.current_cursor) };
         }""",
@@ -1906,10 +1910,16 @@ def hand_cursor_patch() -> None:
         // loaded, zoomed, or a drag ended). Apply them while this window is
         // under the pointer, without changing another window's cursor.
         let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_ok()
-            && unsafe { WindowFromPoint(point) } == handle
-        {
-            unsafe { SetCursor(state.current_cursor) };
+        let over_window = unsafe { GetCursorPos(&mut point) }.is_ok()
+            && unsafe { WindowFromPoint(point) } == handle;
+
+        // Kitab patch (D97): drop the borrow before SetCursor. Windows answers
+        // a cursor change by sending the window a synchronous WM_NCHITTEST,
+        // whose handler borrows the same state: holding it here panicked with
+        // "RefCell already mutably borrowed" and aborted the app.
+        self.state.borrow_mut().current_cursor = cursor;
+        if over_window {
+            unsafe { SetCursor(cursor) };
         }"""),
     ])
 
