@@ -429,27 +429,36 @@ impl Workspace {
             .observe_window_appearance(window, |ws, window, cx| ws.follow_system_theme(window, cx));
         this.subs.push(follow);
         this.follow_system_theme(window, cx);
-        // Start-up mode (Settings › General, PLAN.md §4). Files Kitab was
-        // started with join the previous tabs instead of replacing them: the
-        // session they'd otherwise overwrite is the user's open books.
+        // Start-up mode (Settings › General, PLAN.md §4). A launch with files
+        // always ignores the start-up setting: single-instance mode opens
+        // only the requested files, while normal mode restores the old tabs
+        // and appends them. A launch without files follows the start-up setting.
         // Private reading: a clean slate, whatever the start-up mode says.
         let startup = if Style::get(cx).private {
             crate::settings::Startup::Home
         } else {
             Style::get(cx).startup
         };
-        match (startup, files.is_empty()) {
-            (crate::settings::Startup::Restore, _) => {
-                this.restore_session(files, false, window, cx)
-            }
-            (crate::settings::Startup::LastFile, true) => {
-                this.restore_session(files, true, window, cx)
-            }
-            (_, true) => {}
-            (_, false) => {
+        let plan = StartPlan::for_launch(
+            startup,
+            !files.is_empty(),
+            Style::get(cx).single_instance,
+            Style::get(cx).private,
+            cfg!(windows),
+        );
+        match plan {
+            StartPlan::DirectFiles => {
                 for f in files {
                     this.open_tab(f, window, cx);
                 }
+            }
+            StartPlan::RestoreAll => this.restore_session(files, false, window, cx),
+            StartPlan::RestoreActive => this.restore_session(files, true, window, cx),
+            StartPlan::Home => {
+                // Keep the persisted session in step with the empty Home
+                // window, so a later file launch does not think old tabs
+                // are still the current session.
+                this.save_session(cx);
             }
         }
         if this.tabs.is_empty() {
@@ -498,6 +507,40 @@ impl Workspace {
                 cx.quit();
             }
         });
+    }
+}
+
+/// What a fresh window shows, after looking at its command-line files, the
+/// single-instance setting and the start-up preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartPlan {
+    DirectFiles,
+    RestoreAll,
+    RestoreActive,
+    Home,
+}
+
+impl StartPlan {
+    fn for_launch(
+        startup: crate::settings::Startup,
+        has_files: bool,
+        single_instance: bool,
+        private: bool,
+        windows: bool,
+    ) -> Self {
+        if has_files {
+            if private || (windows && single_instance) {
+                Self::DirectFiles
+            } else {
+                Self::RestoreAll
+            }
+        } else {
+            match startup {
+                crate::settings::Startup::Restore => Self::RestoreAll,
+                crate::settings::Startup::LastFile => Self::RestoreActive,
+                crate::settings::Startup::Home => Self::Home,
+            }
+        }
     }
 }
 
@@ -823,6 +866,81 @@ impl Workspace {
 
     pub fn open_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_tab(path, None, true, window, cx);
+    }
+
+    /// A file request handled under single-instance mode is a fresh
+    /// single-file session: close every current tab and show only `paths`.
+    /// Ask before dropping unsaved edits, as closing those tabs would.
+    pub fn open_only(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let dirty: Vec<Entity<Reader>> = self
+            .tabs
+            .iter()
+            .filter(|t| t.read(cx).has_unsaved_edits())
+            .cloned()
+            .collect();
+        if dirty.is_empty() {
+            self.replace_tabs_with(paths, window, cx);
+            return;
+        }
+        let names: Vec<String> = dirty
+            .iter()
+            .map(|r| r.read(cx).title().to_string())
+            .collect();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Save your changes before opening the new file?",
+            Some(&format!(
+                "Not saved yet: {}. They will be lost if you don't save them.",
+                names.join(", ")
+            )),
+            &["Save", "Don't save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = answer.await.ok();
+            if !matches!(choice, Some(0) | Some(1)) {
+                return;
+            }
+            let _ = this.update_in(cx, |ws, window, cx| {
+                if choice == Some(0) {
+                    for r in &dirty {
+                        r.update(cx, |r, cx| r.save_changes(cx));
+                    }
+                }
+                ws.replace_tabs_with(paths, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn replace_tabs_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = std::mem::take(&mut self.tabs);
+        for tab in &old {
+            self.retire_tab(tab, window, cx);
+        }
+        self.pinned_n = 0;
+        self.active = None;
+        self.shown_tab = None;
+        self.left_tab = None;
+        // A single-file session starts a fresh reopen history too.
+        self.closed.clear();
+        for path in paths {
+            self.open_tab(path, window, cx);
+        }
+        if self.tabs.is_empty() {
+            self.show_home(window, cx);
+        } else {
+            self.save_session(cx);
+            cx.notify();
+        }
     }
 
     /// Open `path` in a new tab at `at` (the end when `None`), showing it
@@ -7554,5 +7672,49 @@ mod pin_tests {
         assert_eq!(moved_index(0, 0, 1), 1);
         assert_eq!(moved_index(1, 0, 1), 0);
         assert_eq!(moved_index(2, 0, 1), 2);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::StartPlan;
+    use crate::settings::Startup;
+
+    #[test]
+    fn single_instance_file_launch_is_a_direct_open() {
+        for startup in Startup::ALL {
+            assert_eq!(
+                StartPlan::for_launch(startup, true, true, false, true),
+                StartPlan::DirectFiles
+            );
+        }
+        assert_eq!(
+            StartPlan::for_launch(Startup::Restore, true, false, false, true),
+            StartPlan::RestoreAll
+        );
+        assert_eq!(
+            StartPlan::for_launch(Startup::Home, true, false, false, true),
+            StartPlan::RestoreAll
+        );
+        assert_eq!(
+            StartPlan::for_launch(Startup::Restore, true, false, true, true),
+            StartPlan::DirectFiles
+        );
+        assert_eq!(
+            StartPlan::for_launch(Startup::Restore, true, true, false, false),
+            StartPlan::RestoreAll
+        );
+        assert_eq!(
+            StartPlan::for_launch(Startup::Restore, false, true, false, true),
+            StartPlan::RestoreAll
+        );
+        assert_eq!(
+            StartPlan::for_launch(Startup::LastFile, false, true, false, true),
+            StartPlan::RestoreActive
+        );
+        assert_eq!(
+            StartPlan::for_launch(Startup::Home, false, false, false, true),
+            StartPlan::Home
+        );
     }
 }

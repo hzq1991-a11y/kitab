@@ -495,7 +495,7 @@
   "F11 hides these for distraction-free reading. Point at the top edge for the window buttons and a way back.": "按 F11 可隐藏这些内容，专心阅读。指向顶部边缘可显示窗口按钮和返回方式。",
   "When Kitab starts": "Kitab 启动时",
   "Single instance": "单实例模式",
-  "Open files from Explorer as tabs in the existing window. Turn off to allow multiple windows.": "从资源管理器打开文件时，在已有窗口中添加标签页。关闭后允许多开窗口。",
+  "Single-instance mode. On: files opened from Explorer start a new window showing only the requested files, never restoring old tabs; existing windows stay unchanged. Off: a file launch restores old tabs and appends the file; files opened while Kitab is running are added to the existing window. Starting without a file always follows Start-up.": "单实例模式。开启：从资源管理器打开文件时新建窗口，只显示本次请求的文件，不恢复旧标签页，已有窗口保持不变。关闭：带文件启动时恢复旧标签页并追加文件；应用已在运行时打开文件，会转发到现有窗口并新增或激活标签。不带文件启动始终遵循“启动时”设置。",
   "Opening a file from your folders adds it as a tab: the tabs you had stay.": "从文件夹中打开文件会将其添加为标签页：原有的标签页会保留。",
   "Above the books": "书籍上方",
   "Default app": "默认应用",

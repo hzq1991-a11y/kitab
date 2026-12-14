@@ -125,7 +125,8 @@ impl MdFace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Startup {
-    /// The tabs open when Kitab last closed (files it was started with join them).
+    /// The tabs open when Kitab last closed (files it was started with join
+    /// them, except for a direct file launch in Windows single-instance mode).
     #[default]
     Restore,
     /// Home, with no tabs.

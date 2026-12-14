@@ -67,6 +67,10 @@ impl gpui::Global for Opener {}
 /// second Kitab handed them over, or Finder opened them). An empty list only
 /// brings it forward. With the window closed (macOS), a new one opens on them.
 pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) -> bool {
+    open_paths_with(cx, paths, false)
+}
+
+fn open_paths_with(cx: &mut App, paths: Vec<PathBuf>, replace: bool) -> bool {
     let handle = cx.try_global::<MainWindow>().map(|w| w.0);
     if let Some(handle) = handle
         && handle.update(cx, |_, _, _| ()).is_ok()
@@ -76,8 +80,12 @@ pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) -> bool {
                 if !paths.is_empty() {
                     ws.close_settings(window, cx);
                 }
-                for p in paths {
-                    ws.open_tab(p, window, cx);
+                if replace {
+                    ws.open_only(paths, window, cx);
+                } else {
+                    for p in paths {
+                        ws.open_tab(p, window, cx);
+                    }
                 }
                 window.activate_window();
             })
@@ -109,7 +117,16 @@ pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) -> bool {
 pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) -> bool {
     let kitab_os::instance::Request { tool, paths, print } = req;
     let Some(tool) = tool else {
-        let accepted = open_paths(cx, paths);
+        // On Windows, a forwarded file request normally means single-instance
+        // mode is off: the existing window adds or activates the files. If
+        // the mode was turned on while a request was in flight, replace the
+        // current tabs with a fresh single-file session.
+        let replace = cfg!(windows)
+            && !paths.is_empty()
+            && cx
+                .try_global::<crate::style::Style>()
+                .is_some_and(|s| s.single_instance);
+        let accepted = open_paths_with(cx, paths, replace);
         if print && accepted {
             print_active(cx);
         }

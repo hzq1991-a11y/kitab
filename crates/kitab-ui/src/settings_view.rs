@@ -1978,7 +1978,7 @@ fn home_section(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         .when(cfg!(windows), |d| {
             d.child(well_row(
                 "Single instance",
-                "Open files from Explorer as tabs in the existing window. Turn off to allow multiple windows.",
+                "Single-instance mode. On: files opened from Explorer start a new window showing only the requested files, never restoring old tabs; existing windows stay unchanged. Off: a file launch restores old tabs and appends the file; files opened while Kitab is running are added to the existing window. Starting without a file always follows Start-up.",
                 switch(
                     "single-instance",
                     st.single_instance,
