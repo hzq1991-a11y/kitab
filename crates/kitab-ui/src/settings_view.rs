@@ -1955,7 +1955,7 @@ fn home_section(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         )
         .child(group(
             "When Kitab starts",
-            Some("Opening a file from your folders adds it as a tab: the tabs you had stay."),
+            None,
             div()
                 .id("startup")
                 .flex()
@@ -1975,6 +1975,19 @@ fn home_section(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
                 .into_any_element(),
             st,
         ))
+        .when(cfg!(windows), |d| {
+            d.child(well_row(
+                "Single instance",
+                "Open files from Explorer as tabs in the existing window. Turn off to allow multiple windows.",
+                switch(
+                    "single-instance",
+                    st.single_instance,
+                    st,
+                    change(ws, |s| s.single_instance = !s.single_instance),
+                ),
+                st,
+            ))
+        })
         .child(group("Layout", None, layout_cards, st))
         .child(group(
             "Covers",

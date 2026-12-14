@@ -4,7 +4,7 @@
 //! listens on a per-user channel; a later one (a double-clicked file, say)
 //! hands its file paths over and exits, and the first opens them as tabs.
 //!
-//! Windows: a named pipe, inbound only, local clients only. Linux: a Unix
+//! Windows: a named pipe with a delivery receipt, local clients only. Linux: a Unix
 //! socket in the runtime folder. macOS needs neither: the system sends file
 //! opens to the running app (GPUI's open-URLs callback).
 //!
@@ -234,6 +234,13 @@ pub fn claim(req: &Request) -> Claim {
     imp::claim(req)
 }
 
+/// A PDF reader has its own library and namespace. Even in multi-window mode
+/// the first window reserves the endpoint, so re-enabling works without restart.
+#[cfg(windows)]
+pub fn claim_pdf(req: &Request, dir: &std::path::Path, single: bool) -> Claim {
+    imp::claim_pdf(req, dir, single)
+}
+
 pub struct Listener {
     inner: imp::Inner,
 }
@@ -243,77 +250,121 @@ impl Listener {
     /// `on_paths` gets each one (possibly empty: just come to the front). The
     /// thread blocks in the OS between messages, so it costs nothing idle.
     pub fn run(self, on_paths: impl Fn(Request) + Send + 'static) {
-        let inner = self.inner;
-        let _ = std::thread::Builder::new()
-            .name("kitab-instance".into())
-            .spawn(move || imp::serve(inner, &on_paths));
+        #[cfg(windows)]
+        self.run_checked(move |req| {
+            on_paths(req);
+            true
+        });
+        #[cfg(not(windows))]
+        {
+            let inner = self.inner;
+            let _ = std::thread::Builder::new()
+                .name("kitab-instance".into())
+                .spawn(move || imp::serve(inner, &on_paths));
+        }
+    }
+
+    /// Acknowledge only requests successfully delivered to the window.
+    #[cfg(windows)]
+    pub fn run_checked(self, deliver: impl Fn(Request) -> bool + Send + 'static) {
+        if let Some(pipe) = self.inner {
+            let _ = std::thread::Builder::new()
+                .name("kitab-instance".into())
+                .spawn(move || imp::serve(pipe, &deliver));
+        }
     }
 }
 
 #[cfg(windows)]
 mod imp {
     use super::{Claim, Listener, MAX_MESSAGE, Request, message, parse, user_key};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE,
-        OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, FlushFileBuffers,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        WaitNamedPipeW,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+        PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        PeekNamedPipe, WaitNamedPipeW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows::core::HSTRING;
 
-    pub struct Inner {
-        name: HSTRING,
-        first: isize,
-    }
-
-    // SAFETY: the handle is moved to the listener thread and used only there.
-    unsafe impl Send for Inner {}
+    pub type Inner = Option<OwnedHandle>;
 
     /// One Kitab per user per Windows session: pipe names are seen across
     /// sessions, so without the session the same user signed in at the
     /// screen and over Remote Desktop would hand files to the other screen.
     fn pipe_name() -> HSTRING {
         HSTRING::from(format!(
-            r"\\.\pipe\kitab-{}-s{}-v1",
+            r"\\.\pipe\kitab-{}-s{}-v2",
             user_key(),
             crate::session_id()
         ))
     }
 
     fn send(name: &HSTRING, bytes: &[u8]) -> bool {
-        for _ in 0..3 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             // SAFETY: plain Win32 call with a valid, NUL-terminated name.
             let handle = unsafe {
                 CreateFileW(
                     name,
-                    GENERIC_WRITE.0,
+                    GENERIC_WRITE.0 | GENERIC_READ.0,
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     None,
                 )
             };
             match handle {
                 Ok(h) => {
-                    let mut written = 0u32;
-                    // SAFETY: `h` is an open pipe handle; the buffer outlives the call.
-                    let ok = unsafe { WriteFile(h, Some(bytes), Some(&mut written), None) }.is_ok();
-                    // SAFETY: closing the handle we opened.
-                    let _ = unsafe { CloseHandle(h) };
-                    return ok && written as usize == bytes.len();
+                    // SAFETY: take ownership of the fresh handle until the receipt arrives.
+                    let _owner = unsafe { OwnedHandle::from_raw_handle(h.0) };
+                    let mut pid = 0;
+                    let mut written = 0;
+                    // SAFETY: the handle and buffers live through these synchronous calls.
+                    unsafe {
+                        if GetNamedPipeServerProcessId(h, &mut pid).is_ok() {
+                            let _ = AllowSetForegroundWindow(pid);
+                        }
+                        if WriteFile(h, Some(bytes), Some(&mut written), None).is_err()
+                            || written as usize != bytes.len()
+                        {
+                            return false;
+                        }
+                    }
+                    // The primary may still be starting up. Do not exit until it
+                    // accepts the entire request. Fall back locally on timeout.
+                    while Instant::now() < deadline {
+                        let mut available = 0;
+                        // SAFETY: we are the only reader on this client handle.
+                        unsafe {
+                            if PeekNamedPipe(h, None, 0, None, Some(&mut available), None).is_err()
+                            {
+                                return false;
+                            }
+                            if available > 0 {
+                                let mut ack = [0];
+                                let mut read = 0;
+                                return ReadFile(h, Some(&mut ack), Some(&mut read), None).is_ok()
+                                    && read == 1
+                                    && ack == [1];
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return false;
                 }
-                Err(_) => {
-                    // SAFETY: reads the calling thread's last error.
-                    if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+                Err(error) => {
+                    if error.code() == ERROR_PIPE_BUSY.to_hresult() {
                         // SAFETY: waits on a pipe by name; no pointers kept.
                         let _ = unsafe { WaitNamedPipeW(name, 1000) };
                         continue;
@@ -325,92 +376,81 @@ mod imp {
         false
     }
 
-    fn create(name: &HSTRING, first: bool) -> Option<HANDLE> {
-        let mut open_mode = PIPE_ACCESS_INBOUND;
-        if first {
-            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-        }
+    fn create(name: &HSTRING) -> Inner {
         // SAFETY: plain Win32 call; the default security descriptor lets
         // only this user (and administrators) write to the pipe.
         let h = unsafe {
             CreateNamedPipeW(
                 name,
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                0,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                1,
                 MAX_MESSAGE as u32,
                 0,
                 None,
             )
         };
-        (h != INVALID_HANDLE_VALUE && !h.is_invalid()).then_some(h)
+        // SAFETY: a valid new pipe handle has exactly one owner.
+        (!h.is_invalid()).then(|| unsafe { OwnedHandle::from_raw_handle(h.0) })
     }
 
     pub fn claim(req: &Request) -> Claim {
-        let name = pipe_name();
-        let bytes = message(req);
-        // The running Kitab may bring its window to the front: Windows lets
-        // only the foreground process (this one, just launched) allow that.
-        // SAFETY: plain Win32 call without pointers.
-        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        if send(&name, &bytes) {
-            return Claim::Forwarded;
-        }
-        match create(&name, true) {
-            Some(h) => Claim::Primary(Listener {
-                inner: Inner {
-                    name,
-                    first: h.0 as isize,
-                },
-            }),
-            // Another Kitab started at the same moment: give it the files.
-            None if send(&name, &bytes) => Claim::Forwarded,
-            // No pipe at all (unusual): run on our own.
-            None => Claim::Primary(Listener {
-                inner: Inner { name, first: 0 },
-            }),
-        }
+        claim_named(req, &pipe_name(), true)
     }
 
-    fn read_all(h: HANDLE) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut read = 0u32;
-            // SAFETY: `h` is a connected pipe; `buf` outlives the call.
-            let ok = unsafe { ReadFile(h, Some(&mut buf), Some(&mut read), None) }.is_ok();
-            if !ok || read == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > MAX_MESSAGE {
-                break;
-            }
-        }
-        out
+    pub fn claim_pdf(req: &Request, dir: &std::path::Path, single: bool) -> Claim {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+        let name = HSTRING::from(format!(
+            r"\\.\pipe\kitab-pdf-{}-s{}-d{:08x}-v2",
+            user_key(),
+            crate::session_id(),
+            super::folder_hash(&dir)
+        ));
+        claim_named(req, &name, single)
     }
 
-    pub fn serve(inner: Inner, on_paths: &dyn Fn(Request)) {
-        let mut next = (inner.first != 0).then_some(HANDLE(inner.first as *mut core::ffi::c_void));
+    fn claim_named(req: &Request, name: &HSTRING, single: bool) -> Claim {
+        let inner = create(name);
+        if inner.is_none() && single {
+            let bytes = message(req);
+            // Never send a truncated or unrepresentable path list. Open locally instead.
+            if parse(&bytes).as_ref() == Some(req) && send(name, &bytes) {
+                return Claim::Forwarded;
+            }
+        }
+        Claim::Primary(Listener { inner })
+    }
+
+    pub fn serve(pipe: OwnedHandle, deliver: &dyn Fn(Request) -> bool) {
+        // Reuse one server handle. Closing it between clients would allow a
+        // simultaneous launch to steal the name and become another primary.
+        let h = HANDLE(pipe.as_raw_handle());
+        let mut bytes = vec![0; MAX_MESSAGE];
         loop {
-            let Some(h) = next.take().or_else(|| create(&inner.name, false)) else {
-                return;
-            };
             // SAFETY: waits for a client on our pipe handle (blocking, no CPU).
-            let connected = unsafe { ConnectNamedPipe(h, None) }.is_ok()
-                // SAFETY: reads the calling thread's last error.
-                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            let connected = match unsafe { ConnectNamedPipe(h, None) } {
+                Ok(()) => true,
+                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+            };
             if connected {
-                let bytes = read_all(h);
-                if let Some(req) = parse(&bytes) {
-                    on_paths(req);
+                let mut read = 0;
+                // SAFETY: one complete message per write. ERROR_MORE_DATA rejects oversize input.
+                if unsafe { ReadFile(h, Some(&mut bytes), Some(&mut read), None) }.is_ok()
+                    && let Some(req) = parse(&bytes[..read as usize])
+                    && deliver(req)
+                {
+                    // SAFETY: wait until the client has read the receipt before disconnecting.
+                    unsafe {
+                        let mut written = 0;
+                        let _ = WriteFile(h, Some(&[1]), Some(&mut written), None);
+                        let _ = FlushFileBuffers(h);
+                    }
                 }
             }
-            // SAFETY: done with this client; disconnect and close our handle.
-            unsafe {
-                let _ = DisconnectNamedPipe(h);
-                let _ = CloseHandle(h);
+            // SAFETY: release this connection, keeping ownership of the pipe name.
+            if unsafe { DisconnectNamedPipe(h) }.is_err() && !connected {
+                break;
             }
         }
     }

@@ -858,6 +858,8 @@ pub struct Settings {
     /// What the tab bar's + does.
     pub new_tab: NewTab,
     pub startup: Startup,
+    /// Windows: route later launches to the running reader for this data folder.
+    pub single_instance: bool,
     /// Follow the system's light or dark mode with `light_theme` / `dark_theme`.
     pub system_theme: bool,
     pub light_theme: String,
@@ -992,6 +994,7 @@ impl Default for Settings {
             open_zoom: OpenZoom::FitWidth,
             new_tab: NewTab::Home,
             startup: Startup::Restore,
+            single_instance: true,
             system_theme: false,
             light_theme: "light".into(),
             dark_theme: "dark".into(),
@@ -1098,6 +1101,7 @@ struct File {
     open_zoom: OpenZoom,
     new_tab: NewTab,
     startup: Startup,
+    single_instance: bool,
     system_theme: bool,
     light_theme: String,
     dark_theme: String,
@@ -1270,6 +1274,7 @@ impl From<Settings> for File {
             open_zoom: s.open_zoom,
             new_tab: s.new_tab,
             startup: s.startup,
+            single_instance: s.single_instance,
             system_theme: s.system_theme,
             light_theme: s.light_theme,
             dark_theme: s.dark_theme,
@@ -1385,6 +1390,7 @@ impl Settings {
             open_zoom: f.open_zoom,
             new_tab: f.new_tab,
             startup: f.startup,
+            single_instance: f.single_instance,
             system_theme: f.system_theme,
             light_theme: theme_id(f.light_theme, "light"),
             dark_theme: theme_id(f.dark_theme, "dark"),
@@ -1527,6 +1533,7 @@ mod tests {
             open_zoom: OpenZoom::FitPage,
             new_tab: NewTab::OpenFile,
             startup: Startup::LastFile,
+            single_instance: false,
             system_theme: true,
             light_theme: "paper".into(),
             dark_theme: "nord".into(),

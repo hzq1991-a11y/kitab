@@ -235,6 +235,8 @@
   "Pen, highlighter, lines, arrows and shapes on PDFs, comics and XPS (Ctrl+Shift+D). In a PDF, Ctrl+S saves them into the file.": "在 PDF、漫畫和 XPS 上使用畫筆、螢光筆、直線、箭頭和形狀（Ctrl+Shift+D）。在 PDF 中，按 Ctrl+S 可將它們儲存到檔案中。",
   "F11 hides these for distraction-free reading. Point at the top edge for the window buttons and a way back.": "按 F11 可隱藏這些項目，專心閱讀。指向頂端邊緣可顯示視窗按鈕和返回方式。",
   "When Kitab starts": "Kitab 啟動時",
+  "Single instance": "單一執行個體模式",
+  "Open files from Explorer as tabs in the existing window. Turn off to allow multiple windows.": "從檔案總管開啟檔案時，在現有視窗中新增分頁。關閉後可同時開啟多個視窗。",
   "Opening a file from your folders adds it as a tab: the tabs you had stay.": "從資料夾開啟檔案會將其新增為分頁：原有的分頁會保留。",
   "Covers": "封面",
   "Above the books": "書籍上方",

@@ -9,6 +9,7 @@ mod bookmarks;
 mod dock;
 mod tiles;
 mod tint;
+mod turn;
 pub(crate) use dock::note_toggle as note_dock_toggle;
 pub(crate) use dock::set_menu_open;
 mod editor;
@@ -629,6 +630,7 @@ pub struct Reader {
     rotation: u16,
     list: ListState,
     cache: PageCache,
+    turn: Rc<std::cell::RefCell<turn::TurnFrame>>,
     /// Pages painted from pixels in memory during the last frame: their
     /// textures are on the GPU now, so the copies in memory can go.
     painted: Rc<std::cell::RefCell<Vec<PageKey>>>,
@@ -676,6 +678,7 @@ pub struct Reader {
     /// Dragging the scroll bar: where the pointer holds the thumb (pixels
     /// from its top).
     bar_grab: Option<f32>,
+    scrub: scrollbar::Scrub,
     /// The scroll bar that fades when the pages stop (Settings › Reading).
     bar_fade: scrollbar::BarFade,
     /// The horizontal scroll bar's bounds and grab point.
@@ -963,8 +966,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Workspace::activate takes focus. Restoring a background reader
+        // must leave shortcuts and any focused input on the visible tab.
         let focus = cx.focus_handle();
-        window.focus(&focus);
         let page_focus = cx.focus_handle();
         // Clicking away from the page field cancels the edit.
         let (find_field, find_sub) = find::new_field(window, cx);
@@ -985,6 +989,7 @@ impl Reader {
             rotation: 0,
             list: ListState::new(0, ListAlignment::Top, px(800.0)),
             cache: PageCache::new(CACHE_BUDGET),
+            turn: Rc::default(),
             painted: Rc::default(),
             seen_misses: gpui::kitab_image_misses(),
             pending: Default::default(),
@@ -1010,6 +1015,7 @@ impl Reader {
             dragging: false,
             bar: Rc::new(Cell::new(None)),
             bar_grab: None,
+            scrub: Default::default(),
             bar_fade: Default::default(),
             hbar: Rc::new(Cell::new(None)),
             hbar_grab: None,
@@ -3093,6 +3099,9 @@ impl Reader {
                                 kitab_core::Rendered::Bytes(bitmap)
                             })
                         }),
+                        None if !gpui::kitab_shared_images_available() => engine
+                            .render_when(doc, req, wanted)
+                            .map(|image| image.map(kitab_core::Rendered::Bytes)),
                         None => engine.render_shared_when(doc, req, wanted),
                     });
                     let took = started.elapsed().as_secs_f32() * 1000.0;
@@ -3443,6 +3452,7 @@ impl Reader {
         } else {
             Vec::new()
         };
+        let frame = self.turn.clone();
         let sheet = div()
             .w(px(w))
             .h(px(h))
@@ -3538,6 +3548,13 @@ impl Reader {
                 .w(px(w))
                 .h(px(h))
             }))
+            .when(self.is_pdf() && self.present.is_none(), |d| {
+                d.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    if bounds.intersects(&window.content_mask().bounds) {
+                        frame.borrow_mut().record(bounds, image, radius);
+                    }
+                }).absolute().inset_0().size_full())
+            })
             .children(self.markup_overlay(ix, ppt))
             .children(self.note_pins(ix, ppt, &st, cx))
             .children(self.deleted_outlines(ix, ppt, &st))
@@ -3905,6 +3922,7 @@ impl Reader {
     /// Every render of an older generation is now unwanted: tell the engine and
     /// the tile workers, so drawings nobody will show stop instead of finishing.
     fn supersede_renders(&mut self, cx: &mut Context<Self>) {
+        self.preview_released.extend(self.turn.borrow_mut().reset());
         self.generation += 1;
         let generation = self.generation;
         self.tiles.drop_other_generations(generation);
@@ -3976,6 +3994,7 @@ impl Reader {
         // kept only there are drawn again.
         let misses = gpui::kitab_image_misses();
         if misses != self.seen_misses {
+            self.preview_released.extend(self.turn.borrow_mut().reset());
             self.seen_misses = misses;
             // A page or a tile could not be painted from the GPU: the engine's
             // texture for it is gone, so the ones kept only there are dropped and
@@ -3991,7 +4010,7 @@ impl Reader {
             let _ = window.drop_image(image);
         }
         for image in self.cache.take_evicted() {
-            let _ = window.drop_image(image);
+            self.turn.borrow_mut().retire(image, window);
         }
         for image in self.preview_released.drain(..) {
             let _ = window.drop_image(image);
@@ -4075,6 +4094,13 @@ impl Reader {
         }
         {
             let top = self.list.logical_scroll_top().item_ix;
+            if self.is_pdf() {
+                let moved = top != self.last_top;
+                let remaining = self.turn.borrow_mut().begin(moved, std::time::Instant::now(), window);
+                if let Some(remaining) = remaining {
+                    self.wake_after(remaining, cx);
+                }
+            }
             if top != self.last_top {
                 self.scroll_dir = if top > self.last_top { 1 } else { -1 };
                 self.last_top = top;
@@ -4446,6 +4472,7 @@ impl Reader {
                         r.bar_drag_to(e.position.y, cx);
                     } else {
                         r.bar_grab = None;
+                        r.finish_scrub(cx);
                         cx.notify();
                     }
                 }
@@ -4462,6 +4489,7 @@ impl Reader {
                 MouseButton::Left,
                 cx.listener(|r, _, _, cx| {
                     r.dragging = false;
+                    r.finish_scrub(cx);
                     if r.hand_drag.take().is_some() {
                         cx.notify();
                     }
@@ -4558,6 +4586,10 @@ impl Reader {
                     // bar) before text selection, links or fields see it.
                     .capture_any_mouse_down(cx.listener(|r, e: &MouseDownEvent, _, cx| {
                         let hit = r.classify_hit(e.position);
+                        if r.turn.borrow().holding && !matches!(hit, ReaderHit::Scrollbar | ReaderHit::Control) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         if e.button == MouseButton::Left
                             && r.hand_on()
                             && !matches!(hit, ReaderHit::Scrollbar | ReaderHit::Link | ReaderHit::Control)
@@ -4574,6 +4606,13 @@ impl Reader {
                         }
                     }))
                     .child(body)
+                    .when(self.is_pdf() && status.is_none(), |d| {
+                        let frame = self.turn.clone();
+                        let desk = st.c(|c| c.desk);
+                        d.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                            frame.borrow_mut().paint(bounds, desk, window);
+                        }).absolute().inset_0().size_full())
+                    })
                     .children(if code { None } else { self.scroll_bar(&st, cx) })
                     .children(if code {
                         None
@@ -4997,6 +5036,7 @@ impl Reader {
                                     r.seek_x(e.position.x, cx);
                                 } else {
                                     r.dragging = false;
+                                    r.finish_scrub(cx);
                                 }
                             });
                         });
@@ -5009,7 +5049,10 @@ impl Reader {
                                 if let Some(r) = reader.upgrade()
                                     && r.read(cx).dragging
                                 {
-                                    r.update(cx, |r, _| r.dragging = false);
+                                    r.update(cx, |r, cx| {
+                                        r.dragging = false;
+                                        r.finish_scrub(cx);
+                                    });
                                 }
                             },
                         );

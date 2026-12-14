@@ -49,6 +49,7 @@ mod side_search;
 mod sign_ui;
 mod signatures_ui;
 mod system;
+mod tab_drag;
 pub(crate) mod title_actions;
 mod tools_ui;
 mod trash_file;
@@ -1779,7 +1780,8 @@ impl Workspace {
             // open-document colour instead (Settings › Appearance › Maximum tab
             // width, 80 px).
             let compact = tab_max < COMPACT_TAB_W;
-            let tab_el = crate::kbd::stop(div().id(("tab", ix)), st)
+            let tab_el = crate::kbd::stop(div().id(("tab", tab_id)), st)
+                .map(|el| tab_drag::attach(el, tab.entity_id(), title.clone(), st, cx))
                 .group("tab")
                 .relative()
                 .on_mouse_up(
@@ -3092,7 +3094,8 @@ impl Workspace {
                 .then(|| format!("{}/{}", r.current_page() + 1, r.page_count()));
             list = list.child(
                 div()
-                    .id(("vtab", ix))
+                    .id(("vtab", tab.entity_id().as_u64()))
+                    .map(|el| tab_drag::attach(el, tab.entity_id(), title.clone(), st, cx))
                     .group("vtab")
                     .relative()
                     .flex()
@@ -4825,16 +4828,11 @@ impl Workspace {
         if to < 0 || to as usize >= self.tabs.len() {
             return;
         }
-        let to = to as usize;
-        // Pinned tabs move among themselves, the others among theirs.
-        if (ix < self.pinned_n) != (to < self.pinned_n) {
-            return;
-        }
-        self.tabs.swap(ix, to);
-        self.active = Some(to);
-        self.reveal_tab = true;
-        self.save_session(cx);
-        cx.notify();
+        self.reorder_tab(
+            self.tabs[ix].entity_id(),
+            self.tabs[to as usize].entity_id(),
+            cx,
+        );
     }
 
     pub(crate) fn toggle_minimal(&mut self, cx: &mut Context<Self>) {

@@ -21,6 +21,7 @@ impl Reader {
     pub fn park(&mut self, keep_sharp: bool, cx: &mut Context<Self>) {
         // Reading aloud in a tab you can't see: paused until you're back.
         self.pause_read_aloud(cx);
+        self.preview_released.extend(self.turn.borrow_mut().reset());
         let was_parked = std::mem::replace(&mut self.parked, true);
         if !crate::render_schedule::legacy() {
             self.pending.clear();
@@ -65,6 +66,7 @@ impl Reader {
 
     /// Every rendered page, for a tab that is closing.
     pub fn release_all(&mut self) -> Vec<Arc<RenderImage>> {
+        self.preview_released.extend(self.turn.borrow_mut().reset());
         self.pending.clear();
         self.cache.clear();
         self.tiles.clear();

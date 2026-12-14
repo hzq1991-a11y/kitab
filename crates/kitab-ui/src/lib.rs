@@ -66,21 +66,30 @@ impl gpui::Global for Opener {}
 /// Open `paths` as tabs in the main window and bring it to the front (a
 /// second Kitab handed them over, or Finder opened them). An empty list only
 /// brings it forward. With the window closed (macOS), a new one opens on them.
-pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) {
+pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) -> bool {
     let handle = cx.try_global::<MainWindow>().map(|w| w.0);
     if let Some(handle) = handle
         && handle.update(cx, |_, _, _| ()).is_ok()
     {
-        let _ = handle.update(cx, |ws, window, cx| {
-            for p in paths {
-                ws.open_tab(p, window, cx);
-            }
-            window.activate_window();
-        });
-        return;
+        return handle
+            .update(cx, |ws, window, cx| {
+                if !paths.is_empty() {
+                    ws.close_settings(window, cx);
+                }
+                for p in paths {
+                    ws.open_tab(p, window, cx);
+                }
+                window.activate_window();
+            })
+            .is_ok();
+    }
+    if cfg!(windows) {
+        // The main window closed while a launch was being forwarded. Let
+        // the launcher open its own window instead of acknowledging a quit.
+        return false;
     }
     let Some(opener) = cx.try_global::<Opener>() else {
-        return;
+        return false;
     };
     let (engine, library) = (opener.engine.clone(), opener.library.clone());
     // Where the window was when it closed (saved then) and the rest as now.
@@ -90,19 +99,21 @@ pub fn open_paths(cx: &mut App, paths: Vec<PathBuf>) {
         .unwrap_or_default();
     if !open_window(cx, engine, library, &settings, paths) {
         log::warn!("could not open the window again");
+        return false;
     }
+    true
 }
 
 /// A launch's request: open its files, or (the file manager's right-click
 /// menu) open a tool on them in the main window, which comes to the front.
-pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) {
+pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) -> bool {
     let kitab_os::instance::Request { tool, paths, print } = req;
     let Some(tool) = tool else {
-        open_paths(cx, paths);
-        if print {
+        let accepted = open_paths(cx, paths);
+        if print && accepted {
             print_active(cx);
         }
-        return;
+        return accepted;
     };
     // The window first (macOS keeps running without one), then the tool.
     if cx
@@ -113,11 +124,14 @@ pub fn handle_request(cx: &mut App, req: kitab_os::instance::Request) {
         open_paths(cx, Vec::new());
     }
     if let Some(handle) = cx.try_global::<MainWindow>().map(|w| w.0) {
-        let _ = handle.update(cx, |ws, window, cx| {
-            window.activate_window();
-            ws.run_tool(tool, paths, window, cx);
-        });
+        return handle
+            .update(cx, |ws, window, cx| {
+                window.activate_window();
+                ws.run_tool(tool, paths, window, cx);
+            })
+            .is_ok();
     }
+    false
 }
 
 /// Explorer's Print: the window is up on the file; open its sheet as soon as

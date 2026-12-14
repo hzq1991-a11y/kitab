@@ -494,6 +494,8 @@
   "Select text, then right-click it to look it up on these sites, in your browser, or Wikipedia and Wiktionary in a card inside Kitab when that is on. Nothing is sent until you choose one.": "选中文字后右键，可在这些网站或浏览器中查询；启用 Kitab 内置卡片后，也可在卡片中使用维基百科和维基词典。选择查询服务前不会发送任何内容。",
   "F11 hides these for distraction-free reading. Point at the top edge for the window buttons and a way back.": "按 F11 可隐藏这些内容，专心阅读。指向顶部边缘可显示窗口按钮和返回方式。",
   "When Kitab starts": "Kitab 启动时",
+  "Single instance": "单实例模式",
+  "Open files from Explorer as tabs in the existing window. Turn off to allow multiple windows.": "从资源管理器打开文件时，在已有窗口中添加标签页。关闭后允许多开窗口。",
   "Opening a file from your folders adds it as a tab: the tabs you had stay.": "从文件夹中打开文件会将其添加为标签页：原有的标签页会保留。",
   "Above the books": "书籍上方",
   "Default app": "默认应用",

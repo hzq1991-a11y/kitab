@@ -19,6 +19,29 @@ use std::time::{Duration, Instant};
 /// The thumb is never shorter than this, in pixels.
 const MIN_THUMB: f32 = 28.0;
 
+/// Give a cold page a chance to finish while the thumb crosses several pages
+/// per frame. Pointer feedback is immediate and mouse-up always flushes.
+#[derive(Default)]
+pub(super) struct Scrub {
+    last: Option<Instant>,
+    pending: Option<f32>,
+}
+
+impl Scrub {
+    fn defer(&mut self, fraction: f32, now: Instant, holding: bool) -> Option<Duration> {
+        if holding
+            && let Some(last) = self.last
+            && let Some(wait) = (last + Duration::from_millis(115)).checked_duration_since(now)
+        {
+            self.pending = Some(fraction);
+            return Some(wait);
+        }
+        self.pending = None;
+        self.last = Some(now);
+        None
+    }
+}
+
 /// The horizontal thumb's width and its left edge in a track `width` wide, for
 /// a page overhanging the window by `over` on each side, drawn at `pan_x`
 /// (-`over` shows the left edge, `over` the right).
@@ -36,6 +59,25 @@ fn hbar_thumb_at(width: f32, viewport: f32, over: f32, pan_x: f32) -> (f32, f32)
 #[cfg(test)]
 mod tests {
     use super::hbar_thumb_at;
+
+    #[test]
+    fn cold_scrub_coalesces_to_latest_and_never_starves() {
+        let mut s = super::Scrub::default();
+        let t = super::Instant::now();
+        assert!(s.defer(0.1, t, false).is_none());
+        assert!(s.defer(0.4, t, true).is_some());
+        assert!(s.defer(0.6, t, true).is_some());
+        assert_eq!(s.pending, Some(0.6));
+        assert!(
+            s.defer(0.8, t + super::Duration::from_millis(116), true)
+                .is_none()
+        );
+        assert_eq!(s.pending, None);
+        assert!(
+            s.defer(0.9, t + super::Duration::from_millis(117), false)
+                .is_none()
+        );
+    }
 
     #[test]
     fn the_horizontal_thumb_shrinks_with_the_overhang_and_stops_at_its_ends() {
@@ -127,7 +169,10 @@ impl Reader {
         if max <= 0.0 {
             return (0.0, shown);
         }
-        ((pos / max).clamp(0.0, 1.0), shown)
+        (
+            self.scrub.pending.unwrap_or((pos / max).clamp(0.0, 1.0)),
+            shown,
+        )
     }
 
     /// Scroll to `f` of the way through (0 = top, 1 = end).
@@ -144,6 +189,38 @@ impl Reader {
             cx.notify();
             return;
         }
+        if self.is_pdf() && (self.dragging || self.bar_grab.is_some()) {
+            let scheduled = self.scrub.pending.is_some();
+            if let Some(wait) = self
+                .scrub
+                .defer(f, Instant::now(), self.turn.borrow().holding)
+            {
+                if !scheduled {
+                    cx.spawn(async move |reader, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = reader.update(cx, |r, cx| {
+                            if let Some(f) = r.scrub.pending.take() {
+                                r.scrub.last = Some(Instant::now());
+                                r.apply_fraction(f, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.apply_fraction(f, cx);
+    }
+
+    pub(super) fn finish_scrub(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = std::mem::take(&mut self.scrub).pending {
+            self.apply_fraction(f, cx);
+        }
+    }
+
+    fn apply_fraction(&mut self, f: f32, cx: &mut Context<Self>) {
         let n = self.page_count();
         if n == 0 {
             return;

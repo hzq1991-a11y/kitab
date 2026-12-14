@@ -164,6 +164,12 @@ const INDEX: &[(Section, &str, &str)] = &[
         "When Kitab starts",
         "startup start up launch open restore session tabs last file reopen",
     ),
+    #[cfg(windows)]
+    (
+        Section::Home,
+        "Single instance",
+        "launch open explorer reuse window tabs multiple windows 单实例 多开 窗口 标签 单窗口",
+    ),
     (
         Section::Appearance,
         "Match the system's light or dark mode",

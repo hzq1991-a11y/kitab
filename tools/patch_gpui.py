@@ -549,6 +549,7 @@ struct DirectXAtlasTexture {
             ) {
                 Ok(Some(tile)) => tile,
                 Ok(None) | Err(_) => {
+                    crate::kitab_note_import_failure();
                     crate::kitab_note_image_miss();
                     return Ok(());
                 }
@@ -1154,12 +1155,42 @@ def atlas_usage_patch() -> None:
     process's video memory (D28). Nothing reads the counters unless
     `KITAB_PDF_MEM_TRACE` is set: `kitab-ui` writes them to its own trace, which
     is how the "memory does not come back" reports were pinned down."""
+    edit("src/platform/windows/directx_devices.rs", [(
+        "                    return Ok((adapter, device, context, feature_level));",
+        """                    crate::kitab_set_adapter(luid.0, luid.1);
+                    return Ok((adapter, device, context, feature_level));""",
+    )])
     edit("src/assets.rs", [
         ("""pub(crate) fn kitab_note_image_miss() {
     KITAB_IMAGE_MISSES.fetch_add(1, SeqCst);
 }""",
          """pub(crate) fn kitab_note_image_miss() {
     KITAB_IMAGE_MISSES.fetch_add(1, SeqCst);
+}
+
+// All windows share the platform's D3D11 device. Publish the adapter that
+// actually opened, including after hardware fallback or device recovery.
+static KITAB_LUID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KITAB_IMPORT_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "windows")]
+pub(crate) fn kitab_set_adapter(low: u32, high: i32) {
+    KITAB_LUID.store((high as u64) << 32 | u64::from(low), SeqCst);
+    KITAB_IMPORT_FAILURES.store(0, SeqCst);
+}
+
+/// DXGI LUID of the window device. Shared page textures must use the same GPU.
+pub fn kitab_adapter_luid() -> u64 {
+    KITAB_LUID.load(SeqCst)
+}
+
+/// Repeated failed imports must not keep requesting the same unusable handle.
+pub fn kitab_shared_images_available() -> bool {
+    KITAB_IMPORT_FAILURES.load(SeqCst) < 3
+}
+
+pub(crate) fn kitab_note_import_failure() {
+    KITAB_IMPORT_FAILURES.fetch_add(1, SeqCst);
 }
 
 /// Kitab patch: the shared textures the window's atlases hold open, and the
@@ -1182,6 +1213,7 @@ pub fn kitab_atlas_usage() -> (usize, u64) {
 }
 
 pub(crate) fn kitab_note_external_opened(bytes: u64) {
+    KITAB_IMPORT_FAILURES.store(0, SeqCst);
     KITAB_EXTERNAL_COUNT.fetch_add(1, SeqCst);
     KITAB_EXTERNAL_BYTES.fetch_add(bytes as usize, SeqCst);
 }

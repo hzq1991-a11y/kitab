@@ -665,6 +665,9 @@ impl Reader {
                                 kitab_core::Rendered::Bytes(bitmap)
                             })
                         }),
+                        None if !gpui::kitab_shared_images_available() => engine
+                            .render_when(doc, req, wanted)
+                            .map(|image| image.map(kitab_core::Rendered::Bytes)),
                         None => engine.render_shared_when(doc, req, wanted),
                     });
                     (rendered, timing)
