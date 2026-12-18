@@ -831,7 +831,9 @@ impl Workspace {
         }
         let tabs = self.session_tabs(cx);
         let library = self.library.clone();
-        cx.background_spawn(async move { library.save_session(tabs) })
+        // Snapshot order on the UI thread; see Library::save_session_ordered.
+        let order = crate::library::next_save_order();
+        cx.background_spawn(async move { library.save_session_ordered(tabs, order) })
             .detach();
     }
 

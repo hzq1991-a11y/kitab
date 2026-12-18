@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/writer_close.c");
+    println!("cargo:rerun-if-changed=src/device_close.c");
     println!("cargo:rerun-if-env-changed=KITAB_MUPDF_INCLUDE");
     let include = env::var_os("KITAB_MUPDF_INCLUDE")
         .map(PathBuf::from)
@@ -20,6 +21,7 @@ fn main() {
         .expect("MuPDF 0.8 headers unavailable; set KITAB_MUPDF_INCLUDE to mupdf/include");
     cc::Build::new()
         .file("src/writer_close.c")
+        .file("src/device_close.c")
         .include(include)
         .compile("kitab_writer_close");
 }

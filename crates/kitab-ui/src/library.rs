@@ -6,6 +6,18 @@
 
 use kitab_core::{DocInfo, Format, ReadingState};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A ticket for asynchronous library writes, taken when the snapshot is made
+/// (on the UI thread) and passed to the background task as `order`.
+///
+/// Two detached saves can finish in either order; a store that receives them
+/// keeps the highest ticket per document or session, so a late, older write
+/// cannot roll reading progress or the tab list back.
+pub fn next_save_order() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// One entry on Home.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,9 +198,25 @@ pub trait Library: Send + Sync + 'static {
     fn opened(&self, path: &Path, info: &DocInfo) -> Option<ReadingState>;
     /// Save the reading state. The caller debounces (≤ 1 write per 2 s, plus on close).
     fn save_state(&self, path: &Path, state: ReadingState);
+    /// Save `state`, which was captured under ticket `order` from
+    /// [`next_save_order`]. The call may run in a detached task; a store must
+    /// ignore it when a state with a higher ticket was already accepted for
+    /// `path`. The default is for synchronous stores, where call order is
+    /// already snapshot order.
+    fn save_state_ordered(&self, path: &Path, state: ReadingState, order: u64) {
+        let _ = order;
+        self.save_state(path, state);
+    }
     fn recent(&self, limit: usize) -> Vec<RecentItem>;
     /// Replace the current session's tabs.
     fn save_session(&self, tabs: Vec<SessionTab>);
+    /// Replace the session from the snapshot taken under ticket `order`.
+    /// Like [`Library::save_state_ordered`], an older ticket arriving after a
+    /// newer one must not put the old tab list back.
+    fn save_session_ordered(&self, tabs: Vec<SessionTab>, order: u64) {
+        let _ = order;
+        self.save_session(tabs);
+    }
     /// Mark the session closed cleanly (on quit).
     fn end_session(&self);
     /// How many documents the library holds (Home's "All").
@@ -439,12 +467,22 @@ impl Library for Private {
             self.0.save_state(path, state);
         }
     }
+    fn save_state_ordered(&self, path: &Path, state: ReadingState, order: u64) {
+        if !private() {
+            self.0.save_state_ordered(path, state, order);
+        }
+    }
     fn recent(&self, limit: usize) -> Vec<RecentItem> {
         self.0.recent(limit)
     }
     fn save_session(&self, tabs: Vec<SessionTab>) {
         if !private() {
             self.0.save_session(tabs);
+        }
+    }
+    fn save_session_ordered(&self, tabs: Vec<SessionTab>, order: u64) {
+        if !private() {
+            self.0.save_session_ordered(tabs, order);
         }
     }
     fn end_session(&self) {

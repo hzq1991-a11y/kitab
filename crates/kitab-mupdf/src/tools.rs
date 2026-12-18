@@ -299,8 +299,12 @@ pub fn picture_thumbnail(path: &Path, size: u32) -> Result<mupdf::Pixmap, String
             8 => mupdf::Matrix::new(0.0, -th, tw, 0.0, 0.0, th),
             _ => mupdf::Matrix::new(tw, 0.0, 0.0, th, 0.0, 0.0),
         };
-        dev.fill_image(&image, &ctm, 1.0, mupdf::ColorParams::default())
-            .map_err(err)?;
+        let filled = dev.fill_image(&image, &ctm, 1.0, mupdf::ColorParams::default());
+        // Same close-in-fz_try rule as in doc.rs: an error from fz_close_device
+        // raised by Device::drop would be uncaught inside MuPDF.
+        let closed = crate::ffi::close_device(&dev);
+        filled.map_err(err)?;
+        closed?;
     }
     Ok(pix)
 }

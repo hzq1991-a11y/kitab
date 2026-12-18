@@ -1680,7 +1680,10 @@ impl Reader {
     pub fn save_now(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.reading_state() {
             let (library, path) = (self.library.clone(), self.path.clone());
-            cx.background_spawn(async move { library.save_state(&path, state) })
+            // The ticket is taken here, in snapshot order on the UI thread: the
+            // detached task may finish before or after an earlier/later one.
+            let order = crate::library::next_save_order();
+            cx.background_spawn(async move { library.save_state_ordered(&path, state, order) })
                 .detach();
         }
     }

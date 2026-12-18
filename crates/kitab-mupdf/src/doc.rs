@@ -773,8 +773,16 @@ fn render_pixels(
     }
     {
         let device = Device::from_pixmap(&pixmap).map_err(|e| e.to_string())?;
-        draw(&device, &ctm, area)?;
-        // Dropping the device closes it and flushes pending drawing.
+        let drawn = draw(&device, &ctm, area);
+        // Close explicitly inside a MuPDF fz_try. A cancelled page leaves items
+        // on the draw device's stack, and fz_close_device then throws "items
+        // left on stack in draw device". The mupdf crate's Device::drop calls
+        // fz_close_device with no handler, so that error would make MuPDF exit
+        // the whole process. The explicit close clears the device's close hook
+        // first, making the drop's call a no-op.
+        let closed = crate::ffi::close_device(&device);
+        drawn?;
+        closed?;
     }
     to_bgra(&pixmap)
 }

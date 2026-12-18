@@ -82,6 +82,62 @@ pub(crate) fn abort_writer(ctx: *mut fz_context, writer: usize) {
     unsafe { mupdf_sys::fz_drop_document_writer(ctx, writer as *mut _) };
 }
 
+/// The raw `fz_device` behind a `mupdf::Device`. `Device`'s derived Debug
+/// prints `Device { dev: 0x…, list: 0x… }`; a change in that shape parses to
+/// `None` and `debug_format_is_understood` in the tests fails loudly.
+fn device_addr(device: &mupdf::Device) -> Option<usize> {
+    let debug = format!("{device:?}");
+    let rest = debug.strip_prefix("Device { dev: 0x")?;
+    let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if hex.is_empty() {
+        return None;
+    }
+    let value = usize::from_str_radix(&hex, 16).ok()?;
+    (value != 0).then_some(value)
+}
+
+unsafe extern "C" {
+    fn kitab_close_device(
+        ctx: *mut fz_context,
+        dev: *mut mupdf_sys::fz_device,
+        error: *mut std::ffi::c_char,
+        capacity: usize,
+    ) -> i32;
+}
+
+/// Close a device under a C `fz_try`, turning a close error into a value.
+///
+/// The `mupdf` crate's `Device::drop` calls `fz_close_device` with no handler.
+/// That throws when a render was interrupted with items left on a draw
+/// device's stack, and an uncaught MuPDF error exits the whole process
+/// (`error.c`: `exit(EXIT_FAILURE)`), which is the rapid zoom/annotation
+/// crash. Call this before dropping such a device; `fz_close_device`'s always
+/// block clears the close hook, so the later drop's call is a harmless no-op.
+pub(crate) fn close_device(device: &mupdf::Device) -> Result<(), String> {
+    let ctx = context_ptr().ok_or("MuPDF context unavailable")?;
+    let dev = device_addr(device).ok_or("MuPDF device pointer unavailable")?;
+    let mut error = [0u8; 1024];
+    // SAFETY: ctx is this thread's live context and the device is alive and
+    // borrowed for the whole call. The C side catches every MuPDF error.
+    let ok = unsafe {
+        kitab_close_device(
+            ctx,
+            dev as *mut mupdf_sys::fz_device,
+            error.as_mut_ptr().cast(),
+            error.len(),
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let len = error.iter().position(|&b| b == 0).unwrap_or(error.len());
+        Err(format!(
+            "could not close the drawing device: {}",
+            String::from_utf8_lossy(&error[..len])
+        ))
+    }
+}
+
 /// A cookie's `fz_cookie` address, to abort its render from another thread
 /// (`abort.rs`).
 pub(crate) fn cookie_addr(cookie: &mupdf::Cookie) -> Option<usize> {
@@ -230,6 +286,30 @@ mod tests {
         assert!(saved.exists());
     }
 
+    /// A page run cut short by a cancellation cookie leaves items on the draw
+    /// device. Closing that device raises a MuPDF error; it must come back as
+    /// a value and the following Device::drop must not exit the process (the
+    /// rapid-zoom crash). Before `close_device`, the drop's unguarded
+    /// fz_close_device made MuPDF call exit(EXIT_FAILURE).
+    #[test]
+    fn closing_a_draw_device_with_items_on_its_stack_is_an_error_not_an_exit() {
+        let pixmap = mupdf::Pixmap::new_with_w_h(&mupdf::Colorspace::device_rgb(), 8, 8, false)
+            .expect("a pixmap");
+        let device = mupdf::Device::from_pixmap(&pixmap).expect("a draw device");
+        let mut path = mupdf::Path::new().expect("a path");
+        path.rect(0.0, 0.0, 4.0, 4.0).expect("a rectangle");
+        device
+            .clip_path(&path, false, &mupdf::Matrix::IDENTITY)
+            .expect("a clip with no matching pop");
+        let error = close_device(&device).expect_err("unbalanced stack must fail the close");
+        assert!(
+            error.contains("items left on stack in draw device"),
+            "unexpected close error: {error}"
+        );
+        // The explicit close disabled the device's close hook: this drop is safe.
+        drop(device);
+    }
+
     #[test]
     fn parses_only_the_exact_shape() {
         assert_eq!(
@@ -251,6 +331,10 @@ mod tests {
         assert!(context_ptr().is_some(), "{:?}", Context::get());
         let cookie = mupdf::Cookie::new().expect("a cookie");
         assert!(cookie_addr(&cookie).is_some(), "{cookie:?}");
+        let pixmap = mupdf::Pixmap::new_with_w_h(&mupdf::Colorspace::device_rgb(), 1, 1, false)
+            .expect("a pixmap");
+        let device = mupdf::Device::from_pixmap(&pixmap).expect("a draw device");
+        assert!(device_addr(&device).is_some(), "{device:?}");
         let obj = mupdf::pdf::PdfObject::new_int(1).expect("an object");
         assert!(
             parse_inner(&format!("{obj:?}"), "PdfObject").is_some(),
