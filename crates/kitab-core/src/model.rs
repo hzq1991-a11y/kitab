@@ -371,6 +371,8 @@ pub struct TextChar {
     pub rect: RectPt,
     /// The line it is on, counted from 0 in reading order.
     pub line: u32,
+    /// The character advances vertically within its line/column.
+    pub vertical: bool,
 }
 
 /// A reading position that survives re-layout (PLAN.md §3.3). Fixed-layout only in Phase 1.

@@ -106,14 +106,60 @@ const GAP: f32 = crate::layout::PAGE_GAP;
 /// Between the two pages of a spread (Two pages, Book view): none, so they
 /// meet at the spine like an open book (GitHub #26).
 const SPREAD_GAP: f32 = 0.0;
-const ZOOM_STEPS: &[f32] = &[
-    0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.4,
-];
+/// Zoom is a continuous scale. These are only its safety limits, not presets:
+/// wheel and pinches multiply the current scale, and buttons glide by a fixed
+/// ratio instead of snapping to a table of percentages.
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 6.4;
+const ZOOM_BUTTON_FACTOR: f32 = 1.25;
+/// A wheel notch (or pinch delta) of 200 logical pixels is one e-fold.
+fn zoom_factor_for_scroll_pixels(dy: f32) -> f32 {
+    (dy / 200.0).exp()
+}
+
+fn zoom_scaled(current: f32, factor: f32) -> f32 {
+    (current * factor).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Exponential interpolation is zoom-invariant: a factor from 100 % to 125 %
+/// takes the same time as 200 % to 250 %, and every frame stays inside the
+/// requested range. The default step is one 60 Hz frame.
+const ZOOM_GLIDE_TAU: f32 = 0.022;
+fn zoom_glide_next(current: f32, target: f32, dt: f32) -> (f32, bool) {
+    if current <= 0.0 || target <= 0.0 || !current.is_finite() || !target.is_finite() {
+        return (target.clamp(ZOOM_MIN, ZOOM_MAX), true);
+    }
+    let ratio = target / current;
+    if (ratio - 1.0).abs() < 0.0015 {
+        return (target, true);
+    }
+    let blend = 1.0 - (-dt.max(0.0) / ZOOM_GLIDE_TAU).exp();
+    let next = current * ratio.powf(blend);
+    if (next / target - 1.0).abs() < 0.0015 {
+        (target, true)
+    } else {
+        (next.clamp(ZOOM_MIN, ZOOM_MAX), false)
+    }
+}
 /// Rendered pages kept per tab (bytes), at least.
 // The floor of the rendered-page cache. It grows to hold visible rows, the
 // next row and the previous row, so this only decides how many images further
 // away are kept: 32 MB is a few pages at a typical size.
-const CACHE_BUDGET: usize = 32 * 1024 * 1024;
+const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Experiment knob for the whole-page retention budget. Keeping the previous
+/// target level avoids rematerializing dense vector pages on a return zoom;
+/// 64 MiB was accepted only after the real-window resource check.
+fn cache_budget() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("KITAB_PDF_PAGE_CACHE_MB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|mb| mb.clamp(8, 512) * 1024 * 1024)
+            .unwrap_or(CACHE_BUDGET)
+    })
+}
 /// A page with nothing to show yet first gets a quick render at this share of
 /// its sharp scale, so fast scrolling shows the page (soft) instead of paper.
 const PREVIEW_SCALE: f32 = 0.25;
@@ -196,7 +242,9 @@ mod cache_window_tests {
             rotation: 0,
         };
         let old_need: usize = sizes.iter().map(|(w, h)| (w * h * 4.0) as usize).sum();
-        let mut old_cache = PageCache::new(old_need.max(super::CACHE_BUDGET));
+        // Pin the historical 32 MiB floor here: this fixture reproduces the
+        // old eviction independently of the current retention budget.
+        let mut old_cache = PageCache::new(old_need.max(32 * 1024 * 1024));
         for (p, (w, h)) in sizes.into_iter().enumerate() {
             let image = Arc::new(RenderImage::new([Frame::new(RgbaImage::new(1, 1))]));
             let bytes = (w.round() as usize) * (h.round() as usize) * 4;
@@ -429,6 +477,63 @@ mod zoom_idempotent_tests {
     }
 }
 
+#[cfg(test)]
+mod continuous_zoom_tests {
+    use super::{
+        ZOOM_BUTTON_FACTOR, ZOOM_MAX, ZOOM_MIN, zoom_factor_for_scroll_pixels, zoom_glide_next,
+        zoom_scaled,
+    };
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1.0e-5 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    #[test]
+    fn wheel_and_button_factors_are_arbitrary_multipliers() {
+        let notch = zoom_factor_for_scroll_pixels(20.0);
+        assert!(notch > 1.10 && notch < 1.11, "one 20-pixel notch: {notch}");
+        assert!(close(zoom_factor_for_scroll_pixels(40.0), notch * notch));
+        assert!(close(zoom_factor_for_scroll_pixels(-20.0), 1.0 / notch));
+        let a = zoom_scaled(1.0, notch);
+        let b = zoom_scaled(a, ZOOM_BUTTON_FACTOR);
+        assert!(a > 1.0 && a < 1.12 && b > 1.2 && b < 1.5);
+        assert_ne!(zoom_scaled(a, notch), a);
+        assert_eq!(zoom_scaled(1.0, 1000.0), ZOOM_MAX);
+        assert_eq!(zoom_scaled(1.0, 0.0001), ZOOM_MIN);
+    }
+
+    #[test]
+    fn glide_is_monotonic_and_lands_on_the_target_at_any_frame_rate() {
+        for target in [1.25_f32, 1.105, 0.8, 0.1] {
+            let mut current = 1.0_f32;
+            let mut frames = 0;
+            while frames < 60 {
+                let (next, done) = zoom_glide_next(current, target, 1.0 / 60.0);
+                if target > current {
+                    assert!(next >= current && next <= target);
+                } else {
+                    assert!(next <= current && next >= target);
+                }
+                current = next;
+                frames += 1;
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(current, target, "{target}");
+            assert!(frames <= 10, "a short transition: {frames} frames");
+        }
+        let (mut slow, mut fast) = (1.0_f32, 1.0_f32);
+        for _ in 0..6 {
+            slow = zoom_glide_next(slow, 1.3, 1.0 / 60.0).0;
+        }
+        for _ in 0..12 {
+            fast = zoom_glide_next(fast, 1.3, 1.0 / 120.0).0;
+        }
+        assert!(close(slow, fast), "{slow} vs {fast}");
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Opening,
@@ -617,6 +722,58 @@ impl RenderRetries {
     }
 }
 
+/// Tracks whether this tab's open belongs in Recent. A new tab marks on its
+/// first successful load. A restored tab waits until the user turns to it;
+/// activation while it is still loading is recorded once the load completes.
+#[derive(Clone, Copy, Default)]
+struct OpenMark {
+    /// Recent was already told, or the user has asked for this tab to be marked.
+    counted: bool,
+    /// A successful load should put the document at the top of Recent.
+    on_open: bool,
+}
+
+impl OpenMark {
+    fn new(fresh: bool) -> Self {
+        Self {
+            counted: false,
+            on_open: fresh,
+        }
+    }
+
+    /// Whether the load starting now should record a fresh open.
+    fn opening(&self) -> bool {
+        self.on_open
+    }
+
+    /// The user turned to the tab. Returns true when Recent can be marked
+    /// immediately; while the document is still loading, mark after it opens.
+    fn activate(&mut self, is_open: bool) -> bool {
+        if self.counted {
+            return false;
+        }
+        self.counted = true;
+        if is_open {
+            true
+        } else {
+            self.on_open = true;
+            false
+        }
+    }
+
+    /// A load finished. `marked` says whether its library call already put the
+    /// file in Recent. Returns whether a later activation still needs marking
+    /// now that the library knows the document.
+    fn opened(&mut self, marked: bool) -> bool {
+        if marked {
+            self.counted = true;
+        }
+        let late_mark = self.on_open && !marked;
+        self.on_open = false;
+        late_mark
+    }
+}
+
 pub struct Reader {
     /// Host embedding policy; retained through artifact reopen/reload.
     read_only: bool,
@@ -646,6 +803,9 @@ pub struct Reader {
     save_scheduled: bool,
     /// The tab has closed: its document is handed back and never reopened.
     pub(crate) closing: bool,
+    /// Whether this tab's open belongs in Recent. Restored tabs wait until
+    /// the user turns to them; disk reloads never count as a new open.
+    recent_mark: OpenMark,
     /// The page colour the cached pages were drawn in.
     drawn_tint: Option<tint::Tint>,
     /// Deep zoom's sharp tiles over pages too large to draw whole.
@@ -724,9 +884,20 @@ pub struct Reader {
     /// The glide's next step is booked (`glide_next_frame`).
     glide_tick: bool,
     /// A pinch is under way until then: pages stretch to the new size and
-    /// are drawn sharp once it settles, not at every step of the pinch.
-    pinch_until: Option<std::time::Instant>,
-    pinch_serial: u64,
+    /// are drawn sharp once it settles, not at every step of the pinch. The
+    /// same hold keeps a smooth wheel/button glide from redrawing mid-flight.
+    zoom_gesture_until: Option<std::time::Instant>,
+    zoom_gesture_serial: u64,
+    /// Visible sharp demand is released as soon as the glide reaches its
+    /// target; speculative neighbour pages wait a short handoff so they do
+    /// not compete with the first visible tiles (the D107 settle ordering).
+    zoom_prefetch_until: Option<std::time::Instant>,
+    /// A wheel notch or a button zoom eases towards a multiplicative target;
+    /// further input during the glide lengthens the same target.
+    zoom_glide: Option<ZoomGlide>,
+    zoom_glide_serial: u64,
+    /// Settings › Reading › Infinite zoom, last seen in a frame.
+    infinite_zoom: bool,
     /// When the scale last changed (pinch, Ctrl+wheel, a zoom step).
     zoomed_at: Option<std::time::Instant>,
     /// Each page's last sharp render cost, milliseconds per megapixel: a page
@@ -840,6 +1011,16 @@ struct Glide {
     left: f32,
     /// When the last step was taken; `None` until the first.
     at: Option<std::time::Instant>,
+}
+
+/// A short, pointer-anchored zoom transition. The anchor is sampled once so
+/// every frame keeps the same page point under the pointer while the list is
+/// repeatedly re-measured; a new notch only moves the shared target.
+struct ZoomGlide {
+    /// Absolute multiplier (1.0 = 100 %).
+    target: f32,
+    anchor: ZoomAnchor,
+    last: Option<std::time::Instant>,
 }
 
 /// The screen's frame period, learned from the glide's own frames (GPUI
@@ -963,6 +1144,7 @@ impl Reader {
         path: PathBuf,
         engine: Arc<dyn DocEngine>,
         library: Arc<dyn Library>,
+        counts: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -988,7 +1170,7 @@ impl Reader {
             zoom: ZoomMode::FitWidth,
             rotation: 0,
             list: ListState::new(0, ListAlignment::Top, px(800.0)),
-            cache: PageCache::new(CACHE_BUDGET),
+            cache: PageCache::new(cache_budget()),
             turn: Rc::default(),
             painted: Rc::default(),
             seen_misses: gpui::kitab_image_misses(),
@@ -1000,6 +1182,7 @@ impl Reader {
             last_page: 0,
             save_scheduled: false,
             closing: false,
+            recent_mark: OpenMark::new(counts),
             drawn_tint: None,
             tiles: Default::default(),
             spread: Spread::Single,
@@ -1037,8 +1220,12 @@ impl Reader {
             scrolled: false,
             glide: None,
             glide_tick: false,
-            pinch_until: None,
-            pinch_serial: 0,
+            zoom_gesture_until: None,
+            zoom_gesture_serial: 0,
+            zoom_prefetch_until: None,
+            zoom_glide: None,
+            zoom_glide_serial: 0,
+            infinite_zoom: Style::get(cx).infinite_zoom,
             zoomed_at: None,
             page_ms: std::collections::HashMap::new(),
             settle_wake: RenderWake::default(),
@@ -1095,6 +1282,13 @@ impl Reader {
         this.load_file_size(cx);
         this.open(None, cx);
         this
+    }
+
+    /// A restored tab counts as opened when the user turns to it.
+    pub(crate) fn count_open(&mut self) {
+        if self.recent_mark.activate(self.status == Status::Open) {
+            self.library.mark_opened(&self.path);
+        }
     }
 
     /// The file name without its extension (the tab icon shows the type):
@@ -1245,6 +1439,7 @@ impl Reader {
         }
         let engine = self.engine.clone();
         let library = self.library.clone();
+        let mark = self.recent_mark.opening();
         let style = Self::book_style(cx);
         self.opened_style = style;
         let path = self.path.clone();
@@ -1259,13 +1454,16 @@ impl Reader {
                     let saved = result
                         .as_ref()
                         .ok()
-                        .and_then(|(_, info)| library.opened(&path, info));
+                        .and_then(|(_, info)| library.opened(&path, info, mark));
                     (result, saved)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.restore = saved;
                 if result.is_ok() {
+                    if this.recent_mark.opened(mark) {
+                        this.library.mark_opened(&this.path);
+                    }
                     // Kept in memory only, for tools that reopen the file
                     // (extract, merge); never saved or logged (AGENTS.md rule 13).
                     this.unlock = tried;
@@ -1456,6 +1654,7 @@ impl Reader {
     /// Read and parse a Markdown (or AsciiDoc) file off the UI thread.
     fn open_markdown(&mut self, cx: &mut Context<Self>) {
         let (library, path) = (self.library.clone(), self.path.clone());
+        let mark = self.recent_mark.opening();
         let syntax = kitab_md::Syntax::from_path(&path);
         cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -1489,13 +1688,16 @@ impl Reader {
                         right_to_left: false,
                         page_labels: None,
                     };
-                    let saved = library.opened(&path, &info);
+                    let saved = library.opened(&path, &info, mark);
                     Ok((doc, info, saved, text.into_owned(), mtime))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match loaded {
                 Ok((doc, info, saved, source, mtime)) => {
                     this.restore = saved;
+                    if this.recent_mark.opened(mark) {
+                        this.library.mark_opened(&this.path);
+                    }
                     let dir = this
                         .path
                         .parent()
@@ -1600,6 +1802,12 @@ impl Reader {
         // A file in the editor keeps no place of its own (a text book's
         // place as a book was saved when typing began).
         if self.status != Status::Open || self.is_code() {
+            return None;
+        }
+        // A restored place is applied only by layout. Until then the page
+        // list still reports page zero, which must not overwrite the saved
+        // progress of a tab that has not been drawn yet.
+        if self.restore.is_some() {
             return None;
         }
         let top = self.list.logical_scroll_top();
@@ -2069,9 +2277,9 @@ impl Reader {
             }
             self.layout_sig = Some(sig);
             self.generation += 1;
-            // Tiles of the old scale can never be drawn again: let them (and the
-            // window's copies) go now instead of after 64 newer ones arrive.
-            self.tiles.drop_other_generations(self.generation);
+            if !self.infinite_zoom || !self.zoom_gesture_active() {
+                self.tiles.drop_other_generations(self.generation);
+            }
             if let Some(doc) = self.doc {
                 let (engine, generation) = (self.engine.clone(), self.generation);
                 cx.background_spawn(async move { engine.set_generation(doc, generation) })
@@ -2183,10 +2391,89 @@ impl Reader {
         });
     }
 
-    /// Zoom, keeping the part of the page under `at` (the pointer, for
-    /// Ctrl+wheel and a pinch) where it is; without one, the part in the
-    /// middle of the window (GitHub #29: the pages used to slide away).
-    fn set_zoom_at(&mut self, zoom: ZoomMode, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+    /// The page point to hold during a zoom: under the pointer when it is
+    /// inside the view, otherwise at the middle. Reuse it during a rapid
+    /// pinch burst while the same pointer spot is still being reported.
+    fn zoom_anchor_at(&self, at: Option<Point<Pixels>>) -> ZoomAnchor {
+        let view = self.list.viewport_bounds();
+        let (across, down) = match at {
+            Some(p) if view.contains(&p) => (
+                f32::from(p.x - view.origin.x) - f32::from(view.size.width) / 2.0,
+                f32::from(p.y - view.origin.y),
+            ),
+            _ => (0.0, f32::from(view.size.height) / 2.0),
+        };
+        let burst = self
+            .zoom_at
+            .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300));
+        self.pending_anchor
+            .filter(|anchor| {
+                burst
+                    && (anchor.across - across).abs() < 1.0
+                    && (anchor.down - down).abs() < 1.0
+            })
+            .unwrap_or_else(|| {
+                let (page, point_pt) = self.spot_at(down);
+                ZoomAnchor {
+                    page,
+                    point_pt,
+                    x_pt: (self.row_shift(self.row_lead(page)) + across)
+                        / self.px_per_pt(page).max(0.01),
+                    across,
+                    down,
+                    viewport: self.viewport,
+                }
+            })
+    }
+
+    fn current_zoom_factor(&self) -> f32 {
+        self.px_per_pt(self.current_page()) / PX_PER_PT_AT_100
+    }
+
+    fn cancel_zoom_glide(&mut self) {
+        self.zoom_glide = None;
+        self.zoom_glide_serial = self.zoom_glide_serial.wrapping_add(1);
+    }
+
+    /// Stop waiting for a zoom gesture. A pending timer keeps its old serial
+    /// and can no longer clear a later gesture or delay an explicit relayout.
+    fn cancel_zoom_gesture(&mut self) {
+        self.zoom_gesture_serial = self.zoom_gesture_serial.wrapping_add(1);
+        self.zoom_gesture_until = None;
+    }
+
+    /// Mark a continuous zoom as in flight. Page and tile renders wait until
+    /// this hold expires, while the last raster stretches to the live size.
+    fn hold_zoom_gesture(&mut self, cx: &mut Context<Self>) {
+        self.zoom_gesture_serial = self.zoom_gesture_serial.wrapping_add(1);
+        let serial = self.zoom_gesture_serial;
+        self.zoom_gesture_until = Some(std::time::Instant::now() + PINCH_SETTLE);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PINCH_SETTLE).await;
+            let _ = this.update(cx, |r, cx| {
+                if r.zoom_gesture_serial == serial {
+                    r.zoom_gesture_until = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn zoom_gesture_active(&self) -> bool {
+        self.zoom_gesture_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// Apply an absolute zoom and keep one fixed page-point anchor. `held` is
+    /// used by a glide (sampled once); direct input may reuse or resample it.
+    fn apply_zoom_with_anchor(
+        &mut self,
+        zoom: ZoomMode,
+        at: Option<Point<Pixels>>,
+        held: Option<ZoomAnchor>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_book() {
             // Actual size (Ctrl+0) puts the text size back; a book page
             // otherwise always fits the width.
@@ -2200,38 +2487,7 @@ impl Reader {
             zoom,
             self.is_pdf() && pdf_zoom_idempotent_enabled(),
             || {
-                // Where the spot to keep is: across from the middle, and down from
-                // the top of the view.
-                let view = self.list.viewport_bounds();
-                let (across, down) = match at {
-                    Some(p) if view.contains(&p) => (
-                        f32::from(p.x - view.origin.x) - f32::from(view.size.width) / 2.0,
-                        f32::from(p.y - view.origin.y),
-                    ),
-                    _ => (0.0, f32::from(view.size.height) / 2.0),
-                };
-                let burst = self
-                    .zoom_at
-                    .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300));
-                let anchor = self
-                    .pending_anchor
-                    .filter(|anchor| {
-                        burst
-                            && (anchor.across - across).abs() < 1.0
-                            && (anchor.down - down).abs() < 1.0
-                    })
-                    .unwrap_or_else(|| {
-                        let (page, point_pt) = self.spot_at(down);
-                        ZoomAnchor {
-                            page,
-                            point_pt,
-                            x_pt: (self.row_shift(self.row_lead(page)) + across)
-                                / self.px_per_pt(page).max(0.01),
-                            across,
-                            down,
-                            viewport: self.viewport,
-                        }
-                    });
+                let anchor = held.unwrap_or_else(|| self.zoom_anchor_at(at));
                 self.pending_anchor = Some(anchor);
                 self.zoom_at = Some(std::time::Instant::now());
                 self.zoom = zoom;
@@ -2242,6 +2498,124 @@ impl Reader {
         );
     }
 
+    /// Zoom, keeping the part of the page under `at` (the pointer, for
+    /// Ctrl+wheel and a pinch) where it is; without one, the part in the
+    /// middle of the window (GitHub #29: the pages used to slide away).
+    fn set_zoom_at(&mut self, zoom: ZoomMode, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        self.cancel_zoom_glide();
+        self.cancel_zoom_gesture();
+        self.apply_zoom_with_anchor(zoom, at, None, cx);
+    }
+
+    /// One frame of a wheel/button zoom transition. Each frame multiplies the
+    /// live scale towards the accumulated target; the final frame equals the
+    /// requested factor exactly (so 100 % and Fit widths land on round values).
+    fn zoom_glide_step(&mut self, cx: &mut Context<Self>) {
+        if self.parked || self.closing || self.status != Status::Open {
+            self.cancel_zoom_glide();
+            self.cancel_zoom_gesture();
+            return;
+        }
+        let Some(glide) = self.zoom_glide.as_mut() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let dt = glide
+            .last
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.0, 0.05);
+        glide.last = Some(now);
+        let (target, anchor) = (glide.target, glide.anchor);
+        let current = self.current_zoom_factor();
+        let (next, done) = zoom_glide_next(current, target, dt);
+        if done {
+            self.zoom_glide = None;
+            self.zoom_prefetch_until = Some(std::time::Instant::now() + PINCH_SETTLE);
+            self.wake_after(PINCH_SETTLE, cx);
+            // The target is reached. Do not keep the just-finished glide in
+            // the gesture hold for another PINCH_SETTLE: that delayed the
+            // first sharp request even though the sheet was already still.
+            // A continuous pinch still uses its own hold below, and a new
+            // wheel notch starts a fresh glide and hold.
+            self.cancel_zoom_gesture();
+        } else {
+            self.hold_zoom_gesture(cx);
+        }
+        self.apply_zoom_with_anchor(ZoomMode::Custom(next), None, Some(anchor), cx);
+    }
+
+    /// Book the next glide frame. A new input cancels the old timer by moving
+    /// the serial, just as scroll glides coalesce tasks instead of stacking.
+    fn zoom_glide_schedule(&mut self, cx: &mut Context<Self>) {
+        if self.zoom_glide.is_none() {
+            return;
+        }
+        self.zoom_glide_serial = self.zoom_glide_serial.wrapping_add(1);
+        let serial = self.zoom_glide_serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_micros(16_667))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if r.zoom_glide_serial == serial && r.zoom_glide.is_some() {
+                    r.zoom_glide_step(cx);
+                    if r.zoom_glide.is_some() {
+                        r.zoom_glide_schedule(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Multiplicative zoom for wheel notches, buttons and the command palette.
+    /// A burst adds to the same target so no notch is lost; motion disabled in
+    /// Settings applies the result immediately.
+    fn zoom_by_factor(&mut self, factor: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        if !factor.is_finite()
+            || factor <= 0.0
+            || self.is_book()
+            || self.status != Status::Open
+            || self.present.is_some()
+        {
+            return;
+        }
+        let current = self.current_zoom_factor();
+        let (base, anchor) = match self.zoom_glide.as_ref() {
+            Some(glide) => (glide.target, glide.anchor),
+            None => (current, self.zoom_anchor_at(at)),
+        };
+        let target = zoom_scaled(base, factor);
+        if (target - base).abs() < 0.00001 {
+            return;
+        }
+        if !Style::get(cx).animations {
+            self.cancel_zoom_glide();
+            self.cancel_zoom_gesture();
+            if self.infinite_zoom {
+                self.hold_zoom_gesture(cx);
+            }
+            self.apply_zoom_with_anchor(ZoomMode::Custom(target), at, None, cx);
+            return;
+        }
+        match self.zoom_glide.as_mut() {
+            Some(glide) => glide.target = target,
+            None => {
+                self.cancel_zoom_glide();
+                self.zoom_glide = Some(ZoomGlide {
+                    target,
+                    anchor,
+                    last: None,
+                });
+            }
+        }
+        self.zoom_glide_step(cx);
+        if self.zoom_glide.is_some() {
+            self.zoom_glide_schedule(cx);
+        }
+    }
+
     /// A pinch (touch screen or touchpad): zoom by `factor`, continuously.
     /// The pages on screen stretch as the fingers move; the sharp ones are
     /// drawn once the pinch has been still for a moment.
@@ -2250,25 +2624,14 @@ impl Reader {
         if self.is_book() || !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let current = self.px_per_pt(self.current_page()) / PX_PER_PT_AT_100;
-        let next = (current * factor).clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
+        let current = self.current_zoom_factor();
+        let next = zoom_scaled(current, factor);
         if (next - current).abs() < 0.0005 {
             return;
         }
-        self.pinch_until = Some(std::time::Instant::now() + PINCH_SETTLE);
-        self.pinch_serial += 1;
-        let serial = self.pinch_serial;
-        self.set_zoom_at(ZoomMode::Custom(next), at, cx);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PINCH_SETTLE).await;
-            let _ = this.update(cx, |r, cx| {
-                if r.pinch_serial == serial {
-                    r.pinch_until = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.cancel_zoom_glide();
+        self.hold_zoom_gesture(cx);
+        self.apply_zoom_with_anchor(ZoomMode::Custom(next), at, None, cx);
     }
 
     fn step_zoom(&mut self, up: bool, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
@@ -2283,25 +2646,17 @@ impl Reader {
             self.step_book_text(up, cx);
             return;
         }
-        let current = self.px_per_pt(self.current_page()) / PX_PER_PT_AT_100;
-        let next = if up {
-            ZOOM_STEPS
-                .iter()
-                .copied()
-                .find(|z| *z > current + 0.005)
-                .unwrap_or(6.4)
+        let factor = if up {
+            ZOOM_BUTTON_FACTOR
         } else {
-            ZOOM_STEPS
-                .iter()
-                .rev()
-                .copied()
-                .find(|z| *z < current - 0.005)
-                .unwrap_or(0.1)
+            1.0 / ZOOM_BUTTON_FACTOR
         };
-        self.set_zoom_at(ZoomMode::Custom(next), at, cx);
+        self.zoom_by_factor(factor, at, cx);
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.cancel_zoom_glide();
+        self.cancel_zoom_gesture();
         self.pending_anchor = None;
         self.zoom_at = None;
         let page = page.min(self.page_count().saturating_sub(1));
@@ -2496,6 +2851,8 @@ impl Reader {
 
     pub fn rotate(&mut self, clockwise: bool, cx: &mut Context<Self>) {
         cx.emit(ReaderEvent::UserNavigation { reading: true });
+        self.cancel_zoom_glide();
+        self.cancel_zoom_gesture();
         self.rotation = (self.rotation + if clockwise { 90 } else { 270 }) % 360;
         self.cache.clear();
         self.relayout(cx);
@@ -2595,6 +2952,8 @@ impl Reader {
         if self.spread == spread {
             return;
         }
+        self.cancel_zoom_glide();
+        self.cancel_zoom_gesture();
         self.spread = spread;
         if self.md.is_none() && self.info.is_some() {
             // A book is laid out again at its new page width, at once.
@@ -3324,7 +3683,18 @@ impl Reader {
             .page_ms
             .get(&(ix as u32))
             .is_some_and(|per_mpix| per_mpix * ((w * sf) * (h * sf) / 1_000_000.0) >= SLOW_PAGE_MS);
-        let (device_scale, deep) = if self.present.is_none() {
+        let sharp_key = PageKey {
+            page: ix as u32,
+            scale_key: scale_key(sharp_scale),
+            rotation: self.rotation,
+        };
+        // A slow-page sample can persist after we already rendered the exact
+        // full-size picture for this target (for example on returning from a
+        // deep zoom). Do not cover that sharp page with a redundant tile
+        // request or wait for tiles that cannot improve it. The exact cache
+        // entry wins regardless of how the page was classified last time.
+        let whole_at_target = self.cache.contains(&sharp_key);
+        let (device_scale, deep) = if self.present.is_none() && !whole_at_target {
             // A page at fit width needs ~2.4 window-heights of pixels; in a maximised
             // window that is more than DEEP_PIXELS, and the 2-Mpix stand-in would be a
             // 4-5x upscale until tiles arrive (M04023). Give the picture what the
@@ -3344,9 +3714,7 @@ impl Reader {
         let radius = px(st.page_corners.radius() * zoom);
         // In a spread, the corners at the spine stay square: the pages meet there.
         let side = self.spread_side(ix);
-        let pinching = self
-            .pinch_until
-            .is_some_and(|t| std::time::Instant::now() < t);
+        let zooming = self.zoom_gesture_active();
         let image = match self.cache.get(&key) {
             Some(i) => {
                 crate::fire_first_paint(window, cx);
@@ -3365,7 +3733,7 @@ impl Reader {
                     // the page), so render it sharp straight away.
                     _ => false,
                 };
-                if any.is_none() && preview_pays {
+                if !zooming && any.is_none() && preview_pays {
                     // Nothing yet: a quick soft render first, then the sharp one.
                     let quick = (device_scale * PREVIEW_SCALE).max(0.05);
                     let quick_key = PageKey {
@@ -3379,7 +3747,7 @@ impl Reader {
                         .entry(ix as u32)
                         .or_insert_with(std::time::Instant::now);
                 }
-                // Mid-pinch the size changes every frame: what there is
+                // Mid-zoom the size changes every frame: what there is
                 // stretches, and the sharp page is drawn once it settles. A
                 // slow page also waits out a run of zoom steps.
                 let slow = self.page_ms.get(&(ix as u32)).is_some_and(|per_mpix| {
@@ -3389,9 +3757,9 @@ impl Reader {
                     .zoomed_at
                     .map(|t| t.elapsed())
                     .filter(|d| slow && *d < SLOW_SETTLE);
-                if any.is_none() || (!pinching && slow_wait.is_none()) {
+                if !zooming && (any.is_none() || slow_wait.is_none()) {
                     self.request(ix, key, device_scale, cx);
-                } else if let Some(d) = slow_wait {
+                } else if !zooming && let Some(d) = slow_wait {
                     kitab_os::trace::mark(&format!(
                         "defer page={ix} ms={}",
                         (SLOW_SETTLE - d).as_millis()
@@ -3424,7 +3792,10 @@ impl Reader {
         };
         // The next page is always ready before it scrolls in: rendering it
         // only once scrolling began showed it soft, then sharp (flicker).
-        if ahead < self.page_count() && !pinching {
+        let neighbour_handoff = self.zoom_prefetch_until.is_some_and(|until| {
+            std::time::Instant::now() < until
+        });
+        if ahead < self.page_count() && !zooming && !neighbour_handoff {
             let ppt_ahead = self.px_per_pt(ahead);
             let size_ahead = self.page_size(ahead);
             let slow_ahead = self.page_ms.get(&(ahead as u32)).is_some_and(|per_mpix| {
@@ -3451,7 +3822,7 @@ impl Reader {
             }
         }
         let tile_els = if deep {
-            self.tile_layer(ix, (w, h), sharp_scale, sf, cx)
+            self.tile_layer(ix, (w, h), sharp_scale, sf, !zooming, cx)
         } else {
             Vec::new()
         };
@@ -3928,7 +4299,9 @@ impl Reader {
         self.preview_released.extend(self.turn.borrow_mut().reset());
         self.generation += 1;
         let generation = self.generation;
-        self.tiles.drop_other_generations(generation);
+        // Image/tint/contrast changes invalidate pixels, not merely demand.
+        // The next paint starts a clean cache in either tile mode.
+        self.tiles.clear();
         if let Some(doc) = self.doc {
             let (engine, generation) = (self.engine.clone(), generation);
             cx.background_spawn(async move { engine.set_generation(doc, generation) })
@@ -3938,8 +4311,28 @@ impl Reader {
     }
 
     fn render_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::render_trace::frame_enabled() {
+            let (pending, ready, wanted) = self.tiles.trace_counts(self.generation);
+            crate::render_trace::frame(
+                self.doc.map(|_| self.current_page() as u32),
+                self.current_zoom_factor(),
+                self.zoom_gesture_active(),
+                self.zoom_glide.is_some(),
+                pending,
+                ready,
+                wanted,
+            );
+        }
         let st = Style::get(cx).clone();
         self.frame_style = Some(std::rc::Rc::new(st.clone()));
+        if st.infinite_zoom != self.infinite_zoom {
+            self.infinite_zoom = st.infinite_zoom;
+            // Switching raster-key semantics must not compare level ids with
+            // layout generations. Drop the working set and repaint under the
+            // newly selected policy.
+            self.tiles.clear();
+            cx.notify();
+        }
         if st.image_render != self.image_render {
             self.image_render = st.image_render;
             self.engine.set_image_render_settings(st.image_render);
@@ -4144,7 +4537,7 @@ impl Reader {
             );
             self.visible
                 .store((hi << 32) | lo, std::sync::atomic::Ordering::Relaxed);
-            self.cache.set_budget(CACHE_BUDGET.max(need));
+            self.cache.set_budget(cache_budget().max(need));
         }
         let page = self.current_page();
         if page != self.last_page {
@@ -4683,13 +5076,21 @@ impl Reader {
                             // A pinch (touch screen, touchpad): fine steps,
                             // 200 px for each e-fold of the zoom.
                             if let gpui::ScrollDelta::Pixels(by) = e.delta {
-                                r.pinch_zoom((f32::from(by.y) / 200.0).exp(), Some(e.position), cx);
+                                r.pinch_zoom(
+                                    zoom_factor_for_scroll_pixels(f32::from(by.y)),
+                                    Some(e.position),
+                                    cx,
+                                );
                                 cx.stop_propagation();
                                 return;
                             }
                             let dy = f32::from(e.delta.pixel_delta(px(20.0)).y);
                             if dy.abs() > 0.5 {
-                                r.step_zoom(dy > 0.0, Some(e.position), cx);
+                                r.zoom_by_factor(
+                                    zoom_factor_for_scroll_pixels(dy),
+                                    Some(e.position),
+                                    cx,
+                                );
                             }
                             cx.stop_propagation();
                             return;
@@ -5153,10 +5554,11 @@ pub fn open_reader(
     path: PathBuf,
     engine: Arc<dyn DocEngine>,
     library: Arc<dyn Library>,
+    counts: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Reader> {
-    cx.new(|cx| Reader::new(path, engine, library, window, cx))
+    cx.new(|cx| Reader::new(path, engine, library, counts, window, cx))
 }
 
 /// A code token's colour with the current code palette (Settings previews).
@@ -5400,5 +5802,50 @@ mod arrow_tests {
         assert!(forward(true, false) && !forward(false, false));
         // Right to left: the left arrow is the next page.
         assert!(forward(false, true) && !forward(true, true));
+    }
+}
+
+#[cfg(test)]
+mod open_mark_tests {
+    use super::OpenMark;
+
+    #[test]
+    fn a_new_tab_marks_its_first_open_but_not_later_reloads() {
+        let mut mark = OpenMark::new(true);
+        assert!(mark.opening());
+        assert!(!mark.opened(true));
+        assert!(!mark.opening());
+        assert!(!mark.opened(false));
+        assert!(!mark.activate(true));
+    }
+
+    #[test]
+    fn a_restored_tab_waits_for_the_user_to_turn_to_it() {
+        let mut mark = OpenMark::new(false);
+        assert!(!mark.opening());
+        assert!(!mark.opened(false));
+        assert!(mark.activate(true));
+        assert!(!mark.activate(true));
+        assert!(!mark.opening());
+        assert!(!mark.opened(false));
+    }
+
+    #[test]
+    fn activation_while_restoring_marks_the_document_after_it_opens() {
+        let mut mark = OpenMark::new(false);
+        let marked = mark.opening();
+        assert!(!marked);
+        assert!(!mark.activate(false));
+        assert!(mark.opened(marked));
+        assert!(!mark.opened(false));
+    }
+
+    #[test]
+    fn activation_during_a_new_open_does_not_mark_twice() {
+        let mut mark = OpenMark::new(true);
+        let marked = mark.opening();
+        assert!(marked);
+        assert!(!mark.activate(false));
+        assert!(!mark.opened(marked));
     }
 }

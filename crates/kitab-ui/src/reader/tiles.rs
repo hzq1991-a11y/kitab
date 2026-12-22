@@ -7,6 +7,7 @@
 //! flickers.
 
 use super::*;
+use crate::cache::scale_from_key;
 use kitab_core::TilePx;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -128,6 +129,16 @@ impl Drop for Tiles {
 }
 
 impl Tiles {
+    /// Counts for the opt-in frame trace. Kept behind the trace call at the
+    /// call site so normal frames do not walk the cache.
+    pub(super) fn trace_counts(&self, generation: u64) -> (usize, usize, usize) {
+        let ready = self
+            .map
+            .keys()
+            .filter(|key| key.generation == generation)
+            .count();
+        (self.pending.len(), ready, self.wanted.len())
+    }
     fn publish_wanted(&mut self) {
         self.pending.retain(|key| self.wanted.contains(key));
         self.live_wanted.retain(|key, weak| {
@@ -223,6 +234,70 @@ impl Tiles {
         self.pending.retain(|key| key.generation == generation);
         self.failures.retain(|key, _| key.generation == generation);
         self.wanted.retain(|key| key.generation == generation);
+        self.publish_wanted();
+        let changed = !gone.is_empty();
+        self.evicted.extend(gone);
+        changed
+    }
+
+    /// Older sharp tiles of `page`, oldest first, for the experimental
+    /// seamless zoom preview. Newer generations are drawn over older ones;
+    /// all of them are resampled to the live sheet scale by `tile_layer`.
+    /// Keeping them bounded by the normal tile target avoids letting a long
+    /// zoom run accumulate an unbounded history of allocations.
+    fn fallback_layers(
+        &self,
+        page: u32,
+        rotation: u16,
+        generation: u64,
+    ) -> Vec<(TileKey, Arc<RenderImage>)> {
+        let mut held: Vec<_> = self
+            .map
+            .iter()
+            .filter(|(key, _)| {
+                key.page == page && key.rotation == rotation && key.generation != generation
+            })
+            .map(|(key, image)| (*key, image.clone()))
+            .collect();
+        held.sort_by_key(|(key, _)| (key.generation, key.ty, key.tx));
+        held
+    }
+
+    /// Whether every tile wanted for `page` at this generation is available.
+    /// Until then an older generation may fill the gaps under the sharp tiles.
+    fn page_tiles_ready(&self, page: u32, generation: u64) -> bool {
+        let mut any = false;
+        for key in &self.wanted {
+            if key.page == page && key.generation == generation {
+                any = true;
+                if !self.map.contains_key(key) {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+
+    /// Release only the superseded tiles of a page whose new set is complete.
+    /// Other visible pages may still be waiting for their target tiles.
+    pub(super) fn drop_older_generations_for_page(&mut self, page: u32, generation: u64) -> bool {
+        let mut gone: Vec<Arc<RenderImage>> = Vec::new();
+        self.map.retain(|key, image| {
+            if key.page != page || key.generation == generation {
+                true
+            } else {
+                gone.push(image.clone());
+                false
+            }
+        });
+        self.order
+            .retain(|key| key.page != page || key.generation == generation);
+        self.pending
+            .retain(|key| key.page != page || key.generation == generation);
+        self.failures
+            .retain(|key, _| key.page != page || key.generation == generation);
+        self.wanted
+            .retain(|key| key.page != page || key.generation == generation);
         self.publish_wanted();
         let changed = !gone.is_empty();
         self.evicted.extend(gone);
@@ -383,18 +458,61 @@ impl Reader {
         (w, h): (f32, f32),
         scale: f32,
         sf: f32,
+        allow_requests: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         // What we hold for this page at this scale: drawn wherever it is, and
         // clipped by the list. Which tiles are *wanted* is decided at paint
         // time, from where the sheet actually is (see below).
-        let (dw, dh) = ((w * sf).ceil() as u32, (h * sf).ceil() as u32);
+        // R1's upward-rounded geometric keys were rejected in real-window A/B:
+        // they added boundary tiles and made the dense page regress. Keep the
+        // requested scale/generation semantics; the optional seamless mode
+        // below only overlays older generations while its gesture is live.
+        let (render_scale, cache_generation, ratio) = (scale, self.generation, 1.0_f32);
+        let (dw, dh) = ((w * render_scale).ceil() as u32, (h * render_scale).ceil() as u32);
         let mut out = Vec::new();
         // Tiles shown from pixels in memory this frame (slimmed after it).
         let mut fresh = Vec::new();
         let page = ix as u32;
-        let scale_key = scale_key(scale);
-        let generation = self.generation;
+        let scale_key = scale_key(render_scale);
+        let generation = cache_generation;
+        // Settings › Reading › Infinite zoom (experimental): keep the old
+        // sharp tiles as a lower layer while the new generation is missing.
+        // They represent the same page coordinates, so scaling each tile's
+        // fixed raster rectangle by live/old device scale is enough to keep
+        // text and scans anchored while the page stretches under the pointer.
+        if self.infinite_zoom {
+            for (key, image) in self.tiles.fallback_layers(page, self.rotation, generation) {
+                let old_scale = scale_from_key(key.scale_key);
+                let ratio = scale / old_scale;
+                let size = image.size(0);
+                let (tw, th) = (size.width.0 as f32, size.height.0 as f32);
+                if !ratio.is_finite()
+                    || ratio <= 0.0
+                    || tw <= 0.0
+                    || th <= 0.0
+                    || !old_scale.is_finite()
+                    || old_scale <= 0.0
+                {
+                    continue;
+                }
+                if !image.kitab_is_husk() {
+                    fresh.push(key);
+                }
+                out.push(
+                    super::raster::page_image(
+                        image,
+                        tw * ratio / sf,
+                        th * ratio / sf,
+                        px(0.0),
+                    )
+                    .absolute()
+                    .left(px(key.tx as f32 * TILE as f32 * ratio / sf))
+                    .top(px(key.ty as f32 * TILE as f32 * ratio / sf))
+                    .into_any_element(),
+                );
+            }
+        }
         let held: Vec<(TileKey, Arc<RenderImage>)> = self
             .tiles
             .map
@@ -421,10 +539,15 @@ impl Reader {
                 fresh.push(key);
             }
             out.push(
-                super::raster::page_image(image, rect.w as f32 / sf, rect.h as f32 / sf, px(0.0))
+                super::raster::page_image(
+                    image,
+                    rect.w as f32 / sf / ratio,
+                    rect.h as f32 / sf / ratio,
+                    px(0.0),
+                )
                     .absolute()
-                    .left(px(rect.x as f32 / sf))
-                    .top(px(rect.y as f32 / sf))
+                    .left(px(rect.x as f32 / sf / ratio))
+                    .top(px(rect.y as f32 / sf / ratio))
                     .into_any_element(),
             );
         }
@@ -440,7 +563,7 @@ impl Reader {
         // (M02632).
         {
             let this = cx.weak_entity();
-            let scale_for_request = scale;
+            let scale_for_request = render_scale;
             out.push(
                 gpui::canvas(
                     |_, _, _| (),
@@ -460,24 +583,29 @@ impl Reader {
                         if x1 <= x0 || y1 <= y0 {
                             return;
                         }
+                        // The canvas measures the live sheet in window pixels.
+                        // Convert to the level's render pixels before indexing
+                        // its tile grid (ratio is 1 for the default path).
                         let rect = TilePx {
-                            x: (f32::from(x0) * sf) as u32,
-                            y: (f32::from(y0) * sf) as u32,
-                            w: ((f32::from(x1) - f32::from(x0)) * sf).ceil() as u32,
-                            h: ((f32::from(y1) - f32::from(y0)) * sf).ceil() as u32,
+                            x: (f32::from(x0) * sf * ratio) as u32,
+                            y: (f32::from(y0) * sf * ratio) as u32,
+                            w: ((f32::from(x1) - f32::from(x0)) * sf * ratio).ceil() as u32,
+                            h: ((f32::from(y1) - f32::from(y0)) * sf * ratio).ceil() as u32,
                         };
-                        cx.defer(move |cx| {
-                            let _ = this.update(cx, |reader, cx| {
-                                reader.request_tiles_in(
-                                    page,
-                                    scale_for_request,
-                                    generation,
-                                    rect,
-                                    (dw, dh),
-                                    cx,
-                                );
+                        if allow_requests {
+                            cx.defer(move |cx| {
+                                let _ = this.update(cx, |reader, cx| {
+                                    reader.request_tiles_in(
+                                        page,
+                                        scale_for_request,
+                                        generation,
+                                        rect,
+                                        (dw, dh),
+                                        cx,
+                                    );
+                                });
                             });
-                        });
+                        }
                     },
                 )
                 .absolute()
@@ -536,9 +664,12 @@ impl Reader {
         (dw, dh): (u32, u32),
         cx: &mut Context<Self>,
     ) {
-        if generation != self.generation || self.parked {
+        if self.parked || generation != self.generation {
             return;
         }
+        let trace_tile_lookup = crate::render_trace::frame_enabled();
+        let mut lookup_hits = 0_usize;
+        let mut lookup_misses = 0_usize;
         let base = TileKey {
             page,
             scale_key: scale_key(scale),
@@ -561,8 +692,14 @@ impl Reader {
                 let key = TileKey { tx, ty, ..base };
                 self.tiles.wanted.insert(key);
                 if self.tiles.map.contains_key(&key) {
+                    if trace_tile_lookup {
+                        lookup_hits += 1;
+                    }
                     self.tiles.touch(key);
                     continue;
+                }
+                if trace_tile_lookup {
+                    lookup_misses += 1;
                 }
                 let tile = TilePx {
                     x: tx * TILE,
@@ -575,6 +712,15 @@ impl Reader {
                 }
                 requested.push((key, tile));
             }
+        }
+        if trace_tile_lookup && lookup_hits + lookup_misses > 0 {
+            crate::render_trace::tile_lookup(
+                page,
+                base.scale_key,
+                generation,
+                lookup_hits,
+                lookup_misses,
+            );
         }
         // Publish only the complete new set: clearing a page and then adding its
         // still-visible tiles must not create a transient cancellation window.
@@ -629,7 +775,7 @@ impl Reader {
             scale,
             rotation: key.rotation,
             tile: Some(rect),
-            generation: key.generation,
+            generation: self.generation,
         };
         let mut timing = RenderTrace::enqueue(doc, req, "tile_demand");
         let live_ticket = ticket.clone();
@@ -681,7 +827,7 @@ impl Reader {
                     return;
                 }
                 // A hidden tab has cleared its working set, so late results must not refill it.
-                if key.generation != r.generation || r.parked || !r.tiles.wanted.contains(&key) {
+                if r.parked || !r.tiles.wanted.contains(&key) || key.generation != r.generation {
                     return;
                 }
                 let rendered = match rendered {
@@ -721,6 +867,10 @@ impl Reader {
                 };
                 if let Some(image) = image {
                     r.tiles.insert(key, image);
+                    if r.tiles.page_tiles_ready(key.page, key.generation) {
+                        r.tiles
+                            .drop_older_generations_for_page(key.page, key.generation);
+                    }
                     cx.notify();
                 }
             });
@@ -753,6 +903,30 @@ mod tests {
 
     fn image() -> Arc<RenderImage> {
         Arc::new(RenderImage::new([Frame::new(RgbaImage::new(1, 1))]))
+    }
+
+    #[test]
+    fn older_tile_generations_remain_available_until_the_new_page_set_is_ready() {
+        let mut tiles = Tiles::default();
+        let old = TileKey { generation: 3, ..key(0) };
+        let latest_old = TileKey { generation: 4, tx: 1, ..key(0) };
+        let current = TileKey { generation: 5, ..key(0) };
+        tiles.insert(old, image());
+        tiles.insert(latest_old, image());
+        tiles.wanted.insert(current);
+        assert!(!tiles.page_tiles_ready(0, 5));
+        let fallback = tiles.fallback_layers(0, 0, 5);
+        assert_eq!(
+            fallback.iter().map(|(k, _)| k.generation).collect::<Vec<_>>(),
+            vec![3, 4],
+            "older layers are drawn in order, with the nearest generation on top"
+        );
+        tiles.insert(current, image());
+        assert!(tiles.page_tiles_ready(0, 5));
+        assert!(tiles.drop_older_generations_for_page(0, 5));
+        assert!(tiles.map.keys().all(|k| k.generation == 5));
+        assert!(tiles.fallback_layers(0, 0, 5).is_empty());
+        assert_eq!(tiles.take_evicted().len(), 2);
     }
 
     #[test]

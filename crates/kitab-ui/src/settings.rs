@@ -793,6 +793,10 @@ pub struct Settings {
     /// The mouse wheel and the keys glide to where they scroll, instead of
     /// jumping there (Settings › Reading).
     pub smooth_scroll: bool,
+    /// Keep the previous sharp tile generation as a scaled preview while
+    /// zooming, until clear tiles for the settled scale arrive. Experimental:
+    /// the option can be removed once this is the default path.
+    pub infinite_zoom: bool,
     /// Smooth scrolling steps 60 times a second instead of at every display
     /// refresh (120–165 Hz screens): about a third of the CPU, a little less
     /// smooth. Off by default.
@@ -967,6 +971,7 @@ impl Default for Settings {
             scroll_bar_fade: false,
             smart_pan_select: false,
             smooth_scroll: true,
+            infinite_zoom: false,
             scroll_60hz: false,
             tab_count: false,
             tab_arrows: true,
@@ -1068,6 +1073,7 @@ struct File {
     #[serde(default)]
     smart_pan_select: bool,
     smooth_scroll: bool,
+    infinite_zoom: bool,
     scroll_60hz: bool,
     tab_count: bool,
     tab_arrows: bool,
@@ -1247,6 +1253,7 @@ impl From<Settings> for File {
             scroll_bar_fade: s.scroll_bar_fade,
             smart_pan_select: s.smart_pan_select,
             smooth_scroll: s.smooth_scroll,
+            infinite_zoom: s.infinite_zoom,
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
             tab_arrows: s.tab_arrows,
@@ -1343,6 +1350,7 @@ impl Settings {
             scroll_bar_fade: f.scroll_bar_fade,
             smart_pan_select: f.smart_pan_select,
             smooth_scroll: f.smooth_scroll,
+            infinite_zoom: f.infinite_zoom,
             scroll_60hz: f.scroll_60hz,
             tab_count: f.tab_count,
             tab_arrows: f.tab_arrows,
@@ -1500,6 +1508,7 @@ mod tests {
             scroll_bar_fade: true,
             smart_pan_select: true,
             smooth_scroll: false,
+            infinite_zoom: true,
             scroll_60hz: true,
             tab_count: true,
             tab_arrows: false,
@@ -1656,6 +1665,22 @@ mod tests {
         assert!(Settings::from_json("{}").expect("parses").home_progress);
         let s = Settings::from_json(r#"{"home_progress": false}"#).expect("parses");
         assert!(!s.home_progress);
+    }
+
+    #[test]
+    fn infinite_zoom_is_an_opt_in_experimental_setting() {
+        // Continuous wheel zoom is the default path; only the tile-preview
+        // experiment is behind this switch. Old settings files leave it off.
+        assert!(!Settings::default().infinite_zoom);
+        assert!(!Settings::from_json("{}").expect("parses").infinite_zoom);
+        let s = Settings::from_json(r#"{"infinite_zoom": true}"#).expect("parses");
+        assert!(s.infinite_zoom);
+        let round_trip = Settings::from_json(&s.to_json()).expect("round-trips");
+        assert!(round_trip.infinite_zoom);
+        let theme = kitab_theme::builtin("dark").expect("a built-in theme");
+        let style = crate::style::Style::from_settings(theme, &s);
+        assert!(style.infinite_zoom);
+        assert!(style.settings().infinite_zoom);
     }
 
     #[test]

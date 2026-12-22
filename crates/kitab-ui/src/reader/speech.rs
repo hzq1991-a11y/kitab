@@ -171,6 +171,7 @@ impl Reader {
                 ch,
                 rect: RectPt::default(),
                 line,
+                vertical: false,
             });
             line = next;
         }
@@ -608,6 +609,7 @@ mod tests {
                 h: 10.0,
             },
             line,
+            vertical: false,
         };
         let chars = vec![
             c('a', 0.0, 0),

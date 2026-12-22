@@ -193,9 +193,11 @@ pub struct SessionTab {
 }
 
 pub trait Library: Send + Sync + 'static {
-    /// Record that `path` was opened (it moves to the top of Recent) and return
-    /// the reading state saved for it, if any.
-    fn opened(&self, path: &Path, info: &DocInfo) -> Option<ReadingState>;
+    /// Add `path` to the library and return its saved reading state, if any.
+    /// `mark` records a fresh open in Recent; restored tabs pass false.
+    fn opened(&self, path: &Path, info: &DocInfo, mark: bool) -> Option<ReadingState>;
+    /// Mark a restored tab opened when the user turns to it.
+    fn mark_opened(&self, path: &Path);
     /// Save the reading state. The caller debounces (≤ 1 write per 2 s, plus on close).
     fn save_state(&self, path: &Path, state: ReadingState);
     /// Save `state`, which was captured under ticket `order` from
@@ -456,11 +458,16 @@ pub fn private() -> bool {
 pub struct Private(pub std::sync::Arc<dyn Library>);
 
 impl Library for Private {
-    fn opened(&self, path: &Path, info: &DocInfo) -> Option<ReadingState> {
+    fn opened(&self, path: &Path, info: &DocInfo, mark: bool) -> Option<ReadingState> {
         if private() {
             return None;
         }
-        self.0.opened(path, info)
+        self.0.opened(path, info, mark)
+    }
+    fn mark_opened(&self, path: &Path) {
+        if !private() {
+            self.0.mark_opened(path);
+        }
     }
     fn save_state(&self, path: &Path, state: ReadingState) {
         if !private() {
@@ -638,9 +645,10 @@ impl Library for Private {
 pub struct NoLibrary;
 
 impl Library for NoLibrary {
-    fn opened(&self, _: &Path, _: &DocInfo) -> Option<ReadingState> {
+    fn opened(&self, _: &Path, _: &DocInfo, _: bool) -> Option<ReadingState> {
         None
     }
+    fn mark_opened(&self, _: &Path) {}
     fn save_state(&self, _: &Path, _: ReadingState) {}
     fn recent(&self, _: usize) -> Vec<RecentItem> {
         Vec::new()

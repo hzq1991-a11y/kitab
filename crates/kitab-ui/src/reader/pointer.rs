@@ -195,6 +195,7 @@ mod tests {
                     h: 12.0,
                 },
                 line: 0,
+                vertical: false,
             },
             TextChar {
                 ch: ' ',
@@ -205,6 +206,7 @@ mod tests {
                     h: 12.0,
                 },
                 line: 0,
+                vertical: false,
             },
             TextChar {
                 ch: 'b',
@@ -215,6 +217,7 @@ mod tests {
                     h: 12.0,
                 },
                 line: 0,
+                vertical: false,
             },
             TextChar {
                 ch: 'c',
@@ -225,6 +228,7 @@ mod tests {
                     h: 12.0,
                 },
                 line: 1,
+                vertical: false,
             },
         ]
     }

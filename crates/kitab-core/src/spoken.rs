@@ -170,6 +170,7 @@ mod tests {
                         h: 12.0,
                     },
                     line: l as u32,
+                    vertical: false,
                 });
             }
         }
@@ -244,6 +245,7 @@ mod tests {
                         h,
                     },
                     line,
+                    vertical: false,
                 });
             }
         };

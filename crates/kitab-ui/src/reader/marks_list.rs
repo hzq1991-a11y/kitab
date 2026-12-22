@@ -237,6 +237,7 @@ mod tests {
                 h: 12.0,
             },
             line,
+            vertical: false,
         }
     }
 

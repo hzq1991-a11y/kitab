@@ -67,6 +67,11 @@ an environment switch to turn it off so it can still be benchmarked:
           the taskbar could still slide in, and the desktop showed through
           that row (GitHub #28). The window now says it's no full-screen app
           (the NonRudeHWND property) and fills the whole screen.
+  Bitmap  Windows: copied images are also placed on the clipboard as CF_DIB,
+          so applications that accept bitmaps can paste them.
+  Animate An element whose animation chain got shorter under the same id
+          resumed at a step it no longer had and panicked. It resumes on its
+          last remaining step instead (GitHub #77).
 
 Run `python tools/patch_gpui.py` once after cloning (and after a gpui version bump).
 
@@ -1808,12 +1813,83 @@ struct WindowInvalidatorInner {"""),
     atlas_budget_patch()
     atlas_usage_patch()
     atlas_frame_patch()
+    present_trace_patch()
     hand_cursor_patch()
     icu_strlen_patch()
     taskbar_patch()
     x11_maximize_patch()
+    clipboard_bitmap_patch()
+    animation_step_patch()
     print(f"patched gpui copy: {DEST}")
     xim_ctext_fix()
+
+
+def animation_step_patch() -> None:
+    """Keep a reused animation element in range when its chain gets shorter.
+
+    GPUI stores the current animation index by element id. If a later render
+    uses the same id with fewer animations, the old index would panic before
+    the element could finish. Continue at the last step still present.
+    """
+    edit("src/elements/animation.rs", [(
+        """            let animation_ix = state.animation_ix;""",
+        """            // Kitab patch (#77): this element id may have been reused with a shorter chain.
+            state.animation_ix = state.animation_ix.min(self.animations.len().saturating_sub(1));
+            let animation_ix = state.animation_ix;""",
+    )])
+
+
+def clipboard_bitmap_patch() -> None:
+    """Add CF_DIB for Windows apps that do not accept GPUI's PNG format."""
+    edit("src/platform/windows/clipboard.rs", [
+        ("""        Ole::{CF_HDROP, CF_UNICODETEXT},""",
+         """        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},"""),
+        ("""        ImageFormat::Png => {
+            set_data_to_clipboard(item.bytes(), *CLIPBOARD_PNG_FORMAT)?;
+            let png_bytes = convert_image_to_png_format(item.bytes(), ImageFormat::Png)?;
+            set_data_to_clipboard(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
+        }""",
+         """        ImageFormat::Png => {
+            set_data_to_clipboard(item.bytes(), *CLIPBOARD_PNG_FORMAT)?;
+        }"""),
+        ("""            set_data_to_clipboard(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
+        }
+    }
+    Ok(())
+}
+""",
+         """            set_data_to_clipboard(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
+        }
+    }
+    // Kitab patch: also provide a bitmap for Windows apps that paste only that.
+    if item.format != ImageFormat::Svg {
+        set_data_to_clipboard(&dib_from(item.bytes(), item.format)?, CF_DIB.0 as u32)?;
+    }
+    Ok(())
+}
+
+/// `bytes` as a packed DIB: a BITMAPINFOHEADER, then 32-bit BGRA rows bottom-up.
+fn dib_from(bytes: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
+    let image = image::load_from_memory_with_format(bytes, format.into())?.to_rgba8();
+    let (w, h) = image.dimensions();
+    let mut out = Vec::with_capacity(40 + (w * h * 4) as usize);
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(w * h * 4).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    for row in image.rows().rev() {
+        for p in row {
+            out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+    Ok(out)
+}
+"""),
+    ])
 
 
 def x11_maximize_patch() -> None:
@@ -3297,6 +3373,70 @@ thread_local! {
     static KITAB_GESTURE: std::cell::Cell<(i32, i32, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 """, encoding="utf8")
+
+
+def present_trace_patch() -> None:
+    """Opt-in presentation timestamps for benchmarking real window frames.
+
+    KITAB_PRESENT_TRACE names an output file. Present remains on the render
+    thread; a bounded-size record is handed to a writer thread, so a disabled
+    trace is just an env lookup on first use. Timestamp is after Present
+    returns (submission to the compositor, not scanout confirmation).
+    """
+    edit("src/platform/windows/directx_renderer.rs", [(
+        """pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;""",
+        """pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+// Optional presentation timestamps for the window replay measurements. The
+// render thread only formats and queues a small record; an independent writer
+// owns the file. Merely reading an env switch leaves normal frames unchanged.
+fn kitab_present_sink() -> Option<&'static std::sync::mpsc::Sender<String>> {
+    static SINK: OnceLock<Option<std::sync::mpsc::Sender<String>>> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let path = std::env::var_os("KITAB_PRESENT_TRACE")?;
+        if path.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("present-trace".into())
+            .spawn(move || {
+                let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+                    return;
+                };
+                use std::io::Write;
+                for line in rx {
+                    if file.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
+
+fn kitab_trace_present(hwnd: HWND) {
+    let Some(tx) = kitab_present_sink() else { return };
+    let unix_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos());
+    let _ = tx.send(format!(
+        "present unix_ns={} hwnd={:x}\\n",
+        unix_ns, hwnd.0 as usize
+    ));
+}"""),(
+        """        let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        result.ok().context("Presenting swap chain failed")""",
+        """        let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        if result.is_ok() {
+            kitab_trace_present(self.hwnd);
+        }
+        result.ok().context("Presenting swap chain failed")"""),
+    ])
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ pub struct Style {
     /// Blank-page drags pan; text drags still select (opt-in).
     pub smart_pan_select: bool,
     pub smooth_scroll: bool,
+    pub infinite_zoom: bool,
     pub scroll_60hz: bool,
     /// The open-tab count in the title bar.
     pub tab_count: bool,
@@ -231,6 +232,7 @@ impl Style {
             scroll_bar_fade: s.scroll_bar_fade,
             smart_pan_select: s.smart_pan_select,
             smooth_scroll: s.smooth_scroll,
+            infinite_zoom: s.infinite_zoom,
             scroll_60hz: s.scroll_60hz,
             tab_count: s.tab_count,
             tab_arrows: s.tab_arrows,
@@ -354,6 +356,7 @@ impl Style {
             scroll_bar_fade: self.scroll_bar_fade,
             smart_pan_select: self.smart_pan_select,
             smooth_scroll: self.smooth_scroll,
+            infinite_zoom: self.infinite_zoom,
             scroll_60hz: self.scroll_60hz,
             tab_count: self.tab_count,
             tab_arrows: self.tab_arrows,

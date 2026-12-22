@@ -130,6 +130,9 @@ pub struct Workspace {
     /// Built-in themes, parsed when Settings first opens.
     themes: Vec<Theme>,
     closed: Vec<PathBuf>,
+    /// Final states for tabs removed from the strip, retained so window-close
+    /// persistence can include them even if their detached save has not run.
+    retired_states: Vec<(PathBuf, kitab_core::ReadingState)>,
     /// The sidebar is sliding shut; it leaves the layout when that ends.
     sidebar_closing: bool,
     /// Bumped on each open so the slide and the row stagger replay; 0 = no motion
@@ -221,6 +224,8 @@ pub struct Workspace {
     /// Restored tabs are still being opened one by one: the session isn't
     /// saved until they all are.
     restore_staging: bool,
+    /// Tabs restored from the last session do not move up Recent until turned to.
+    quiet_opens: Vec<PathBuf>,
     /// Contents entries the reader folded or unfolded, per document.
     toc_toggled: HashMap<PathBuf, HashSet<Vec<u16>>>,
     /// A setting picked from search: scrolled to and glowing.
@@ -339,6 +344,8 @@ impl Workspace {
             welcome_pending: false,
             themes: Vec::new(),
             closed: Vec::new(),
+            retired_states: Vec::new(),
+            quiet_opens: Vec::new(),
             sidebar_closing: false,
             sidebar_serial: 0,
             toc_view: None,
@@ -721,6 +728,11 @@ impl Workspace {
                     plan.push(t.path);
                 }
             }
+            let quiet: Vec<PathBuf> = plan
+                .iter()
+                .filter(|p| !extra.contains(p))
+                .cloned()
+                .collect();
             // A file Kitab was started with shows; it goes after the old tabs.
             for f in extra {
                 match plan.iter().position(|p| *p == f) {
@@ -736,6 +748,7 @@ impl Workspace {
                 .update(cx, |_, window, cx| {
                     this.update(cx, |ws, cx| {
                         ws.restoring = false;
+                        ws.quiet_opens = quiet;
                         if let Some(p) = plan.get(first) {
                             if ws.tabs.is_empty() {
                                 ws.open_tab(p.clone(), window, cx);
@@ -775,6 +788,7 @@ impl Workspace {
                         }
                     }
                     ws.restore_staging = false;
+                    ws.quiet_opens.clear();
                     ws.save_session(cx);
                 })
             });
@@ -853,17 +867,35 @@ impl Workspace {
     /// and the tabs themselves, handed to the library in one job before the
     /// session is marked closed, so the quit waits for them.
     fn save_for_quit(&self, cx: &App) {
-        let states: Vec<(PathBuf, kitab_core::ReadingState)> = self
-            .tabs
-            .iter()
-            .filter_map(|t| {
-                let r = t.read(cx);
-                Some((r.path.clone(), r.reading_state()?))
-            })
-            .collect();
+        // Inactive readers are not laid out while another tab is shown. Their
+        // list can therefore still report page zero even though their last
+        // debounced save has the real position. Capture only the active reader
+        // here; inactive readers are captured when we switch away from them.
+        let active = self.active.and_then(|ix| self.tabs.get(ix)).and_then(|t| {
+            let r = t.read(cx);
+            r.reading_state().map(|state| (r.path.clone(), state))
+        });
+        let states = Self::quit_states(&self.retired_states, active);
         // Mid-restore, the strip isn't the whole session yet: keep the saved one.
         let tabs = (!self.restore_staging).then(|| self.session_tabs(cx));
         self.library.save_on_quit(states, tabs);
+    }
+
+    /// A quit snapshot keeps positions captured when tabs were switched away
+    /// from or retired; the active reader supersedes its earlier snapshot.
+    fn quit_states(
+        retired: &[(PathBuf, kitab_core::ReadingState)],
+        active: Option<(PathBuf, kitab_core::ReadingState)>,
+    ) -> Vec<(PathBuf, kitab_core::ReadingState)> {
+        let mut states = retired.to_vec();
+        if let Some((path, state)) = active {
+            if let Some((_, previous)) = states.iter_mut().find(|(saved, _)| *saved == path) {
+                *previous = state;
+            } else {
+                states.push((path, state));
+            }
+        }
+        states
     }
 
     pub fn open_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -961,7 +993,15 @@ impl Workspace {
             }
             return;
         }
-        let reader = open_reader(path, self.engine.clone(), self.library.clone(), window, cx);
+        let counts = !self.quiet_opens.contains(&path);
+        let reader = open_reader(
+            path,
+            self.engine.clone(),
+            self.library.clone(),
+            counts,
+            window,
+            cx,
+        );
         self.subs.push(cx.subscribe_in(
             &reader,
             window,
@@ -1107,10 +1147,18 @@ impl Workspace {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_tab = true;
         if let Some(t) = self.tabs.get(ix).cloned() {
+            if self.active != Some(ix)
+                && let Some(previous) = self.active.and_then(|at| self.tabs.get(at).cloned())
+            {
+                self.remember_tab_state(&previous, cx);
+            }
             if self.tools.split.as_ref() == Some(&t) {
                 self.tools.split = self.active_reader().cloned();
             }
             self.active = Some(ix);
+            if !self.restore_staging {
+                t.update(cx, |r, _| r.count_open());
+            }
             self.watch_active(cx);
             self.save_session(cx);
             let title = t.read(cx).title();
@@ -1132,6 +1180,26 @@ impl Workspace {
             });
         }
         cx.notify();
+    }
+
+    /// Keep the last visible position before a reader becomes inactive. This
+    /// also starts its final background write, so quitting immediately after a
+    /// tab switch does not depend on the reader being rendered again.
+    fn remember_tab_state(&mut self, t: &Entity<Reader>, cx: &mut Context<Self>) {
+        t.update(cx, |r, cx| {
+            if let Some(state) = r.reading_state() {
+                if let Some((_, previous)) = self
+                    .retired_states
+                    .iter_mut()
+                    .find(|(path, _)| *path == r.path)
+                {
+                    *previous = state;
+                } else {
+                    self.retired_states.push((r.path.clone(), state));
+                }
+                r.save_now(cx);
+            }
+        });
     }
 
     /// Only the tab showing looks at its file for changes (Markdown live
@@ -7083,7 +7151,7 @@ impl Workspace {
         if self.tools.split.as_ref() == Some(t) {
             self.tools.split = None;
         }
-        t.update(cx, |r, cx| r.save_now(cx));
+        self.remember_tab_state(t, cx);
         for image in t.update(cx, |r, _| r.release_all()) {
             let _ = window.drop_image(image);
         }
@@ -7718,5 +7786,56 @@ mod startup_tests {
             StartPlan::for_launch(Startup::Home, false, false, false, true),
             StartPlan::Home
         );
+    }
+}
+
+#[cfg(test)]
+mod quit_state_tests {
+    use super::Workspace;
+    use kitab_core::{Locator, ReadingState, ZoomMode};
+    use std::path::PathBuf;
+
+    fn state(page: u32) -> ReadingState {
+        ReadingState {
+            locator: Locator::Fixed {
+                page,
+                x: 0.0,
+                y: page as f32 / 100.0,
+            },
+            zoom: ZoomMode::FitWidth,
+            rotation: 0,
+            progress: page as f32 / 100.0,
+        }
+    }
+
+    fn page(state: &ReadingState) -> u32 {
+        match &state.locator {
+            Locator::Fixed { page, .. } => *page,
+        }
+    }
+
+    #[test]
+    fn quit_keeps_retired_tabs_and_refreshes_the_active_one() {
+        let retired = vec![
+            (PathBuf::from("a.pdf"), state(12)),
+            (PathBuf::from("b.pdf"), state(34)),
+        ];
+        let saved = Workspace::quit_states(&retired, Some((PathBuf::from("a.pdf"), state(56))));
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].0, PathBuf::from("a.pdf"));
+        assert_eq!(page(&saved[0].1), 56);
+        assert_eq!(saved[1].0, PathBuf::from("b.pdf"));
+        assert_eq!(page(&saved[1].1), 34);
+    }
+
+    #[test]
+    fn quit_adds_the_active_tab_after_retired_tabs() {
+        let retired = vec![(PathBuf::from("a.pdf"), state(12))];
+        let saved = Workspace::quit_states(&retired, Some((PathBuf::from("c.pdf"), state(78))));
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].0, PathBuf::from("a.pdf"));
+        assert_eq!(page(&saved[0].1), 12);
+        assert_eq!(saved[1].0, PathBuf::from("c.pdf"));
+        assert_eq!(page(&saved[1].1), 78);
     }
 }

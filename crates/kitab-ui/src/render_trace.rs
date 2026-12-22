@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static FRAMES: AtomicU64 = AtomicU64::new(1);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static REQUEST: Cell<u64> = const { Cell::new(0) }; }
@@ -189,6 +190,61 @@ impl RenderTrace {
             observed,
         ))
     }
+}
+
+pub(crate) fn frame_enabled() -> bool {
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("KITAB_PDF_PIPELINE_TRACE").is_some_and(|p| !p.is_empty())
+    })
+}
+
+/// One actual reader view render (not each GPU compositor presentation). The
+/// separate present hook tells how long the resulting frame took to submit.
+pub(crate) fn frame(
+    page: Option<u32>,
+    scale: f32,
+    gesture: bool,
+    glide: bool,
+    pending: usize,
+    ready: usize,
+    wanted: usize,
+) {
+    if !frame_enabled() {
+        return;
+    }
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    let _ = sink();
+    write_line(format!(
+        "pipeline frame id={} elapsed_ns={} page={} scale={:.7} gesture={} glide={} pending={} ready={} wanted={}\n",
+        FRAMES.fetch_add(1, Ordering::Relaxed),
+        epoch.elapsed().as_nanos(),
+        page.map_or_else(|| "none".to_owned(), |p| p.to_string()),
+        scale,
+        u8::from(gesture),
+        u8::from(glide),
+        pending,
+        ready,
+        wanted,
+    ));
+}
+/// Opt-in tile demand accounting at the UI cache lookup. Each visible grid cell
+/// is one lookup: a resident same-generation key is a hit; otherwise it is a
+/// miss, even if an identical miss is already pending. Disabled rendering only
+/// checks the cached flag and never writes or walks the cache for this counter.
+pub(crate) fn tile_lookup(
+    page: u32,
+    scale_key: u32,
+    generation: u64,
+    hits: usize,
+    misses: usize,
+) {
+    if !frame_enabled() {
+        return;
+    }
+    let _ = sink();
+    write_line(format!(
+        "pipeline tile_lookup page={page} scale_key={scale_key} generation={generation} hits={hits} misses={misses}\n"
+    ));
 }
 impl Drop for RenderTrace {
     fn drop(&mut self) {

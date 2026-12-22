@@ -30,6 +30,25 @@ pub(super) struct SelectState {
     pub anchor: Option<End>,
     pub head: Option<End>,
     pub dragging: bool,
+    /// A held double- or triple-click grows by words or lines from its first span.
+    pub unit: Option<(SelectUnit, (End, End))>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SelectUnit {
+    Word,
+    Line,
+}
+
+/// Keep the first clicked unit selected and grow toward the unit under the pointer.
+fn grow_by_unit<E: Ord + Copy>(first: (E, E), under: (E, E)) -> (E, E) {
+    if under.0 < first.0 {
+        (first.1, under.0)
+    } else if under.1 > first.1 {
+        (first.0, under.1)
+    } else {
+        first
+    }
 }
 
 impl SelectState {
@@ -50,45 +69,206 @@ impl SelectState {
     }
 }
 
-/// The boundary nearest to (`x`, `y`) in page points: the line whose box is
-/// closest vertically, then the gap between characters closest horizontally.
+/// Lines whose left or right edges are this close (points) line up in one
+/// column.
+const COLUMN_EDGE: f32 = 2.0;
+/// How far, in line heights, a line's column reaches up and down.
+const COLUMN_REACH: f32 = 6.0;
+/// Lines of one column differ in height by at most this share.
+const COLUMN_HEIGHTS: f32 = 0.3;
+
+/// The boundary nearest to (`x`, `y`) in page points: prefer a line level
+/// with the pointer unless it belongs to another column, otherwise choose
+/// the line nearest down and across to its column, then its nearest character
+/// gap along the recorded text direction.
 pub(super) fn boundary_at(chars: &[TextChar], x: f32, y: f32) -> usize {
     if chars.is_empty() {
         return 0;
     }
-    // Lines as runs of characters, with their vertical extent.
-    let mut best: Option<(f32, usize, usize)> = None; // (distance, start, end)
+    let off = |v: f32, lo: f32, hi: f32| {
+        if v < lo {
+            lo - v
+        } else if v > hi {
+            v - hi
+        } else {
+            0.0
+        }
+    };
+    // Contiguous line runs, with their extent and distance from the pointer.
+    struct Line {
+        start: usize,
+        end: usize,
+        top: f32,
+        bottom: f32,
+        left: f32,
+        right: f32,
+        dy: f32,
+        dx: f32,
+        col_dx: f32,
+    }
+    let mut runs = Vec::new();
     let mut start = 0;
     while start < chars.len() {
         let line = chars[start].line;
         let mut end = start;
         let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        let (mut left, mut right) = (f32::MAX, f32::MIN);
         while end < chars.len() && chars[end].line == line {
-            top = top.min(chars[end].rect.y);
-            bottom = bottom.max(chars[end].rect.y + chars[end].rect.h);
+            let r = chars[end].rect;
+            top = top.min(r.y);
+            bottom = bottom.max(r.y + r.h);
+            left = left.min(r.x);
+            right = right.max(r.x + r.w);
             end += 1;
         }
-        let d = if y < top {
-            top - y
-        } else if y > bottom {
-            y - bottom
-        } else {
-            0.0
-        };
-        if best.is_none_or(|(bd, ..)| d < bd) {
-            best = Some((d, start, end));
-        }
+        runs.push(Line {
+            start,
+            end,
+            top,
+            bottom,
+            left,
+            right,
+            dy: off(y, top, bottom),
+            dx: off(x, left, right),
+            col_dx: 0.0,
+        });
         start = end;
+    }
+
+    // Expand each line to the envelope of nearby, aligned lines of similar
+    // height. A merged interval index keeps the spanning-caption check
+    // quadratic in the number of lines rather than rescanning all neighbors
+    // for each neighbor on every pointer move.
+    for i in 0..runs.len() {
+        let l = &runs[i];
+        let h = l.bottom - l.top;
+        let near: Vec<&Line> = runs
+            .iter()
+            .filter(|o| {
+                let gap = (o.top - l.bottom).max(l.top - o.bottom);
+                gap <= COLUMN_REACH * h.max(o.bottom - o.top)
+            })
+            .collect();
+        let mut other_columns: Vec<(f32, f32)> = near
+            .iter()
+            .filter(|o| o.right < l.left || o.left > l.right)
+            .map(|o| (o.left, o.right))
+            .collect();
+        other_columns.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f32, f32)> = Vec::with_capacity(other_columns.len());
+        for interval in other_columns {
+            if let Some(last) = merged.last_mut()
+                && interval.0 <= last.1
+            {
+                last.1 = last.1.max(interval.1);
+            } else {
+                merged.push(interval);
+            }
+        }
+        let spans_another_column = |o: &Line| {
+            let ix = merged.partition_point(|&(_, right)| right <= o.left);
+            merged.get(ix).is_some_and(|&(left, _)| left < o.right)
+        };
+        let (mut lo, mut hi) = (l.left, l.right);
+        for o in &near {
+            let oh = o.bottom - o.top;
+            let aligned =
+                (o.left - l.left).abs() <= COLUMN_EDGE || (o.right - l.right).abs() <= COLUMN_EDGE;
+            let alike = (oh - h).abs() <= COLUMN_HEIGHTS * h.max(oh);
+            if aligned && alike && !spans_another_column(o) {
+                lo = lo.min(o.left);
+                hi = hi.max(o.right);
+            }
+        }
+        runs[i].col_dx = off(x, lo, hi);
+    }
+
+    // A line level with the pointer is normally the intended row, even when
+    // the pointer is in the gap after a ragged last line. A nearer line in a
+    // different column takes precedence when the pointer is within its column.
+    let beside_nearer_column = |l: &Line| {
+        runs.iter().any(|o| {
+            o.col_dx < l.col_dx
+                && o.dy <= o.bottom - o.top
+                && (o.right < l.left || o.left > l.right)
+        })
+    };
+    let mut best: Option<((bool, f32, f32), usize, usize)> = None;
+    for l in &runs {
+        let level = l.dy == 0.0 && (l.col_dx == 0.0 || !beside_nearer_column(l));
+        let score = if level {
+            (false, l.dx, 0.0)
+        } else {
+            (true, l.dy + l.col_dx, l.dx)
+        };
+        if best.is_none_or(|(bs, ..)| score < bs) {
+            best = Some((score, l.start, l.end));
+        }
     }
     let Some((_, start, end)) = best else {
         return 0;
     };
-    for (i, c) in chars[start..end].iter().enumerate() {
-        if x < c.rect.x + c.rect.w / 2.0 {
-            return start + i;
+    let line = &chars[start..end];
+    let vertical = line[0].vertical;
+    let along = |c: &TextChar| {
+        if vertical {
+            (c.rect.y, c.rect.h)
+        } else {
+            (c.rect.x, c.rect.w)
+        }
+    };
+    let pos = if vertical { y } else { x };
+    let mut near = 0;
+    let mut near_d = f32::MAX;
+    for (i, c) in line.iter().enumerate() {
+        let (lo, len) = along(c);
+        let d = off(pos, lo, lo + len);
+        if d < near_d || (d == near_d && len > along(&line[near]).1) {
+            (near, near_d) = (i, d);
         }
     }
-    end
+    let (lo, len) = along(&line[near]);
+    let far_half = pos >= lo + len / 2.0;
+    let after = far_half != runs_backward(line, near, &along);
+    let mut boundary = start + near + usize::from(after);
+    while boundary > start && boundary < end && is_mark(chars[boundary].ch) {
+        boundary += 1;
+    }
+    boundary
+}
+
+/// Whether the characters run backwards along the line (right to left, or
+/// up the page). Combining marks do not determine direction by themselves.
+fn runs_backward(line: &[TextChar], i: usize, along: &impl Fn(&TextChar) -> (f32, f32)) -> bool {
+    let centre = |c: &TextChar| {
+        let (lo, len) = along(c);
+        lo + len / 2.0
+    };
+    let here = centre(&line[i]);
+    let apart = |c: &&TextChar| !is_mark(c.ch) && (centre(c) - here).abs() > 0.5;
+    if let Some(next) = line[i + 1..].iter().find(apart) {
+        return centre(next) < here;
+    }
+    if let Some(prev) = line[..i].iter().rev().find(apart) {
+        return centre(prev) > here;
+    }
+    matches!(line[i].ch as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+/// A combining mark or joiner that belongs with the preceding character.
+fn is_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+            | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+            | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09CD | 0x09D7 | 0x09E2..=0x09E3
+            | 0x200C..=0x200D
+            | 0xFE00..=0xFE0F
+            | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
 }
 
 /// The word around boundary `i` (letters, digits and joiners).
@@ -124,6 +304,13 @@ pub(super) fn line_at(chars: &[TextChar], i: usize) -> (usize, usize) {
         .position(|c| c.line != line)
         .map_or(chars.len(), |p| i + p);
     (a, b)
+}
+
+fn unit_span(unit: SelectUnit, chars: &[TextChar], i: usize) -> (usize, usize) {
+    match unit {
+        SelectUnit::Word => word_at(chars, i),
+        SelectUnit::Line => line_at(chars, i),
+    }
 }
 
 /// Characters `a..b` as text, a newline where the line changes.
@@ -221,25 +408,30 @@ impl Reader {
         if e.modifiers.shift && self.select.anchor.is_some() {
             self.select.head = Some(end);
             self.select.dragging = true;
+            self.select.unit = None;
             cx.notify();
             return;
         }
         let chars = self.layers.chars.get(&end.0).cloned().unwrap_or_default();
-        let span = match e.click_count {
-            2 => Some(word_at(&chars, end.1)),
-            n if n >= 3 => Some(line_at(&chars, end.1)),
+        let unit = match e.click_count {
+            2 => Some(SelectUnit::Word),
+            n if n >= 3 => Some(SelectUnit::Line),
             _ => None,
         };
-        match span {
-            Some((a, b)) => {
-                self.select.anchor = Some((end.0, a));
-                self.select.head = Some((end.0, b));
-                self.select.dragging = false;
+        match unit {
+            Some(unit) => {
+                let (a, b) = unit_span(unit, &chars, end.1);
+                let first = ((end.0, a), (end.0, b));
+                self.select.anchor = Some(first.0);
+                self.select.head = Some(first.1);
+                self.select.dragging = true;
+                self.select.unit = Some((unit, first));
             }
             None => {
                 self.select.anchor = Some(end);
                 self.select.head = Some(end);
                 self.select.dragging = true;
+                self.select.unit = None;
             }
         }
         cx.notify();
@@ -256,11 +448,22 @@ impl Reader {
         } else if p.y > vb.bottom() - px(24.0) {
             self.list.scroll_by(px(24.0));
         }
-        if let Some(end) = self.end_at(p, cx)
-            && self.select.head != Some(end)
-        {
-            self.select.head = Some(end);
-            cx.notify();
+        if let Some(end) = self.end_at(p, cx) {
+            let (anchor, head) = match self.select.unit {
+                Some((unit, first)) => {
+                    let chars = self.layers.chars.get(&end.0).map_or(&[][..], |c| &c[..]);
+                    let span = unit_span(unit, chars, end.1);
+                    let (anchor, head) =
+                        grow_by_unit(first, ((end.0, span.0), (end.0, span.1)));
+                    (Some(anchor), head)
+                }
+                None => (self.select.anchor, end),
+            };
+            if self.select.head != Some(head) || self.select.anchor != anchor {
+                self.select.anchor = anchor;
+                self.select.head = Some(head);
+                cx.notify();
+            }
         }
     }
 
@@ -497,6 +700,7 @@ mod tests {
             anchor: Some((0, 0)),
             head: Some((41, PAGE_END)),
             dragging: false,
+            unit: None,
         };
         assert!(s.is_all());
         // Copy clamps the end to the page's characters.
@@ -508,6 +712,7 @@ mod tests {
             anchor: Some((0, 0)),
             head: Some((41, 3)),
             dragging: false,
+            unit: None,
         };
         assert!(!s.is_all());
         assert!(!SelectState::default().is_all());
@@ -526,6 +731,7 @@ mod tests {
                     h: 12.0,
                 },
                 line: 0,
+                vertical: false,
             });
         }
         for (i, ch) in "ef".chars().enumerate() {
@@ -538,6 +744,7 @@ mod tests {
                     h: 12.0,
                 },
                 line: 1,
+                vertical: false,
             });
         }
         v
@@ -557,6 +764,238 @@ mod tests {
         );
     }
 
+    /// Lines of `text` at (`x`, `y`), 10 pt wide characters, 12 pt high.
+    fn lines(rows: &[(&str, f32, f32)]) -> Vec<TextChar> {
+        let mut v = Vec::new();
+        for (line, (text, x, y)) in rows.iter().enumerate() {
+            for (i, ch) in text.chars().enumerate() {
+                v.push(TextChar {
+                    ch,
+                    rect: RectPt {
+                        x: x + i as f32 * 10.0,
+                        y: *y,
+                        w: 10.0,
+                        h: 12.0,
+                    },
+                    line: line as u32,
+                    vertical: false,
+                });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn table_row_selects_the_cell_under_the_pointer() {
+        let c = lines(&[
+            ("work", 0.0, 0.0),
+            ("more", 0.0, 14.0),
+            ("6,00", 100.0, 0.0),
+            ("firm", 200.0, 0.0),
+            ("index", 200.0, 14.0),
+        ]);
+        assert_eq!(boundary_at(&c, 222.0, 5.0), 14, "inside firm");
+        assert_eq!(boundary_at(&c, 199.0, 19.0), 16, "start of index");
+        assert_eq!(boundary_at(&c, 112.0, 5.0), 9, "inside amount");
+        assert_eq!(boundary_at(&c, 2.0, 13.0), 0, "gap within work cell");
+        assert_eq!(boundary_at(&c, 160.0, 5.0), 12, "nearest cell end");
+    }
+
+    #[test]
+    fn staggered_columns_keep_hits_in_the_nearer_column() {
+        let c = lines(&[
+            ("left one", 0.0, 0.0),
+            ("left two", 0.0, 14.0),
+            ("left end", 0.0, 28.0),
+            ("right a", 200.0, 7.0),
+            ("right b", 200.0, 21.0),
+            ("right c", 200.0, 35.0),
+        ]);
+        assert_eq!(boundary_at(&c, 230.0, 20.0), 27);
+        assert!(boundary_at(&c, 270.0, 19.5) >= 24);
+        assert!(boundary_at(&c, 230.0, 34.0) >= 24);
+    }
+
+    #[test]
+    fn short_last_line_wins_when_pointer_is_past_its_end() {
+        let c = lines(&[("a long line", 0.0, 0.0), ("end.", 0.0, 14.0)]);
+        assert_eq!(boundary_at(&c, 300.0, 20.0), 15);
+    }
+
+    #[test]
+    fn a_spanning_caption_does_not_pull_neighbor_columns_together() {
+        let c = lines(&[
+            ("wide caption across both columns", 0.0, 0.0),
+            ("left body", 0.0, 16.0),
+            ("right body", 200.0, 16.0),
+            ("left next", 0.0, 30.0),
+            ("right next", 200.0, 30.0),
+        ]);
+        let start_right_body = c
+            .iter()
+            .position(|c| c.rect.x == 200.0 && c.rect.y == 16.0)
+            .unwrap();
+        assert_eq!(boundary_at(&c, 250.0, 20.0), start_right_body + 5);
+    }
+
+    #[test]
+    fn right_to_left_text_selects_from_the_right() {
+        let c: Vec<TextChar> = "שלום"
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| TextChar {
+                ch,
+                rect: RectPt {
+                    x: 30.0 - i as f32 * 10.0,
+                    y: 0.0,
+                    w: 10.0,
+                    h: 12.0,
+                },
+                line: 0,
+                vertical: false,
+            })
+            .collect();
+        assert_eq!(boundary_at(&c, 45.0, 5.0), 0);
+        assert_eq!(boundary_at(&c, 37.0, 5.0), 0);
+        assert_eq!(boundary_at(&c, 32.0, 5.0), 1);
+        assert_eq!(boundary_at(&c, 12.0, 5.0), 3);
+        assert_eq!(boundary_at(&c, -5.0, 5.0), 4);
+    }
+
+    #[test]
+    fn combining_marks_stay_with_their_letter() {
+        let mut c = lines(&[("e\u{301}x", 0.0, 0.0)]);
+        c[1].rect.x = 0.0;
+        c[1].rect.w = 0.0;
+        c[2].rect.x = 10.0;
+        assert_eq!(boundary_at(&c, 8.0, 5.0), 2);
+        assert_eq!(boundary_at(&c, 2.0, 5.0), 0);
+
+        let mut arabic = lines(&[("ب\u{064e}ت", 0.0, 0.0)]);
+        arabic[1].rect.x = 0.0;
+        arabic[1].rect.w = 0.0;
+        assert_eq!(boundary_at(&arabic, 8.0, 5.0), 2, "Arabic vowel mark");
+    }
+
+    #[test]
+    fn vertical_boundary_uses_column_then_top_to_bottom_gaps() {
+        let chars = vec![
+            TextChar {
+                ch: '甲',
+                rect: RectPt {
+                    x: 20.0,
+                    y: 10.0,
+                    w: 12.0,
+                    h: 12.0,
+                },
+                line: 0,
+                vertical: true,
+            },
+            TextChar {
+                ch: '乙',
+                rect: RectPt {
+                    x: 20.0,
+                    y: 24.0,
+                    w: 12.0,
+                    h: 12.0,
+                },
+                line: 0,
+                vertical: true,
+            },
+            TextChar {
+                ch: '丙',
+                rect: RectPt {
+                    x: 40.0,
+                    y: 10.0,
+                    w: 12.0,
+                    h: 12.0,
+                },
+                line: 1,
+                vertical: true,
+            },
+        ];
+        assert_eq!(boundary_at(&chars, 25.0, 12.0), 0);
+        assert_eq!(boundary_at(&chars, 25.0, 20.0), 1);
+        assert_eq!(boundary_at(&chars, 25.0, 32.0), 2);
+        assert_eq!(
+            boundary_at(&chars, 45.0, 12.0),
+            2,
+            "next column starts at its top"
+        );
+    }
+
+    #[test]
+    fn vertical_lines_work_downward_and_upward() {
+        let at = |ch, y| TextChar {
+            ch,
+            rect: RectPt {
+                x: 0.0,
+                y,
+                w: 8.0,
+                h: 6.0,
+            },
+            line: 0,
+            vertical: true,
+        };
+        let down = vec![at('a', 0.0), at('b', 6.0), at('c', 12.0)];
+        assert_eq!(boundary_at(&down, 4.0, 8.0), 1);
+        assert_eq!(boundary_at(&down, 4.0, 10.0), 2);
+        let up = vec![at('a', 12.0), at('b', 6.0), at('c', 0.0)];
+        assert_eq!(boundary_at(&up, 4.0, 8.0), 2);
+        assert_eq!(boundary_at(&up, 4.0, 17.0), 0);
+    }
+
+    #[test]
+    fn same_height_columns_choose_the_column_under_the_pointer() {
+        let chars = vec![
+            TextChar {
+                ch: 'a',
+                rect: RectPt {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 10.0,
+                    h: 12.0,
+                },
+                line: 0,
+                vertical: false,
+            },
+            TextChar {
+                ch: 'b',
+                rect: RectPt {
+                    x: 10.0,
+                    y: 0.0,
+                    w: 10.0,
+                    h: 12.0,
+                },
+                line: 0,
+                vertical: false,
+            },
+            TextChar {
+                ch: 'c',
+                rect: RectPt {
+                    x: 40.0,
+                    y: 0.0,
+                    w: 10.0,
+                    h: 12.0,
+                },
+                line: 1,
+                vertical: false,
+            },
+            TextChar {
+                ch: 'd',
+                rect: RectPt {
+                    x: 50.0,
+                    y: 0.0,
+                    w: 10.0,
+                    h: 12.0,
+                },
+                line: 1,
+                vertical: false,
+            },
+        ];
+        assert_eq!(boundary_at(&chars, 42.0, 5.0), 2);
+    }
+
     #[test]
     fn words_and_lines() {
         let c = sample();
@@ -564,6 +1003,14 @@ mod tests {
         assert_eq!(word_at(&c, 0), (0, 2));
         assert_eq!(line_at(&c, 1), (0, 5));
         assert_eq!(line_at(&c, 6), (5, 7));
+    }
+
+    #[test]
+    fn word_and_line_drag_grow_in_both_directions() {
+        let first = ((2, 3), (2, 5));
+        assert_eq!(grow_by_unit(first, ((2, 0), (2, 2))), ((2, 5), (2, 0)));
+        assert_eq!(grow_by_unit(first, ((2, 6), (2, 9))), ((2, 3), (2, 9)));
+        assert_eq!(grow_by_unit(first, first), first);
     }
 
     #[test]

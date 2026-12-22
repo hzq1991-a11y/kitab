@@ -903,6 +903,7 @@ impl Engine {
                     ch: c.ch,
                     rect: c.rect,
                     line: c.line as u32,
+                    vertical: false,
                 })
                 .collect())
         })

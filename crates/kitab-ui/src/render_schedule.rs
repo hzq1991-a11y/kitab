@@ -99,6 +99,9 @@ impl<K: Eq + Hash> Default for Pending<K> {
     }
 }
 impl<K: Eq + Hash> Pending<K> {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
     pub(crate) fn clear(&mut self) {
         for t in self.entries.values() {
             t.cancel();

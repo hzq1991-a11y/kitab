@@ -345,6 +345,7 @@ mod tests {
                         h: 12.0,
                     },
                     line: n as u32,
+                    vertical: false,
                 });
             }
             y += 14.0;
@@ -402,6 +403,7 @@ mod tests {
                     h: 9.0,
                 },
                 line,
+                vertical: false,
             });
         }
     }
@@ -587,6 +589,7 @@ mod tests {
                     h: 9.0,
                 },
                 line: 0,
+                vertical: false,
             });
         }
         assert_eq!(

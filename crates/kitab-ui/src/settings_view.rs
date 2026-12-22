@@ -915,6 +915,22 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
             st,
         ))
         .child(group(
+            "Infinite zoom (experimental)",
+            Some("Keeps the previous sharp tiles stretched while zooming at high magnification, then replaces them with clear tiles once the final scale settles. Zoom itself is continuous in the default reading view; this option adds a seamless preview for tiled pages and may use more graphics memory."),
+            well_row(
+                "Seamless tiled zoom (experimental)",
+                "Keeps older sharp tiles already in the bounded tile cache as a temporary preview while zooming at high magnification. Off by default.",
+                switch(
+                    "infinite-zoom",
+                    st.infinite_zoom,
+                    st,
+                    change(ws, |s: &mut Style| s.infinite_zoom = !s.infinite_zoom),
+                ),
+                st,
+            ),
+            st,
+        ))
+        .child(group(
             "Text contrast",
             Some("How solid and how thick page text comes out. Pages are often set in a Light face, and without hinting a one-pixel stem turns into two grey ones; these two curves put the ink back. Off leaves the page exactly as the file draws it."),
             div()
