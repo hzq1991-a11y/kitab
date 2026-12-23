@@ -326,6 +326,8 @@
   "Select all": "全选",
   "Fold all": "全部折叠",
   "Unfold all": "全部展开",
+  "Collapse all sections": "折叠全部目录",
+  "Expand all sections": "展开全部目录",
   "Save": "保存",
   "Back to book": "回到书",
   "Default size": "默认大小",

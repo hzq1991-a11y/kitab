@@ -155,8 +155,13 @@ pub struct Workspace {
     /// The contents list's rows, built when it changes, drawn as they
     /// scroll into view.
     toc_data: Option<Rc<TocData>>,
-    /// Bumped when a section is folded or unfolded.
-    toc_folds: u64,
+    /// Bumped when a section or every level is folded or unfolded.
+    toc_version: u64,
+    /// The showing document's outline has entries below its top level, so
+    /// the all-levels switch has something to fold.
+    toc_nested: bool,
+    /// Every section of the showing document's outline is open now.
+    toc_all_open: bool,
     /// The search field over Contents and Bookmarks.
     side_search: side_search::SideSearch,
     /// Frames in a row that panicked (the frame guard in `render`).
@@ -226,8 +231,8 @@ pub struct Workspace {
     restore_staging: bool,
     /// Tabs restored from the last session do not move up Recent until turned to.
     quiet_opens: Vec<PathBuf>,
-    /// Contents entries the reader folded or unfolded, per document.
-    toc_toggled: HashMap<PathBuf, HashSet<Vec<u16>>>,
+    /// Contents sections folded or unfolded, per document.
+    toc_folds: HashMap<PathBuf, TocFolds>,
     /// A setting picked from search: scrolled to and glowing.
     settings_found: Option<crate::settings_view::Found>,
     /// A dialog playing its exit (its id and serial) before it's dropped.
@@ -353,7 +358,9 @@ impl Workspace {
             toc_reader: None,
             toc_pages: Vec::new(),
             toc_data: None,
-            toc_folds: 0,
+            toc_version: 0,
+            toc_nested: false,
+            toc_all_open: false,
             side_search: side_search::SideSearch::new(cx),
             panics_in_row: 0,
             own_buttons: own_window_buttons(window),
@@ -387,7 +394,7 @@ impl Workspace {
             born: std::time::Instant::now(),
             restoring: false,
             restore_staging: false,
-            toc_toggled: HashMap::new(),
+            toc_folds: HashMap::new(),
             settings_found: None,
             modal_exit: None,
             modal_serials: std::collections::HashMap::new(),
@@ -1517,21 +1524,93 @@ struct TocRow {
     open: bool,
 }
 
+/// How a document's contents list is folded: the outline's own open flags
+/// (top-level entries open) until the reader folds a section or uses the
+/// all-levels switch.
+#[derive(Default)]
+struct TocFolds {
+    /// The level every section starts from: `None` follows the outline's own
+    /// flags, `Some(true)` opens every level and `Some(false)` closes every
+    /// level. A section the reader clicked is flipped from this.
+    every: Option<bool>,
+    /// Sections flipped from `every` (or the outline's flags), by tree key.
+    toggled: HashSet<Vec<u16>>,
+}
+
+impl TocFolds {
+    /// Whether an entry with entries under it is open. Leaves are never open.
+    fn is_open(&self, it: &OutlineItem, depth: usize, key: &[u16]) -> bool {
+        if it.children.is_empty() {
+            return false;
+        }
+        let base = match self.every {
+            Some(every) => every,
+            None => it.open || depth == 0,
+        };
+        base != self.toggled.contains(key)
+    }
+
+    /// Flip one section: a click on its chevron.
+    fn flip(&mut self, key: &[u16]) {
+        if !self.toggled.remove(key) {
+            self.toggled.insert(key.to_vec());
+        }
+    }
+
+    /// Open every level (`true`) or close every level (`false`), dropping the
+    /// individual flips the reader made before.
+    fn set_every(&mut self, open: bool) {
+        self.every = Some(open);
+        self.toggled.clear();
+    }
+
+    /// Whether every section shown now has its entries under it open. Stops
+    /// at the first closed section and keeps to flatten's depth and row limits.
+    fn all_open(&self, items: &[OutlineItem]) -> bool {
+        fn walk(
+            items: &[OutlineItem],
+            depth: usize,
+            key: &mut Vec<u16>,
+            folds: &TocFolds,
+            rows: &mut usize,
+        ) -> bool {
+            for (i, it) in items.iter().enumerate() {
+                key.push(i.min(u16::MAX as usize) as u16);
+                let kids = !it.children.is_empty();
+                let open = folds.is_open(it, depth, key);
+                *rows += 1;
+                let deeper = open && depth < 32 && *rows < 20_000;
+                let ok = !kids || open;
+                if !ok || (deeper && !walk(&it.children, depth + 1, key, folds, rows)) {
+                    key.pop();
+                    return false;
+                }
+                key.pop();
+            }
+            true
+        }
+        let mut rows = 0;
+        walk(items, 0, &mut Vec::new(), self, &mut rows)
+    }
+}
+
 /// Flatten the outline for the sidebar. An entry with entries under it is
-/// open as the file says (top-level entries open), unless the reader
-/// folded or unfolded it (`toggled`).
+/// open as the file says (top-level entries open) or as `folds` puts it (the
+/// all-levels switch and the reader's own folds).
 fn flatten(
     items: &[OutlineItem],
     depth: usize,
     key: &mut Vec<u16>,
-    toggled: Option<&HashSet<Vec<u16>>>,
+    folds: Option<&TocFolds>,
     out: &mut Vec<TocRow>,
 ) {
     for (i, it) in items.iter().enumerate() {
         key.push(i.min(u16::MAX as usize) as u16);
         let kids = !it.children.is_empty();
-        let flipped = toggled.is_some_and(|t| t.contains(key.as_slice()));
-        let open = kids && ((it.open || depth == 0) != flipped);
+        let open = match folds {
+            Some(folds) => folds.is_open(it, depth, key),
+            None => kids && (it.open || depth == 0),
+        };
         out.push(TocRow {
             depth,
             item: shallow(it),
@@ -1541,7 +1620,7 @@ fn flatten(
         });
         // Deep trees stop growing the list (AGENTS.md rule 5).
         if open && depth < 32 && out.len() < 20_000 {
-            flatten(&it.children, depth + 1, key, toggled, out);
+            flatten(&it.children, depth + 1, key, folds, out);
         }
         key.pop();
     }
@@ -2345,9 +2424,23 @@ impl Workspace {
         let tabs_here = st.tabs == TabsAt::Sidebar && st.shows_tabs();
         let tabs_panel = tabs_here.then(|| self.vertical_tabs(st, cx));
         let Some(reader) = reader.cloned() else {
+            self.toc_nested = false;
+            self.toc_all_open = false;
             // Home with tabs in the sidebar: only the open documents.
             return self.sidebar_frame(tabs_panel, None, st, cx);
         };
+        // What the contents header's all-levels switch shows for this
+        // document: whether it has nested entries and whether all are open.
+        let (nested, all_open) = {
+            let r = reader.read(cx);
+            let outline = r.outline();
+            let default = TocFolds::default();
+            let folds = self.toc_folds.get(&r.path).unwrap_or(&default);
+            let nested = outline.iter().any(|it| !it.children.is_empty());
+            (nested, nested && folds.all_open(outline))
+        };
+        self.toc_nested = nested;
+        self.toc_all_open = all_open;
         if self.side_pane == SidePane::Marks {
             let pane = self.marks_pane(&reader, st, cx);
             return self.sidebar_frame(tabs_panel, Some(pane), st, cx);
@@ -2377,7 +2470,7 @@ impl Workspace {
             outline: outline_hash(r.outline()),
             active: toc_active(&self.toc_pages, r.current_page() as u32),
             markdown: r.is_markdown(),
-            folds: self.toc_folds,
+            folds: self.toc_version,
             serial: self.sidebar_serial,
             style: self.style_serial,
             query: {
@@ -2430,7 +2523,7 @@ impl Workspace {
                     r.outline(),
                     0,
                     &mut Vec::new(),
-                    self.toc_toggled.get(&r.path),
+                    self.toc_folds.get(&r.path),
                     &mut rows,
                 );
             } else {
@@ -2489,6 +2582,23 @@ impl Workspace {
         .size_full()
         .py(px(8.0))
         .into_any_element()
+    }
+
+    /// The contents header's all-levels switch: open every level when some
+    /// section is closed, else close every level to the top of the outline.
+    fn toggle_toc_all(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = self.active_reader().cloned() else {
+            return;
+        };
+        if !self.toc_nested {
+            return;
+        }
+        let open = !self.toc_all_open;
+        let path = reader.read(cx).path.clone();
+        self.toc_folds.entry(path).or_default().set_every(open);
+        self.toc_all_open = open;
+        self.toc_version += 1;
+        cx.notify();
     }
 
     /// One row of the contents list; `first` is the first row in view.
@@ -2573,11 +2683,11 @@ impl Workspace {
                     .tip(if open { "Fold" } else { "Unfold" })
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         cx.stop_propagation();
-                        let set = ws.toc_toggled.entry(doc_path.clone()).or_default();
-                        if !set.remove(&key) {
-                            set.insert(key.clone());
+                        {
+                            let folds = ws.toc_folds.entry(doc_path.clone()).or_default();
+                            folds.flip(&key);
                         }
-                        ws.toc_folds += 1;
+                        ws.toc_version += 1;
                         cx.notify();
                     }))
                     .child(
@@ -3202,21 +3312,46 @@ impl Workspace {
                         }))
                 };
                 // A narrow sidebar keeps its buttons and drops the title (the
-                // ringed button says which pane it is).
-                let title = if self.sidebar_w < 236.0 {
+                // ringed button says which pane it is). The all-levels button
+                // makes room for one more control beside the pane buttons.
+                let title = if self.sidebar_w < 260.0 {
                     ""
                 } else {
                     pane.label()
                 };
+                let narrow_header = self.sidebar_w < 206.0;
+                let toc_nested = self.toc_nested;
+                let toc_all_open = self.toc_all_open;
                 let contents_head = heading(title)
                     .justify_between()
-                    .pr(px(8.0))
+                    .when(narrow_header, |h| h.pl(px(8.0)).pr(px(4.0)))
+                    .when(!narrow_header, |h| h.pr(px(8.0)))
                     .child(
                         div()
                             .flex()
                             .flex_none()
-                            .gap(px(2.0))
+                            .gap(px(if narrow_header { 0.0 } else { 2.0 }))
                             .ml_auto()
+                            .when(toc_nested, |d| {
+                                d.child(
+                                    icon_button(
+                                        "toc-all",
+                                        if toc_all_open {
+                                            "collapse-all"
+                                        } else {
+                                            "expand-all"
+                                        },
+                                        false,
+                                        st,
+                                    )
+                                    .tip(if toc_all_open {
+                                        "Collapse all sections"
+                                    } else {
+                                        "Expand all sections"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| ws.toggle_toc_all(cx))),
+                                )
+                            })
                             .child(pane_tab(SidePane::Contents, "outline", "Contents"))
                             .child(pane_tab(
                                 SidePane::Marks,
@@ -7704,6 +7839,120 @@ mod pin_tests {
         assert_eq!(toc_active(&pages, 50), Some(4));
         assert_eq!(toc_active(&[None, Some(2)], 1), None);
         assert_eq!(toc_active(&[], 1), None);
+    }
+
+    fn outline_item(
+        title: &str,
+        open: bool,
+        children: Vec<kitab_core::OutlineItem>,
+    ) -> kitab_core::OutlineItem {
+        kitab_core::OutlineItem {
+            title: title.into(),
+            page: Some(0),
+            uri: None,
+            open,
+            children,
+        }
+    }
+
+    /// A (closed by its own flag, open as a top-level entry) with A1 open
+    /// and A2 closed; B with a leaf.
+    fn nested_outline() -> Vec<kitab_core::OutlineItem> {
+        vec![
+            outline_item(
+                "A",
+                false,
+                vec![
+                    outline_item("A1", true, vec![outline_item("A1a", false, vec![])]),
+                    outline_item("A2", false, vec![outline_item("A2a", false, vec![])]),
+                ],
+            ),
+            outline_item("B", false, vec![outline_item("B1", false, vec![])]),
+        ]
+    }
+
+    /// Each shown row: title, has a section under it, is open.
+    fn flat(
+        tree: &[kitab_core::OutlineItem],
+        folds: Option<&super::TocFolds>,
+    ) -> Vec<(String, bool, bool)> {
+        let mut rows = Vec::new();
+        super::flatten(tree, 0, &mut Vec::new(), folds, &mut rows);
+        rows.iter()
+            .map(|r| (r.item.title.clone(), r.kids, r.open))
+            .collect()
+    }
+
+    fn shown(tree: &[kitab_core::OutlineItem], folds: Option<&super::TocFolds>) -> String {
+        flat(tree, folds)
+            .into_iter()
+            .map(|(title, _, _)| title)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn the_outline_follows_its_flags_until_folded() {
+        let tree = nested_outline();
+        let folds = super::TocFolds::default();
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A1a A2 B B1");
+        assert_eq!(
+            flat(&tree, Some(&folds))[3],
+            ("A2".into(), true, false),
+            "A2 starts closed from the outline's own flag"
+        );
+        assert!(!folds.all_open(&tree));
+        // A2 is the only closed section: unfolding it opens the whole tree.
+        let mut opened = super::TocFolds::default();
+        opened.flip(&[0, 1]);
+        assert_eq!(shown(&tree, Some(&opened)), "A A1 A1a A2 A2a B B1");
+        assert!(opened.all_open(&tree));
+        // Without folds of its own, the list follows the outline's flags.
+        assert_eq!(
+            flat(&tree, None),
+            flat(&tree, Some(&super::TocFolds::default()))
+        );
+    }
+
+    #[test]
+    fn the_levels_switch_opens_everything_then_closes_to_the_top() {
+        let tree = nested_outline();
+        let mut folds = super::TocFolds::default();
+        folds.set_every(true);
+        assert!(folds.all_open(&tree));
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A1a A2 A2a B B1");
+        folds.set_every(false);
+        assert!(!folds.all_open(&tree));
+        assert_eq!(shown(&tree, Some(&folds)), "A B");
+        assert_eq!(
+            flat(&tree, Some(&folds)),
+            vec![("A".into(), true, false), ("B".into(), true, false)]
+        );
+        // From the collapsed list a section still opens on its own.
+        folds.flip(&[0]);
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A2 B");
+        assert!(!folds.all_open(&tree));
+        folds.set_every(true);
+        assert!(folds.all_open(&tree));
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A1a A2 A2a B B1");
+    }
+
+    #[test]
+    fn one_fold_does_not_disturb_the_levels_baseline() {
+        let tree = nested_outline();
+        let mut folds = super::TocFolds::default();
+        folds.set_every(true);
+        folds.flip(&[0, 0]); // close A1
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A2 A2a B B1");
+        assert!(!folds.all_open(&tree));
+        folds.flip(&[0, 0]); // and open it again
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A1a A2 A2a B B1");
+        assert!(folds.all_open(&tree));
+        // The levels switch drops individual folds and sets every level.
+        folds.flip(&[0, 0]);
+        folds.set_every(true);
+        assert!(folds.all_open(&tree));
+        assert_eq!(shown(&tree, Some(&folds)), "A A1 A1a A2 A2a B B1");
     }
 
     #[test]

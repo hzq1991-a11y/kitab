@@ -17,6 +17,8 @@
   "Tab": "分頁",
   "Recent": "最近",
   "Contents": "目錄",
+  "Collapse all sections": "摺疊全部目錄",
+  "Expand all sections": "展開全部目錄",
   "Setting": "設定項目",
   "The kitab command is on. Open a new terminal to use it.": "kitab 命令已開啟。開啟新的終端機即可使用。",
   "The kitab command is off.": "kitab 命令已關閉。",
