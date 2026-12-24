@@ -111,6 +111,11 @@ const INDEX: &[(Section, &str, &str)] = &[
     ),
     (
         Section::Reading,
+        "Keep files unlocked",
+        "pdf file lock locked in use sharing memory reload refresh live auto update watch save",
+    ),
+    (
+        Section::Reading,
         "Smooth scrolling",
         "glide wheel mouse animation scroll inertia fluid refresh rate hz 120 144 165 fps frames",
     ),

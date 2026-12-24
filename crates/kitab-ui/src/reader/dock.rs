@@ -8,6 +8,7 @@
 
 use super::tools::{Click, ToolButton};
 use super::{Reader, ReaderEvent, Status};
+use crate::actions::*;
 use crate::icons::icon;
 use crate::motion;
 use crate::settings::DockAt;
@@ -519,6 +520,9 @@ impl Reader {
         st: &Style,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if b.icon.is_none() && b.text.ends_with(" %") {
+            return self.zoom_field(&b.text, upright, st, cx);
+        }
         let Some(icon_name) = b.icon else {
             return div()
                 .when(!upright, |d| d.min_w(px(46.0)))
@@ -555,6 +559,63 @@ impl Reader {
                 .into_any_element()
             }
         }
+    }
+
+    /// The page navigator's zoom percentage: click it to type an exact zoom.
+    /// Enter applies, Escape or clicking away cancels; 10% to 640%.
+    fn zoom_field(
+        &self,
+        label: &str,
+        upright: bool,
+        st: &Style,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editing = self.zoom_edit.is_some();
+        let typed = self.zoom_edit.clone().unwrap_or_default();
+        let shown = if editing {
+            if typed.is_empty() {
+                "—"
+            } else {
+                typed.as_str()
+            }
+        } else {
+            label
+        };
+        div()
+            .id("zoom-field")
+            .key_context(ZOOM_FIELD)
+            .track_focus(&self.zoom_focus)
+            .on_action(cx.listener(|r, _: &ConfirmPage, window, cx| r.confirm_zoom(window, cx)))
+            .on_action(cx.listener(|r, _: &CancelPage, window, cx| r.cancel_zoom(window, cx)))
+            .on_key_down(cx.listener(Self::on_key_zoom))
+            .on_click(cx.listener(|r, _, window, cx| {
+                if r.zoom_edit.is_none() {
+                    r.edit_zoom(window, cx);
+                }
+            }))
+            .when(!upright, |d| d.min_w(px(52.0)))
+            .when(upright, |d| d.w(px(36.0)).py(px(2.0)))
+            .h(px(28.0))
+            .px(px(4.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.0))
+            .text_size(px(if upright { 10.5 } else { 12.0 }))
+            .text_color(st.c(|c| c.text))
+            .cursor_text()
+            .border_1()
+            .border_color(if editing {
+                st.c(|c| c.accent)
+            } else {
+                st.ca(|c| c.line, 0.0)
+            })
+            .when(editing, |d| d.bg(st.c(|c| c.raised)).shadow(st.well()))
+            .when(!editing, |d| d.hover(|d| d.bg(st.c(|c| c.raised))))
+            .tip("Zoom: click to type a percentage (10–640 %)  Enter applies · Esc cancels")
+            .child(shown.to_string())
+            .into_any_element()
     }
 }
 

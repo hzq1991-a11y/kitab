@@ -469,7 +469,10 @@ impl Reader {
         // requested scale/generation semantics; the optional seamless mode
         // below only overlays older generations while its gesture is live.
         let (render_scale, cache_generation, ratio) = (scale, self.generation, 1.0_f32);
-        let (dw, dh) = ((w * render_scale).ceil() as u32, (h * render_scale).ceil() as u32);
+        let (dw, dh) = (
+            (w * render_scale).ceil() as u32,
+            (h * render_scale).ceil() as u32,
+        );
         let mut out = Vec::new();
         // Tiles shown from pixels in memory this frame (slimmed after it).
         let mut fresh = Vec::new();
@@ -500,16 +503,11 @@ impl Reader {
                     fresh.push(key);
                 }
                 out.push(
-                    super::raster::page_image(
-                        image,
-                        tw * ratio / sf,
-                        th * ratio / sf,
-                        px(0.0),
-                    )
-                    .absolute()
-                    .left(px(key.tx as f32 * TILE as f32 * ratio / sf))
-                    .top(px(key.ty as f32 * TILE as f32 * ratio / sf))
-                    .into_any_element(),
+                    super::raster::page_image(image, tw * ratio / sf, th * ratio / sf, px(0.0))
+                        .absolute()
+                        .left(px(key.tx as f32 * TILE as f32 * ratio / sf))
+                        .top(px(key.ty as f32 * TILE as f32 * ratio / sf))
+                        .into_any_element(),
                 );
             }
         }
@@ -545,10 +543,10 @@ impl Reader {
                     rect.h as f32 / sf / ratio,
                     px(0.0),
                 )
-                    .absolute()
-                    .left(px(rect.x as f32 / sf / ratio))
-                    .top(px(rect.y as f32 / sf / ratio))
-                    .into_any_element(),
+                .absolute()
+                .left(px(rect.x as f32 / sf / ratio))
+                .top(px(rect.y as f32 / sf / ratio))
+                .into_any_element(),
             );
         }
 
@@ -908,16 +906,29 @@ mod tests {
     #[test]
     fn older_tile_generations_remain_available_until_the_new_page_set_is_ready() {
         let mut tiles = Tiles::default();
-        let old = TileKey { generation: 3, ..key(0) };
-        let latest_old = TileKey { generation: 4, tx: 1, ..key(0) };
-        let current = TileKey { generation: 5, ..key(0) };
+        let old = TileKey {
+            generation: 3,
+            ..key(0)
+        };
+        let latest_old = TileKey {
+            generation: 4,
+            tx: 1,
+            ..key(0)
+        };
+        let current = TileKey {
+            generation: 5,
+            ..key(0)
+        };
         tiles.insert(old, image());
         tiles.insert(latest_old, image());
         tiles.wanted.insert(current);
         assert!(!tiles.page_tiles_ready(0, 5));
         let fallback = tiles.fallback_layers(0, 0, 5);
         assert_eq!(
-            fallback.iter().map(|(k, _)| k.generation).collect::<Vec<_>>(),
+            fallback
+                .iter()
+                .map(|(k, _)| k.generation)
+                .collect::<Vec<_>>(),
             vec![3, 4],
             "older layers are drawn in order, with the nearest generation on top"
         );

@@ -40,7 +40,18 @@ impl Reader {
     /// The buttons `tool` puts on a bar for this document; none when it
     /// doesn't apply here (Password outside a PDF, Two pages in Markdown).
     pub fn tool_buttons(&self, tool: Tool, cx: &App) -> Vec<ToolButton> {
-        if self.read_only && matches!(tool, Tool::Markup | Tool::Bookmark | Tool::Password | Tool::Print | Tool::Export | Tool::More | Tool::Open) {
+        if self.read_only
+            && matches!(
+                tool,
+                Tool::Markup
+                    | Tool::Bookmark
+                    | Tool::Password
+                    | Tool::Print
+                    | Tool::Export
+                    | Tool::More
+                    | Tool::Open
+            )
+        {
             return Vec::new();
         }
         let b = |k: usize, icon: &'static str, tip: &str, on: bool, click: Click| ToolButton {

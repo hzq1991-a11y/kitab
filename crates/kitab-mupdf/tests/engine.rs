@@ -499,6 +499,49 @@ fn missing_file_is_not_found() {
     );
 }
 
+#[test]
+fn released_pdf_snapshot_keeps_rendering_after_its_file_is_replaced() {
+    let dir = std::env::temp_dir().join(format!(
+        "kitab-released-pdf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("replace-me.pdf");
+    std::fs::copy(pdf("01-text-outline.pdf"), &path).unwrap();
+    let engine = Engine::new(2);
+
+    // In unlocked mode the file is read once and closed. Deleting it here
+    // would fail on Windows if MuPDF or a render helper still held a handle.
+    let (first, first_info) = engine
+        .open_released(&path, None, kitab_core::BookLayout::DEFAULT)
+        .unwrap();
+    assert_eq!(first_info.page_count, 40);
+    std::fs::remove_file(&path).expect("no open file handle may remain after the snapshot is read");
+    let page = engine.render(first, request(0, 0.6)).unwrap().unwrap();
+    assert!(ink_ratio(&page) > 0.0);
+
+    // A new file at the same path is read afresh; the old snapshot is still
+    // independent until its document is closed.
+    std::fs::copy(pdf("02-mixed-page-sizes.pdf"), &path).unwrap();
+    let (second, second_info) = engine
+        .open_released(&path, None, kitab_core::BookLayout::DEFAULT)
+        .unwrap();
+    assert_eq!(second_info.page_count, 6);
+    assert_ne!(second, first);
+    let old_page = engine.render(first, request(0, 0.6)).unwrap().unwrap();
+    assert_eq!(old_page.width, page.width);
+    let new_page = engine.render(second, request(0, 0.6)).unwrap().unwrap();
+    assert!(ink_ratio(&new_page) > 0.0);
+
+    engine.close(first);
+    engine.close(second);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Several documents at once, each pinned to its own worker, rendered from
 /// several caller threads.
 #[test]

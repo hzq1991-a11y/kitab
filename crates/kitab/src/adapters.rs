@@ -98,6 +98,29 @@ impl DocEngine for MupdfEngine {
         Ok((h, info))
     }
 
+    fn open_styled_released(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        style: kitab_core::BookStyle,
+        release_file: bool,
+    ) -> Result<(DocHandle, DocInfo), OpenError> {
+        let layout = kitab_core::BookLayout {
+            style,
+            ..kitab_core::BookLayout::DEFAULT
+        };
+        let (id, info) = if release_file {
+            self.engine.open_released(path, password, layout)?
+        } else {
+            self.engine.open_with(path, password, layout)?
+        };
+        let h = self.next.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut ids) = self.ids.lock() {
+            ids.insert(h, id);
+        }
+        Ok((h, info))
+    }
+
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String> {
         let id = self.id(doc).ok_or("document is closed")?;
         self.engine.render(id, req)
@@ -1651,10 +1674,8 @@ mod tests {
 
     #[test]
     fn a_restored_tab_stays_off_recent_until_turned_to() {
-        let dir = std::env::temp_dir().join(format!(
-            "kitab-adapters-history-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kitab-adapters-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let path = fixture();

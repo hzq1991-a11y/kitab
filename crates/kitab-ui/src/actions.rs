@@ -150,6 +150,8 @@ pub const READER: &str = "Reader";
 pub const WORKSPACE: &str = "Workspace";
 pub const PROMPT: &str = "PasswordPrompt";
 pub const PAGE_FIELD: &str = "PageField";
+/// The editable zoom percentage in the page navigator.
+pub const ZOOM_FIELD: &str = "ZoomField";
 pub const FIND_BAR: &str = "FindBar";
 /// The Markdown editor: typing keys are text here, not reader shortcuts.
 pub const MD_EDITOR: &str = "MdEditor";
@@ -246,6 +248,8 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         key("alt-right", HistoryForward, r),
         key("enter", ConfirmPage, Some(PAGE_FIELD)),
         key("escape", CancelPage, Some(PAGE_FIELD)),
+        key("enter", ConfirmPage, Some(ZOOM_FIELD)),
+        key("escape", CancelPage, Some(ZOOM_FIELD)),
         // Markdown
         key("ctrl-e", ToggleEdit, r),
         // Select and copy
@@ -398,6 +402,13 @@ pub fn bind_default_keys(cx: &mut App) {
         keys.iter()
             .filter(|k| !matches!(k.as_str(), "enter" | "escape"))
             .map(|k| key(k, NoAction, Some(PROMPT))),
+    );
+    // Typing a zoom percentage: digits and a decimal point edit the field;
+    // Enter applies and Escape cancels (bound above).
+    cx.bind_keys(
+        keys.iter()
+            .filter(|k| !matches!(k.as_str(), "enter" | "escape"))
+            .map(|k| key(k, NoAction, Some(ZOOM_FIELD))),
     );
     cx.bind_keys(
         [

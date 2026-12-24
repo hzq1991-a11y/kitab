@@ -44,11 +44,11 @@
 pub mod cli_ops;
 mod comic;
 pub mod compress;
-mod djvu;
-mod doc;
-mod display_lists;
 #[cfg(test)]
 mod display_list_tests;
+mod display_lists;
+mod djvu;
+mod doc;
 pub mod export;
 mod source;
 pub use source::{open_first_page, reads_itself, register as register_handlers, zip_reads_itself};
@@ -112,6 +112,8 @@ const CRASHES_BEFORE_QUARANTINE: u32 = 2;
 
 /// Workers besides its own that may render a document's pages.
 const RENDER_HELPERS: usize = 3;
+/// Largest PDF loaded into memory for "keep files unlocked".
+pub const MAX_UNLOCKED_BYTES: u64 = 512 << 20;
 
 /// An open document. Ids are never reused within one [`Engine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -145,6 +147,9 @@ struct DocEntry {
     /// To open the file again on a helper. The password stays in memory only
     /// and is dropped with the document (AGENTS.md rule 13).
     path: PathBuf,
+    /// A PDF opened for "keep files unlocked": bytes parsed instead of a
+    /// long-lived file handle. Render helpers parse from this same snapshot.
+    bytes: Option<Arc<[u8]>>,
     password: Option<String>,
     page_count: u32,
     /// The layout a book is at; helpers open it the same way.
@@ -441,6 +446,7 @@ impl Engine {
                 worker,
                 helpers: self.helpers_for(worker),
                 path: keep_path,
+                bytes: None,
                 password: keep_password,
                 page_count: info.page_count,
                 layout,
@@ -449,7 +455,85 @@ impl Engine {
                 cache_epoch: Arc::new(AtomicU64::new(0)),
                 operations: Arc::new(RwLock::new(())),
                 display_lists: self.display_lists_enabled
-                    && info.format == kitab_core::Format::Pdf && !info.reflowable,
+                    && info.format == kitab_core::Format::Pdf
+                    && !info.reflowable,
+                closed: Arc::new(AtomicBool::new(false)),
+                form: Vec::new(),
+            },
+        );
+        Ok((id, info))
+    }
+
+    /// Open a PDF without keeping the file open. Its bytes are read once and
+    /// then closed; the document and every render helper parse that snapshot
+    /// in memory. Other formats, and PDFs over [`MAX_UNLOCKED_BYTES`], use the
+    /// ordinary file path (the latter returns an error so the setting never
+    /// silently holds a file open).
+    pub fn open_released(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        layout: BookLayout,
+    ) -> Result<(DocId, DocInfo), OpenError> {
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            return self.open_with(path, password, layout);
+        }
+        let meta = match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return Err(OpenError::Unsupported),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(OpenError::NotFound),
+            Err(e) => return Err(OpenError::Failed(e.to_string())),
+        };
+        if meta.len() > MAX_UNLOCKED_BYTES {
+            return Err(OpenError::Failed(format!(
+                "This PDF is larger than {} MB. Turn off Keep files unlocked in Settings to open it.",
+                MAX_UNLOCKED_BYTES >> 20
+            )));
+        }
+        let bytes: Arc<[u8]> = std::fs::read(path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    OpenError::NotFound
+                } else {
+                    OpenError::Failed(e.to_string())
+                }
+            })?
+            .into();
+        let id = DocId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let worker = self.pick_worker();
+        let path: PathBuf = path.to_path_buf();
+        let password = password.map(str::to_string);
+        let (keep_bytes, parse_bytes) = (Arc::clone(&bytes), bytes);
+        let (keep_path, keep_password) = (path.clone(), password.clone());
+        let opened = self
+            .call(worker, None, move |state| {
+                let (doc, info) = doc::open_pdf_bytes(&parse_bytes, password.as_deref(), layout)?;
+                state.docs.insert(id, DocSlot { doc, crashes: 0 });
+                Ok(info)
+            })
+            .map_err(OpenError::Failed)?;
+        let info: DocInfo = opened?;
+        lock(&self.docs).insert(
+            id,
+            DocEntry {
+                worker,
+                helpers: self.helpers_for(worker),
+                path: keep_path,
+                bytes: Some(keep_bytes),
+                password: keep_password,
+                page_count: info.page_count,
+                layout,
+                generation: Arc::new(AtomicU64::new(0)),
+                revision: Arc::new(AtomicU64::new(0)),
+                cache_epoch: Arc::new(AtomicU64::new(0)),
+                operations: Arc::new(RwLock::new(())),
+                display_lists: self.display_lists_enabled
+                    && info.format == kitab_core::Format::Pdf
+                    && !info.reflowable,
                 closed: Arc::new(AtomicBool::new(false)),
                 form: Vec::new(),
             },
@@ -477,6 +561,7 @@ impl Engine {
             usize,
             bool,
             PathBuf,
+            Option<Arc<[u8]>>,
             Option<String>,
             BookLayout,
             Vec<kitab_core::FieldEdit>,
@@ -503,6 +588,7 @@ impl Engine {
             best,
             helper,
             e.path.clone(),
+            e.bytes.clone(),
             e.password.clone(),
             e.layout,
             // Only a helper might open the file afresh and need them.
@@ -571,7 +657,11 @@ impl Engine {
         revision: u64,
         stale: impl Fn() -> bool + Send + Clone + 'static,
     ) -> Result<ScreenList, String> {
-        let key = display_lists::Key { doc: id, revision, page };
+        let key = display_lists::Key {
+            doc: id,
+            revision,
+            page,
+        };
         match self.display_lists.acquire(key, &stale) {
             display_lists::Acquired::Cancelled => {
                 display_lists::trace("wait_cancel", Some(key));
@@ -585,7 +675,9 @@ impl Engine {
                 display_lists::trace("build", Some(key));
                 let cancelled = stale.clone();
                 let recorded = self.with_doc(id, move |doc| {
-                    if cancelled() { return Ok(RecordOutcome::Cancelled); }
+                    if cancelled() {
+                        return Ok(RecordOutcome::Cancelled);
+                    }
                     let cookie = mupdf::Cookie::new().map_err(|e| e.to_string())?;
                     let watch = ffi::cookie_addr(&cookie)
                         .map(|addr| abort::watch_render(addr, Box::new(cancelled.clone())));
@@ -593,7 +685,9 @@ impl Engine {
                     let aborted = watch.as_ref().is_some_and(abort::Watch::aborted);
                     // The watch must go before the cookie (also on error).
                     drop(watch);
-                    if aborted || cancelled() { return Ok(RecordOutcome::Cancelled); }
+                    if aborted || cancelled() {
+                        return Ok(RecordOutcome::Cancelled);
+                    }
                     // A recording that raised recoverable errors may be partial.
                     // Draw this request the old way rather than cache its pixels.
                     if cookie.incomplete() || cookie.errors() > 0 {
@@ -633,7 +727,11 @@ impl Engine {
                     RecordOutcome::Ready(list) => {
                         let result = ticket.publish(list, stale);
                         display_lists::trace(
-                            if result.is_some() { "complete" } else { "publish_cancel" },
+                            if result.is_some() {
+                                "complete"
+                            } else {
+                                "publish_cancel"
+                            },
                             Some(key),
                         );
                         Ok(match result {
@@ -658,30 +756,47 @@ impl Engine {
         }
         let (operations, revision, closed, use_list, cache_epoch, resource_epoch) = {
             let docs = lock(&self.docs);
-            let Some(entry) = docs.get(&doc) else { return Ok(None); };
-            (entry.operations.clone(), entry.revision.clone(), entry.closed.clone(),
+            let Some(entry) = docs.get(&doc) else {
+                return Ok(None);
+            };
+            (
+                entry.operations.clone(),
+                entry.revision.clone(),
+                entry.closed.clone(),
                 mode == RenderMode::Screen && entry.display_lists,
-                entry.cache_epoch.clone(), entry.cache_epoch.load(Ordering::Acquire))
+                entry.cache_epoch.clone(),
+                entry.cache_epoch.load(Ordering::Acquire),
+            )
         };
         let _operation = operations.read().unwrap_or_else(PoisonError::into_inner);
         // Waiting for a shared recording and the recording itself are renders
         // too: background search must not treat them as idle time.
         let _rendering = RenderingGauge::enter(&self.rendering);
         let content_revision = revision.load(Ordering::Acquire);
-        let stale = move || closed.load(Ordering::Acquire)
-            || (mode == RenderMode::Screen && cache_epoch.load(Ordering::Acquire) != resource_epoch)
-            || revision.load(Ordering::Acquire) != content_revision || stale();
-        if stale() { return Ok(None); }
+        let stale = move || {
+            closed.load(Ordering::Acquire)
+                || (mode == RenderMode::Screen
+                    && cache_epoch.load(Ordering::Acquire) != resource_epoch)
+                || revision.load(Ordering::Acquire) != content_revision
+                || stale()
+        };
+        if stale() {
+            return Ok(None);
+        }
         let recorded = if use_list {
             let list = match self.screen_list(doc, req.page, content_revision, stale.clone())? {
                 ScreenList::Ready(list) => Some(list),
                 ScreenList::Direct => None,
                 ScreenList::Cancelled => return Ok(None),
             };
-            if stale() { return Ok(None); }
+            if stale() {
+                return Ok(None);
+            }
             list
-        } else { None };
-        let (worker, helper, path, password, layout, form) = match self.render_worker(doc) {
+        } else {
+            None
+        };
+        let (worker, helper, path, bytes, password, layout, form) = match self.render_worker(doc) {
             Ok(worker) => worker,
             Err(_) if stale() => return Ok(None),
             Err(error) => return Err(error),
@@ -694,8 +809,12 @@ impl Engine {
                 return Ok::<_, String>(None);
             }
             if recorded.is_none() && helper && !state.docs.contains_key(&doc) {
-                let mut opened = doc::open_doc(&path, password.as_deref(), layout)
-                    .map_err(|e| format!("a render helper could not open the file: {e:?}"))?;
+                let mut opened = if let Some(bytes) = bytes.as_deref() {
+                    doc::open_pdf_bytes(bytes, password.as_deref(), layout).map(|(doc, _)| doc)
+                } else {
+                    doc::open_doc(&path, password.as_deref(), layout)
+                }
+                .map_err(|e| format!("a render helper could not open the file: {e:?}"))?;
                 // The form as the reader has filled it in so far.
                 let pages = opened.page_count;
                 if let doc::Handle::Pdf(pdf) = &mut opened.pdf {
@@ -724,7 +843,9 @@ impl Engine {
                 .map(|addr| abort::watch_render(addr, Box::new(stale_on_worker.clone())));
             let bitmap = match &recorded {
                 Some(list) => doc::replay(list, &req, cookie.as_ref()),
-                None => state.docs.get(&doc)
+                None => state
+                    .docs
+                    .get(&doc)
                     .ok_or_else(|| "the document was closed".to_string())
                     .and_then(|slot| doc::render(&slot.doc, &req, cookie.as_ref(), mode)),
             };
@@ -822,10 +943,16 @@ impl Engine {
         let (operations, revision, closed) = {
             let docs = lock(&self.docs);
             let entry = docs.get(&doc).ok_or("the document is not open")?;
-            (entry.operations.clone(), entry.revision.clone(), entry.closed.clone())
+            (
+                entry.operations.clone(),
+                entry.revision.clone(),
+                entry.closed.clone(),
+            )
         };
         let _operation = operations.write().unwrap_or_else(PoisonError::into_inner);
-        if closed.load(Ordering::Acquire) { return Err("the document was closed".into()); }
+        if closed.load(Ordering::Acquire) {
+            return Err("the document was closed".into());
+        }
         // Invalidate even on failure: MuPDF may have changed a value before an
         // appearance update reported an error. Linked fields may span pages.
         revision.fetch_add(1, Ordering::AcqRel);
@@ -999,7 +1126,9 @@ impl Engine {
     pub fn release_helpers(&self, doc: DocId) {
         let helpers = {
             let docs = lock(&self.docs);
-            let Some(entry) = docs.get(&doc) else { return; };
+            let Some(entry) = docs.get(&doc) else {
+                return;
+            };
             entry.cache_epoch.fetch_add(1, Ordering::AcqRel);
             self.display_lists.clear_doc(doc);
             entry.helpers.clone()

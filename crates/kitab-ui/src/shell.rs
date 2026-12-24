@@ -15,11 +15,12 @@ use crate::settings_view::{self, HexState, Section, SystemInfo};
 use crate::style::Style;
 use crate::tooltip::Tip;
 use gpui::{
-    AnimationExt, AnyElement, App, AppContext, ClipboardItem, Context, ElementId, Entity,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowControlArea, anchored, deferred, div, point, prelude::FluentBuilder, px, svg,
+    AnimationExt, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, DragMoveEvent,
+    ElementId, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
+    PathPromptOptions, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowControlArea, anchored, deferred, div, fill, point,
+    prelude::FluentBuilder, px, size, svg,
 };
 use kitab_core::{OutlineItem, ZoomMode};
 use kitab_theme::{Accent, AccentPreset, Theme};
@@ -157,6 +158,11 @@ pub struct Workspace {
     toc_data: Option<Rc<TocData>>,
     /// Bumped when a section or every level is folded or unfolded.
     toc_version: u64,
+    /// Vertical scroll offset of the contents list.
+    toc_scroll: gpui::UniformListScrollHandle,
+    /// Pointer grab inside the contents scrollbar's thumb, in pixels from its
+    /// top edge. Kept while dragging.
+    toc_grab: Option<f32>,
     /// The showing document's outline has entries below its top level, so
     /// the all-levels switch has something to fold.
     toc_nested: bool,
@@ -239,6 +245,8 @@ pub struct Workspace {
     modal_exit: Option<(&'static str, u64)>,
     /// Each dialog's serial as last drawn, to tell a reopened one from one leaving.
     modal_serials: std::collections::HashMap<&'static str, u64>,
+    /// A reader shortcut is being relayed from the window: don't bounce it back.
+    reader_relay: bool,
     /// Where the Settings body is scrolled; each section starts at the top.
     settings_scroll: gpui::ScrollHandle,
     /// The window may close now: unsaved changes were saved or let go.
@@ -359,6 +367,8 @@ impl Workspace {
             toc_pages: Vec::new(),
             toc_data: None,
             toc_version: 0,
+            toc_scroll: gpui::UniformListScrollHandle::new(),
+            toc_grab: None,
             toc_nested: false,
             toc_all_open: false,
             side_search: side_search::SideSearch::new(cx),
@@ -366,7 +376,10 @@ impl Workspace {
             own_buttons: own_window_buttons(window),
             crashed: false,
             style_serial: 0,
-            _style_watch: cx.observe_global::<Style>(|ws, _| ws.style_serial += 1),
+            _style_watch: cx.observe_global::<Style>(|ws, cx| {
+                ws.style_serial += 1;
+                ws.apply_file_access_mode(cx);
+            }),
             side_pane: SidePane::Contents,
             home_serial: 0,
             booted: false,
@@ -398,6 +411,7 @@ impl Workspace {
             settings_found: None,
             modal_exit: None,
             modal_serials: std::collections::HashMap::new(),
+            reader_relay: false,
             settings_scroll: gpui::ScrollHandle::new(),
             close_anyway: false,
             quit_after: false,
@@ -1250,6 +1264,15 @@ impl Workspace {
         }
     }
 
+    /// "Keep files unlocked" can be switched while a PDF is already open:
+    /// re-read the showing fixed PDFs in the new mode instead of holding the
+    /// old file handle until the tab is closed.
+    fn apply_file_access_mode(&mut self, cx: &mut Context<Self>) {
+        for tab in self.tabs.clone() {
+            tab.update(cx, |r, cx| r.apply_file_access_mode(cx));
+        }
+    }
+
     fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active.is_some() {
             self.home_serial += 1;
@@ -1522,6 +1545,19 @@ struct TocRow {
     /// It has entries under it, which `open` shows.
     kids: bool,
     open: bool,
+}
+
+/// Marker payload for a scrollbar drag. GPUI keeps delivering drag-move
+/// events after the pointer leaves the scrollbar's narrow hitbox.
+struct TocScrollDrag;
+
+/// An invisible drag preview: the outline itself shows the scroll position.
+struct TocScrollGhost;
+
+impl Render for TocScrollGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// How a document's contents list is folded: the outline's own open flags
@@ -2564,24 +2600,197 @@ impl Workspace {
             stagger: st.animations && self.sidebar_serial > 0,
             serial: self.sidebar_serial,
         }));
-        gpui::uniform_list(
-            "toc-list",
-            count,
-            cx.processor(|ws, range: std::ops::Range<usize>, _, cx| {
-                let Some(d) = ws.toc_data.clone() else {
-                    return Vec::new();
-                };
-                let st = Style::get(cx).clone();
-                let first = range.start;
-                range
-                    .filter(|&ix| ix < d.rows.len())
-                    .map(|ix| ws.toc_row(&d, ix, first, &st, cx))
-                    .collect()
-            }),
-        )
-        .size_full()
-        .py(px(8.0))
-        .into_any_element()
+        div()
+            .relative()
+            .size_full()
+            .child(
+                gpui::uniform_list(
+                    "toc-list",
+                    count,
+                    cx.processor(|ws, range: std::ops::Range<usize>, _, cx| {
+                        let Some(d) = ws.toc_data.clone() else {
+                            return Vec::new();
+                        };
+                        let st = Style::get(cx).clone();
+                        let first = range.start;
+                        range
+                            .filter(|&ix| ix < d.rows.len())
+                            .map(|ix| ws.toc_row(&d, ix, first, &st, cx))
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.toc_scroll.clone())
+                .size_full()
+                .py(px(8.0)),
+            )
+            .child(self.toc_scrollbar(st, cx))
+            .into_any_element()
+    }
+
+    /// The contents list's own scrollbar. It only paints (and accepts a
+    /// drag) when the outline is taller than the sidebar, so short contents
+    /// lists keep their clean right edge.
+    fn toc_scrollbar(&self, st: &Style, cx: &mut Context<Self>) -> AnyElement {
+        let handle = self.toc_scroll.0.borrow().base_handle.clone();
+        let paint_handle = handle.clone();
+        let track_color = st.ca(|c| c.text, 0.07);
+        let thumb_color = st.ca(|c| c.muted, 0.52);
+        div()
+            .id("toc-scrollbar")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(10.0))
+            .cursor_pointer()
+            .on_drag(TocScrollDrag, |_, _, _, cx| cx.new(|_| TocScrollGhost))
+            .on_drag_move(cx.listener(Self::toc_scrollbar_drag_move))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::toc_scrollbar_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::toc_scrollbar_up))
+            .on_scroll_wheel(cx.listener(Self::toc_scrollbar_wheel))
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let Some((_, track, track_top, thumb, thumb_top)) =
+                            toc_scrollbar_metrics(&paint_handle, bounds)
+                        else {
+                            return;
+                        };
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(4.0), px(track_top)),
+                                    size(px(3.0), px(track)),
+                                ),
+                                track_color,
+                            )
+                            .corner_radii(px(1.5)),
+                        );
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(2.5), px(thumb_top)),
+                                    size(px(6.0), px(thumb)),
+                                ),
+                                thumb_color,
+                            )
+                            .corner_radii(px(3.0)),
+                        );
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    fn toc_scrollbar_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.toc_scroll.0.borrow().base_handle.clone();
+        let bounds = handle.bounds();
+        let Some((max, track, track_top, thumb, thumb_top)) =
+            toc_scrollbar_metrics(&handle, bounds)
+        else {
+            return;
+        };
+        let y = f32::from(e.position.y);
+        let grab = if y >= thumb_top && y <= thumb_top + thumb {
+            // Keep the exact point on the thumb under the pointer.
+            y - thumb_top
+        } else {
+            // A click on the track centres the thumb on the pointer.
+            thumb / 2.0
+        };
+        self.toc_grab = Some(grab);
+        self.toc_scrollbar_to(y, grab, &handle, track_top, track, thumb, max, cx);
+        cx.stop_propagation();
+    }
+
+    fn toc_scrollbar_drag_move(
+        &mut self,
+        e: &DragMoveEvent<TocScrollDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grab) = self.toc_grab else {
+            return;
+        };
+        let handle = self.toc_scroll.0.borrow().base_handle.clone();
+        let bounds = handle.bounds();
+        if let Some((max, track, track_top, thumb, _)) = toc_scrollbar_metrics(&handle, bounds) {
+            self.toc_scrollbar_to(
+                f32::from(e.event.position.y),
+                grab,
+                &handle,
+                track_top,
+                track,
+                thumb,
+                max,
+                cx,
+            );
+        }
+    }
+
+    fn toc_scrollbar_to(
+        &mut self,
+        pointer_y: f32,
+        grab: f32,
+        handle: &gpui::ScrollHandle,
+        track_top: f32,
+        track: f32,
+        thumb: f32,
+        max: f32,
+        cx: &mut Context<Self>,
+    ) {
+        handle.set_offset(point(
+            px(0.0),
+            px(toc_scrollbar_offset(
+                pointer_y, track_top, track, thumb, grab, max,
+            )),
+        ));
+        self.notify_toc_scrolled(cx);
+    }
+
+    fn toc_scrollbar_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.toc_grab.take().is_some() {
+            self.notify_toc_scrolled(cx);
+        }
+    }
+
+    fn toc_scrollbar_wheel(
+        &mut self,
+        e: &gpui::ScrollWheelEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.toc_scroll.0.borrow().base_handle.clone();
+        let max = f32::from(handle.max_offset().height);
+        if max <= 0.5 {
+            return;
+        }
+        let d = f32::from(e.delta.pixel_delta(px(20.0)).y);
+        if d == 0.0 {
+            return;
+        }
+        let mut at = handle.offset();
+        at.y = px((f32::from(at.y) + d).clamp(-max, 0.0));
+        handle.set_offset(at);
+        cx.stop_propagation();
+        self.notify_toc_scrolled(cx);
+    }
+
+    /// The contents list lives in a cached [`TocView`], independently of its
+    /// parent. A [`ScrollHandle`](gpui::ScrollHandle) only stores an offset, so
+    /// after the custom scrollbar moves it, mark the owning view dirty too.
+    /// Repainting then does not depend on an unrelated hover or parent change
+    /// happening to refresh the cached list and thumb.
+    fn notify_toc_scrolled(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.toc_view {
+            view.update(cx, |_, cx| cx.notify());
+        }
+        // Ensure the window schedules a frame even if the cached child has
+        // not finished its first render yet.
+        cx.notify();
     }
 
     /// The contents header's all-levels switch: open every level when some
@@ -4321,6 +4530,56 @@ fn toc_active(pages: &[Option<u32>], current: u32) -> Option<usize> {
     pages.iter().rposition(|p| p.is_some_and(|p| p <= current))
 }
 
+/// Return `(max offset, track height, track top, thumb height, thumb top)` in
+/// window pixels for the contents list's scrollbar, when the list overflows.
+fn toc_scrollbar_metrics(
+    handle: &gpui::ScrollHandle,
+    bounds: gpui::Bounds<Pixels>,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    toc_scrollbar_geometry(
+        f32::from(handle.max_offset().height),
+        f32::from(handle.offset().y),
+        bounds,
+    )
+}
+
+/// The scrollbar layout as plain numbers, separated from the GPUI handle so
+/// its edges and drag mapping can be checked without a window.
+fn toc_scrollbar_geometry(
+    max: f32,
+    offset_y: f32,
+    bounds: gpui::Bounds<Pixels>,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let height = f32::from(bounds.size.height);
+    if max <= 0.5 || height <= 10.0 {
+        return None;
+    }
+    let track = (height - 8.0).max(1.0);
+    let visible = (height / (height + max)).clamp(0.0, 1.0);
+    let thumb = (track * visible).clamp(28.0_f32.min(track), track);
+    let progress = (-offset_y / max).clamp(0.0, 1.0);
+    let track_top = f32::from(bounds.origin.y) + 4.0;
+    let thumb_top = track_top + (track - thumb) * progress;
+    Some((max, track, track_top, thumb, thumb_top))
+}
+
+/// Where the list should scroll for a pointer at `pointer_y` holding the
+/// thumb `grab` pixels below its top. The thumb travels `track - thumb`
+/// pixels, not the whole track. A click outside the thumb uses
+/// `grab = thumb / 2`, which centres the thumb on the pointer.
+fn toc_scrollbar_offset(
+    pointer_y: f32,
+    track_top: f32,
+    track: f32,
+    thumb: f32,
+    grab: f32,
+    max: f32,
+) -> f32 {
+    let travel = (track - thumb).max(f32::EPSILON);
+    let fraction = ((pointer_y - grab - track_top) / travel).clamp(0.0, 1.0);
+    -fraction * max
+}
+
 /// An outline entry without the entries under it, for a row of the list
 /// (`..it.clone()` would copy the whole subtree only to drop it).
 pub(super) fn shallow(it: &OutlineItem) -> OutlineItem {
@@ -4479,6 +4738,8 @@ impl Workspace {
         debug_panic();
         self.own_buttons = own_window_buttons(window);
         let st = Style::get(cx).clone();
+        #[cfg(debug_assertions)]
+        self.debug_drive_toc_scroll(cx);
         kitab_os::trace::mark("frame");
         if let Some(last) = &self.ui_trace {
             let now = std::time::Instant::now();
@@ -4682,6 +4943,7 @@ impl Workspace {
             });
         }
         let overlays = self.overlays(&st, window, cx);
+        let reader_keys = self.reader_keys_free();
         self.booted = true;
         if std::mem::take(&mut self.focus_check) {
             // The click may have focused a button that is no tab stop any
@@ -4695,9 +4957,20 @@ impl Workspace {
                 });
             });
         }
-        div()
+        macro_rules! reader_action {
+            ($root:expr, $action:ty) => {
+                $root.on_action(cx.listener(|ws, action: &$action, window, cx| {
+                    ws.reader_action(action, window, cx)
+                }))
+            };
+        }
+        let root = div()
             .id("workspace")
-            .key_context(WORKSPACE)
+            .key_context(if reader_keys {
+                "Workspace Reader"
+            } else {
+                "Workspace"
+            })
             .track_focus(&self.focus)
             // Any input means someone is reading (reading time, library_ui.rs).
             .capture_key_down(cx.listener(|ws, _: &gpui::KeyDownEvent, _, _| ws.note_input()))
@@ -4721,9 +4994,13 @@ impl Workspace {
             .on_action(cx.listener(|ws, _: &menu_bar::Quit, window, cx| ws.quit(window, cx)))
             // Esc that nothing on the page wanted: out of Focus mode.
             .on_action(
-                cx.listener(|ws, _: &crate::actions::ClearSelection, _, cx| {
-                    if Style::get(cx).minimal {
-                        ws.toggle_minimal(cx);
+                cx.listener(|ws, action: &crate::actions::ClearSelection, window, cx| {
+                    if ws.reader_relay || ws.active_reader().is_none() {
+                        if Style::get(cx).minimal {
+                            ws.toggle_minimal(cx);
+                        }
+                    } else {
+                        ws.reader_action(action, window, cx);
                     }
                 }),
             )
@@ -4746,7 +5023,13 @@ impl Workspace {
             .on_action(cx.listener(|ws, _: &OpenFile, window, cx| ws.open_dialog(window, cx)))
             .on_action(cx.listener(|ws, _: &CopyFilePath, _, cx| ws.copy_file_path(cx)))
             .on_action(cx.listener(|ws, _: &ImagesToPdf, window, cx| ws.images_to_pdf(window, cx)))
-            .on_action(cx.listener(|ws, _: &MoveToTrash, window, cx| ws.trash_key(window, cx)))
+            .on_action(cx.listener(|ws, action: &MoveToTrash, window, cx| {
+                if ws.reader_relay || ws.active_reader().is_none() {
+                    ws.trash_key(window, cx);
+                } else {
+                    ws.reader_action(action, window, cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &MoveToTrashAsk, window, cx| ws.trash_asked(window, cx)))
             .on_action(cx.listener(|ws, _: &CloseTab, window, cx| {
                 if let Some(i) = ws.active {
@@ -4862,17 +5145,111 @@ impl Workspace {
             .on_action(cx.listener(|_, _: &OpenGuide, _, cx| cx.open_url(kitab_os::DOCS)))
             .on_action(cx.listener(|_, _: &OpenRepo, _, cx| cx.open_url(kitab_os::REPO)))
             .on_action(cx.listener(|_, _: &ReportIssue, _, cx| cx.open_url(kitab_os::NEW_ISSUE)))
-            .on_action(cx.listener(|ws, _: &ToggleMinimal, _, cx| ws.toggle_minimal(cx)))
-            .on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
-                for p in paths.paths() {
-                    ws.open_tab(p.clone(), window, cx);
-                }
-            }))
-            .children(title_bar)
-            .children(menu_bar)
-            .child(body)
-            .children(overlays)
-            .into_any_element()
+            .on_action(cx.listener(|ws, _: &ToggleMinimal, _, cx| ws.toggle_minimal(cx)));
+        // The shortcuts in the reading context keep working after a click
+        // on the title bar, menu bar or contents sidebar. Reader itself
+        // still owns the commands; these only relay from the window.
+        let root = reader_action!(root, NextPage);
+        let root = reader_action!(root, PrevPage);
+        let root = reader_action!(root, PageRight);
+        let root = reader_action!(root, PageLeft);
+        let root = reader_action!(root, FirstPage);
+        let root = reader_action!(root, LastPage);
+        let root = reader_action!(root, GoToPage);
+        let root = reader_action!(root, Find);
+        let root = reader_action!(root, SaveCopyWithMarks);
+        let root = reader_action!(root, PdfPassword);
+        let root = reader_action!(root, SignPdf);
+        let root = reader_action!(root, PageTools);
+        let root = reader_action!(root, ExtractPages);
+        let root = reader_action!(root, CompressPdf);
+        let root = reader_action!(root, ExportMarkdown);
+        let root = reader_action!(root, ExportText);
+        let root = reader_action!(root, SaveAsPdf);
+        let root = reader_action!(root, MoveToTrashAsk);
+        let root = reader_action!(root, Print);
+        let root = reader_action!(root, FindNext);
+        let root = reader_action!(root, FindPrev);
+        let root = reader_action!(root, ToggleEdit);
+        let root = reader_action!(root, Copy);
+        let root = reader_action!(root, SelectAll);
+        let root = reader_action!(root, Cut);
+        let root = reader_action!(root, Paste);
+        let root = reader_action!(root, ToggleMarkup);
+        let root = reader_action!(root, HighlightSelection);
+        let root = reader_action!(root, ToggleBookmark);
+        let root = reader_action!(root, MarkupUndo);
+        let root = reader_action!(root, MarkupRedo);
+        let root = reader_action!(root, SaveMarks);
+        let root = reader_action!(root, ReadAloud);
+        let root = reader_action!(root, StopReading);
+        let root = reader_action!(root, ScrollDown);
+        let root = reader_action!(root, ScrollUp);
+        let root = reader_action!(root, ScreenDown);
+        let root = reader_action!(root, ScreenUp);
+        let root = reader_action!(root, SpaceHand);
+        let root = reader_action!(root, ToggleHand);
+        let root = reader_action!(root, HistoryBack);
+        let root = reader_action!(root, HistoryForward);
+        let root = reader_action!(root, ZoomIn);
+        let root = reader_action!(root, ZoomOut);
+        let root = reader_action!(root, FitPage);
+        let root = reader_action!(root, FitWidth);
+        let root = reader_action!(root, ActualSize);
+        let root = reader_action!(root, SinglePage);
+        let root = reader_action!(root, TwoPages);
+        let root = reader_action!(root, BookView);
+        let root = reader_action!(root, RotateLeft);
+        let root = reader_action!(root, RotateRight);
+        root.on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
+            for p in paths.paths() {
+                ws.open_tab(p.clone(), window, cx);
+            }
+        }))
+        .children(title_bar)
+        .children(menu_bar)
+        .child(body)
+        .children(overlays)
+        .into_any_element()
+    }
+
+    /// Debug-only deterministic scrollbar driver for the cached outline view.
+    /// Run a debug build with `KITAB_DEBUG_TOC_SCROLL=1`; the production
+    /// scrollbar handlers use the same [`Self::notify_toc_scrolled`] path.
+    #[cfg(debug_assertions)]
+    fn debug_drive_toc_scroll(&mut self, cx: &mut Context<Self>) {
+        use std::cell::Cell;
+        use std::time::Instant;
+        thread_local! {
+            static START: Cell<Option<Instant>> = const { Cell::new(None) };
+        }
+        if std::env::var_os("KITAB_DEBUG_TOC_SCROLL").is_none() || self.toc_view.is_none() {
+            return;
+        }
+        let handle = self.toc_scroll.0.borrow().base_handle.clone();
+        let max = f32::from(handle.max_offset().height);
+        if max <= 0.5 {
+            return;
+        }
+        let started = START.with(|start| {
+            start.get().unwrap_or_else(|| {
+                let now = Instant::now();
+                start.set(Some(now));
+                now
+            })
+        });
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed > 12.0 {
+            return;
+        }
+        let cycle = elapsed.rem_euclid(4.0);
+        let progress = if cycle < 2.0 {
+            cycle / 2.0
+        } else {
+            2.0 - (cycle - 2.0) / 2.0
+        };
+        handle.set_offset(point(px(0.0), px(-max * progress)));
+        self.notify_toc_scrolled(cx);
     }
 }
 
@@ -5002,6 +5379,49 @@ impl Workspace {
             Some(r) => window.focus(&r.focus_handle(cx)),
             None => window.focus(&self.focus),
         }
+    }
+
+    /// Reader key bindings must not depend on where the last click landed.
+    /// Relay a reader command from the window to the reader's own handler,
+    /// leaving text fields and modal overlays to their own key contexts.
+    fn reader_action<A: gpui::Action>(
+        &mut self,
+        action: &A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reader_relay {
+            return;
+        }
+        let Some(reader) = self.active_reader().cloned() else {
+            return;
+        };
+        let focus = reader.read(cx).focus_handle(cx);
+        self.reader_relay = true;
+        window.focus(&focus);
+        focus.dispatch_action(action, window, cx);
+        self.reader_relay = false;
+        cx.notify();
+    }
+
+    /// Whether no modal owns the keyboard right now.
+    fn reader_keys_free(&self) -> bool {
+        self.active_reader().is_some()
+            && self.settings.is_none()
+            && self.settings_closing.is_none()
+            && self.menu.is_none()
+            && self.menu_closing.is_none()
+            && self.palette.is_none()
+            && self.print.is_none()
+            && self.password.is_none()
+            && self.page_tools.is_none()
+            && self.arrange.is_none()
+            && self.sign.sheet.is_none()
+            && self.sign.plan.is_none()
+            && self.sign.confirm.is_none()
+            && self.tools.extract.is_none()
+            && self.tools.combine.is_none()
+            && self.tools.save.is_none()
     }
 
     /// Settings › Reading › Default app: register the file types for this
@@ -7978,6 +8398,76 @@ mod pin_tests {
             ("Part", Some(1), Some("u"), true)
         );
         assert!(row.children.is_empty());
+    }
+
+    #[test]
+    fn long_contents_get_a_scrollbar_thumb_that_reaches_both_ends() {
+        use gpui::{Bounds, point, px, size};
+        let bounds = Bounds::new(point(px(100.0), px(200.0)), size(px(300.0), px(500.0)));
+        // 500 px visible, 1500 px total: the thumb is a third of the 492 px
+        // track and starts/ends 4 px inside the visible list.
+        let (_, track, top, thumb, thumb_top) =
+            super::toc_scrollbar_geometry(1000.0, 0.0, bounds).unwrap();
+        assert!((track - 492.0).abs() < 0.01);
+        assert!((top - 204.0).abs() < 0.01);
+        assert!((thumb - 164.0).abs() < 0.01);
+        assert!((thumb_top - 204.0).abs() < 0.01);
+        let (_, _, _, _, bottom_top) =
+            super::toc_scrollbar_geometry(1000.0, -1000.0, bounds).unwrap();
+        assert!((bottom_top - (top + track - thumb)).abs() < 0.01);
+        // A very long outline keeps a usable, minimum-size thumb.
+        let (_, _, _, tiny, tiny_top) =
+            super::toc_scrollbar_geometry(100_000.0, 0.0, bounds).unwrap();
+        assert_eq!(tiny, 28.0);
+        assert!((tiny_top - top).abs() < 0.01);
+        // Short outlines and tiny views never paint or accept a drag.
+        assert!(super::toc_scrollbar_geometry(0.0, 0.0, bounds).is_none());
+        let short = Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(8.0)));
+        assert!(super::toc_scrollbar_geometry(100.0, 0.0, short).is_none());
+    }
+
+    #[test]
+    fn dragging_the_contents_thumb_preserves_the_grab_point_and_follows_the_pointer() {
+        let track_top = 204.0;
+        let track = 492.0;
+        let thumb = 164.0;
+        let max = 1000.0;
+        let travel = track - thumb;
+        // Grab 40 px into the thumb at 35 % down the list: pressing must
+        // not jump, and moving the pointer 20 px moves the scrollbar by
+        // 20 / travel of the whole outline.
+        let start_progress = 0.35;
+        let start_top = track_top + travel * start_progress;
+        let pointer = start_top + 40.0;
+        let grab = pointer - start_top;
+        let at_down = super::toc_scrollbar_offset(pointer, track_top, track, thumb, grab, max);
+        assert!((at_down + max * start_progress).abs() < 0.02, "{at_down}");
+        let moved = super::toc_scrollbar_offset(pointer + 82.0, track_top, track, thumb, grab, max);
+        assert!(
+            (moved + max * (start_progress + 0.25)).abs() < 0.02,
+            "{moved}"
+        );
+        // Dragging beyond either end clamps to the exact start/end.
+        let high =
+            super::toc_scrollbar_offset(track_top - 1000.0, track_top, track, thumb, grab, max);
+        let low = super::toc_scrollbar_offset(
+            track_top + track + 1000.0,
+            track_top,
+            track,
+            thumb,
+            grab,
+            max,
+        );
+        assert_eq!((high, low), (0.0, -max));
+        // Clicking beside the thumb centres it on the pointer.
+        let click_y = track_top + travel * 0.6 + thumb / 2.0;
+        let clicked =
+            super::toc_scrollbar_offset(click_y, track_top, track, thumb, thumb / 2.0, max);
+        let centre_after = track_top + (-clicked / max) * travel + thumb / 2.0;
+        assert!(
+            (centre_after - click_y).abs() < 0.02,
+            "{centre_after} vs {click_y}"
+        );
     }
 
     #[test]

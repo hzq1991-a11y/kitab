@@ -114,6 +114,17 @@ pub trait DocEngine: Send + Sync + 'static {
         let _ = style;
         self.open(path, password)
     }
+    /// Open with the reader's current "keep files unlocked" choice. Engines
+    /// that cannot release the file keep their ordinary behaviour.
+    fn open_styled_released(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        style: kitab_core::BookStyle,
+        _release_file: bool,
+    ) -> Result<(DocHandle, DocInfo), OpenError> {
+        self.open_styled(path, password, style)
+    }
     /// `Ok(None)` when the request's generation is stale.
     fn render(&self, doc: DocHandle, req: RenderRequest) -> Result<Option<Bitmap>, String>;
     /// [`DocEngine::render`], skipped (`Ok(None)`) if `wanted` returns false

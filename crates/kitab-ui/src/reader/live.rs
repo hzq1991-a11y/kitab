@@ -20,6 +20,20 @@ const EVERY: Duration = Duration::from_secs(1);
 const MAX_BYTES: u64 = 64 << 20;
 
 impl Reader {
+    /// Apply a changed "Keep files unlocked" setting to a PDF that is already
+    /// showing. The normal live reload keeps the place and swaps the document
+    /// between an in-memory snapshot and an ordinary file-backed open.
+    pub fn apply_file_access_mode(&mut self, cx: &mut Context<Self>) {
+        if self.status != Status::Open
+            || self.md.is_some()
+            || !self.is_pdf()
+            || self.open_unlocked == Style::get(cx).keep_files_unlocked
+        {
+            return;
+        }
+        let _ = self.reload_from_disk(cx);
+    }
+
     /// The workspace says whether this tab is the one showing.
     pub fn set_watched(&mut self, on: bool, cx: &mut Context<Self>) {
         if on == self.watched {

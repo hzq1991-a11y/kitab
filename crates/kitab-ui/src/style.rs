@@ -57,6 +57,8 @@ pub struct Style {
     pub scroll_bar: bool,
     /// It shows only while the pages move, then fades out.
     pub scroll_bar_fade: bool,
+    /// Read PDFs from memory instead of holding the file open.
+    pub keep_files_unlocked: bool,
     /// Blank-page drags pan; text drags still select (opt-in).
     pub smart_pan_select: bool,
     pub smooth_scroll: bool,
@@ -230,6 +232,7 @@ impl Style {
             status_items: s.status_items,
             scroll_bar: s.scroll_bar,
             scroll_bar_fade: s.scroll_bar_fade,
+            keep_files_unlocked: s.keep_files_unlocked,
             smart_pan_select: s.smart_pan_select,
             smooth_scroll: s.smooth_scroll,
             infinite_zoom: s.infinite_zoom,
@@ -354,6 +357,7 @@ impl Style {
             status_items: self.status_items,
             scroll_bar: self.scroll_bar,
             scroll_bar_fade: self.scroll_bar_fade,
+            keep_files_unlocked: self.keep_files_unlocked,
             smart_pan_select: self.smart_pan_select,
             smooth_scroll: self.smooth_scroll,
             infinite_zoom: self.infinite_zoom,
@@ -556,7 +560,10 @@ mod tests {
             (9000.0, TAB_WIDTH_MAX),
             (f32::NAN, TAB_WIDTH_DEFAULT),
         ] {
-            let settings = Settings { tab_width: width, ..Settings::default() };
+            let settings = Settings {
+                tab_width: width,
+                ..Settings::default()
+            };
             let theme = kitab_theme::builtin("dark").expect("a built-in theme");
             let mut st = Style::from_settings(theme, &settings);
             assert_eq!(st.tab_width, expected);

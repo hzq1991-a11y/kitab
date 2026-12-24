@@ -835,6 +835,22 @@ fn reading(ws: &WeakEntity<Workspace>, st: &Style) -> AnyElement {
         ))
         .child(group("Page corners", None, corner_cards, st))
         .child(group(
+            "Keep files unlocked",
+            Some("Read PDFs from a snapshot in memory instead of keeping the file open, so other programs can replace or delete them. A changed file reloads automatically while its tab is showing and keeps your place. Applies to open PDFs right away. PDFs up to 512 MB use memory in proportion to their size."),
+            well_row(
+                "Keep files unlocked",
+                "The file is read once and closed. Changes saved to disk appear automatically when this tab is showing.",
+                switch(
+                    "keep-files-unlocked",
+                    st.keep_files_unlocked,
+                    st,
+                    change(ws, |s: &mut Style| s.keep_files_unlocked = !s.keep_files_unlocked),
+                ),
+                st,
+            ),
+            st,
+        ))
+        .child(group(
             "Scroll bar",
             Some("Along the right edge of the pages: drag it, or click beside the thumb to jump there."),
             well_row(

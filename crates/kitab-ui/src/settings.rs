@@ -788,6 +788,9 @@ pub struct Settings {
     /// The scroll bar shows only while the pages move (or the pointer is on
     /// it), and fades out once they stop (GitHub #22).
     pub scroll_bar_fade: bool,
+    /// Read PDFs from a snapshot in memory instead of keeping the file open:
+    /// other programs can replace or delete the file, and Kitab reloads it.
+    pub keep_files_unlocked: bool,
     /// Blank-page drags pan; drags over text continue to select (opt-in).
     pub smart_pan_select: bool,
     /// The mouse wheel and the keys glide to where they scroll, instead of
@@ -969,6 +972,7 @@ impl Default for Settings {
             status_items: StatusItems::default(),
             scroll_bar: true,
             scroll_bar_fade: false,
+            keep_files_unlocked: false,
             smart_pan_select: false,
             smooth_scroll: true,
             infinite_zoom: false,
@@ -1070,6 +1074,7 @@ struct File {
     title_items: TitleItems,
     scroll_bar: bool,
     scroll_bar_fade: bool,
+    keep_files_unlocked: bool,
     #[serde(default)]
     smart_pan_select: bool,
     smooth_scroll: bool,
@@ -1251,6 +1256,7 @@ impl From<Settings> for File {
             title_items: s.toolbar.to_items().1,
             scroll_bar: s.scroll_bar,
             scroll_bar_fade: s.scroll_bar_fade,
+            keep_files_unlocked: s.keep_files_unlocked,
             smart_pan_select: s.smart_pan_select,
             smooth_scroll: s.smooth_scroll,
             infinite_zoom: s.infinite_zoom,
@@ -1348,6 +1354,7 @@ impl Settings {
             status_items: f.status_items,
             scroll_bar: f.scroll_bar,
             scroll_bar_fade: f.scroll_bar_fade,
+            keep_files_unlocked: f.keep_files_unlocked,
             smart_pan_select: f.smart_pan_select,
             smooth_scroll: f.smooth_scroll,
             infinite_zoom: f.infinite_zoom,
@@ -1506,6 +1513,7 @@ mod tests {
             },
             scroll_bar: false,
             scroll_bar_fade: true,
+            keep_files_unlocked: true,
             smart_pan_select: true,
             smooth_scroll: false,
             infinite_zoom: true,

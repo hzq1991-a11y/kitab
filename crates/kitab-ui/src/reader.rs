@@ -60,8 +60,8 @@ mod mermaid;
 pub(crate) use mermaid::draw as draw_mermaid;
 mod pages;
 mod park;
-mod pointer;
 mod place_sig;
+mod pointer;
 mod present;
 mod raster;
 mod scrollbar;
@@ -119,6 +119,18 @@ fn zoom_factor_for_scroll_pixels(dy: f32) -> f32 {
 
 fn zoom_scaled(current: f32, factor: f32) -> f32 {
     (current * factor).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// A typed percentage (for example `"125"` or `"87.5"`), as a custom zoom
+/// factor. Empty or non-finite input applies nothing; values outside 10–640 %
+/// use the nearest supported zoom.
+fn zoom_factor_from_percent(text: &str) -> Option<f32> {
+    let percent = text
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|p| p.is_finite() && *p > 0.0)?;
+    Some((percent / 100.0).clamp(ZOOM_MIN, ZOOM_MAX))
 }
 
 /// Exponential interpolation is zoom-invariant: a factor from 100 % to 125 %
@@ -480,8 +492,8 @@ mod zoom_idempotent_tests {
 #[cfg(test)]
 mod continuous_zoom_tests {
     use super::{
-        ZOOM_BUTTON_FACTOR, ZOOM_MAX, ZOOM_MIN, zoom_factor_for_scroll_pixels, zoom_glide_next,
-        zoom_scaled,
+        ZOOM_BUTTON_FACTOR, ZOOM_MAX, ZOOM_MIN, zoom_factor_for_scroll_pixels,
+        zoom_factor_from_percent, zoom_glide_next, zoom_scaled,
     };
 
     fn close(a: f32, b: f32) -> bool {
@@ -500,6 +512,23 @@ mod continuous_zoom_tests {
         assert_ne!(zoom_scaled(a, notch), a);
         assert_eq!(zoom_scaled(1.0, 1000.0), ZOOM_MAX);
         assert_eq!(zoom_scaled(1.0, 0.0001), ZOOM_MIN);
+    }
+
+    #[test]
+    fn a_typed_zoom_percentage_is_parsed_and_bounded() {
+        assert_eq!(zoom_factor_from_percent("125"), Some(1.25));
+        assert_eq!(zoom_factor_from_percent("  87.5 "), Some(0.875));
+        assert_eq!(zoom_factor_from_percent("20.0"), Some(0.2));
+        assert_eq!(zoom_factor_from_percent("640"), Some(ZOOM_MAX));
+        // Positive out-of-range values select the nearest supported zoom
+        // rather than failing silently.
+        assert_eq!(zoom_factor_from_percent("5"), Some(ZOOM_MIN));
+        assert_eq!(zoom_factor_from_percent("9999"), Some(ZOOM_MAX));
+        for invalid in [
+            "", "  ", "NaN", "infinity", "-1", "0", "abc", "12abc", "100%",
+        ] {
+            assert_eq!(zoom_factor_from_percent(invalid), None, "{invalid:?}");
+        }
     }
 
     #[test]
@@ -546,11 +575,18 @@ pub enum Status {
 pub enum ReaderEvent {
     /// User intent, sent before scrolling or changing the reading destination.
     /// Host-driven restore/jump methods do not emit this event.
-    UserNavigation { reading: bool },
+    UserNavigation {
+        reading: bool,
+    },
     /// An ordinary printed-page click handed to an embedded host for source sync.
-    SourceClick { point: Point<Pixels> },
+    SourceClick {
+        point: Point<Pixels>,
+    },
     /// A Markdown file link, retaining its optional anchor for the destination.
-    OpenLink { path: PathBuf, fragment: Option<String> },
+    OpenLink {
+        path: PathBuf,
+        fragment: Option<String>,
+    },
     Opened,
     /// The page scrolled, or a link's card opened: the workspace's Look up
     /// card closes (only one floating card at a time).
@@ -830,6 +866,11 @@ pub struct Reader {
     focus_password: bool,
     /// The field's text while it is being edited.
     page_edit: Option<String>,
+    /// The zoom percentage field in the page navigator while it is edited.
+    zoom_edit: Option<String>,
+    /// The first typed digit replaces the current percentage.
+    zoom_edit_fresh: bool,
+    zoom_focus: FocusHandle,
     /// The scrubber track's bounds from the last frame, for clicks and drags.
     track: Rc<Cell<Option<Bounds<Pixels>>>>,
     dragging: bool,
@@ -969,6 +1010,9 @@ pub struct Reader {
     present_pending: bool,
     /// This is the tab showing (Markdown live reload looks at its file).
     watched: bool,
+    /// The open fixed PDF was read from an in-memory snapshot, so changing
+    /// that setting for the showing tab can release or reacquire its file.
+    open_unlocked: bool,
     /// A footnote shown beside its mark.
     note: Option<footnote::NotePop>,
     /// A right-clicked link's destination, shown without going (#36).
@@ -1152,10 +1196,16 @@ impl Reader {
         // must leave shortcuts and any focused input on the visible tab.
         let focus = cx.focus_handle();
         let page_focus = cx.focus_handle();
+        let zoom_focus = cx.focus_handle();
         // Clicking away from the page field cancels the edit.
         let (find_field, find_sub) = find::new_field(window, cx);
         let blur = cx.on_blur(&page_focus, window, |r, _, cx| {
             r.page_edit = None;
+            cx.notify();
+        });
+        let zoom_blur = cx.on_blur(&zoom_focus, window, |r, _, cx| {
+            r.zoom_edit = None;
+            r.zoom_edit_fresh = false;
             cx.notify();
         });
         engine.set_image_render_settings(Style::get(cx).image_render);
@@ -1194,6 +1244,9 @@ impl Reader {
             password_focus: cx.focus_handle(),
             focus_password: false,
             page_edit: None,
+            zoom_edit: None,
+            zoom_edit_fresh: false,
+            zoom_focus,
             track: Rc::new(Cell::new(None)),
             dragging: false,
             bar: Rc::new(Cell::new(None)),
@@ -1209,7 +1262,7 @@ impl Reader {
             autoscroll: None,
             back: Vec::new(),
             forward: Vec::new(),
-            _subs: vec![blur, find_sub],
+            _subs: vec![blur, zoom_blur, find_sub],
             visible: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             trace: std::env::var_os("KITAB_TRACE_RENDER").is_some(),
             blank_since: std::collections::HashMap::new(),
@@ -1263,6 +1316,7 @@ impl Reader {
             present: None,
             present_pending: false,
             watched: false,
+            open_unlocked: false,
             note: None,
             link_preview: None,
             back_hint: None,
@@ -1441,6 +1495,7 @@ impl Reader {
         let library = self.library.clone();
         let mark = self.recent_mark.opening();
         let style = Self::book_style(cx);
+        let keep_files_unlocked = Style::get(cx).keep_files_unlocked;
         self.opened_style = style;
         let path = self.path.clone();
         let tried = password.clone();
@@ -1448,7 +1503,12 @@ impl Reader {
             let (result, saved) = cx
                 .background_spawn(async move {
                     kitab_os::trace::mark("reader: open");
-                    let result = engine.open_styled(&path, password.as_deref(), style);
+                    let result = engine.open_styled_released(
+                        &path,
+                        password.as_deref(),
+                        style,
+                        keep_files_unlocked,
+                    );
                     kitab_os::trace::mark("reader: opened");
                     // Per-file memory (PLAN.md Phase 1): ask the library while still off the UI thread.
                     let saved = result
@@ -1458,9 +1518,14 @@ impl Reader {
                     (result, saved)
                 })
                 .await;
+            let opened_unlocked = keep_files_unlocked
+                && result
+                    .as_ref()
+                    .is_ok_and(|(_, info)| info.format == kitab_core::Format::Pdf);
             let _ = this.update(cx, |this, cx| {
                 this.restore = saved;
                 if result.is_ok() {
+                    this.open_unlocked = opened_unlocked;
                     if this.recent_mark.opened(mark) {
                         this.library.mark_opened(&this.path);
                     }
@@ -2408,9 +2473,7 @@ impl Reader {
             .is_some_and(|seen| seen.elapsed() < Duration::from_millis(300));
         self.pending_anchor
             .filter(|anchor| {
-                burst
-                    && (anchor.across - across).abs() < 1.0
-                    && (anchor.down - down).abs() < 1.0
+                burst && (anchor.across - across).abs() < 1.0 && (anchor.down - down).abs() < 1.0
             })
             .unwrap_or_else(|| {
                 let (page, point_pt) = self.spot_at(down);
@@ -2999,6 +3062,73 @@ impl Reader {
     fn cancel_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page_edit = None;
         window.focus(&self.focus);
+        cx.notify();
+    }
+
+    // ── editable zoom percentage (page navigator) ──
+
+    /// Click the zoom percentage to type a new one (10–640 %).
+    pub(super) fn edit_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status != Status::Open || self.is_book() || self.present.is_some() {
+            return;
+        }
+        self.zoom_edit = Some(self.zoom_percent().to_string());
+        self.zoom_edit_fresh = true;
+        window.focus(&self.zoom_focus);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_edit_fresh = false;
+        let factor = self
+            .zoom_edit
+            .take()
+            .as_deref()
+            .and_then(zoom_factor_from_percent);
+        if let Some(factor) = factor
+            && self.status == Status::Open
+            && !self.is_book()
+            && self.present.is_none()
+        {
+            cx.emit(ReaderEvent::UserNavigation { reading: true });
+            self.cancel_zoom_glide();
+            self.cancel_zoom_gesture();
+            self.apply_zoom_with_anchor(ZoomMode::Custom(factor), None, None, cx);
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_edit = None;
+        self.zoom_edit_fresh = false;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    /// Keys in the zoom percentage field. Digits and one decimal point are
+    /// accepted; the first digit replaces the current percentage.
+    fn on_key_zoom(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.zoom_edit.as_mut() else {
+            return;
+        };
+        let k = &e.keystroke;
+        if k.key == "backspace" {
+            text.pop();
+            self.zoom_edit_fresh = false;
+        } else if let Some(ch) = k.key_char.as_ref() {
+            let ok = ch.chars().all(|c| c.is_ascii_digit() || c == '.');
+            if !k.modifiers.control && !k.modifiers.alt && ok && text.len() < 8 {
+                if self.zoom_edit_fresh {
+                    text.clear();
+                    self.zoom_edit_fresh = false;
+                }
+                if ch != "." || !text.contains('.') {
+                    text.push_str(ch);
+                }
+            }
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -3792,9 +3922,9 @@ impl Reader {
         };
         // The next page is always ready before it scrolls in: rendering it
         // only once scrolling began showed it soft, then sharp (flicker).
-        let neighbour_handoff = self.zoom_prefetch_until.is_some_and(|until| {
-            std::time::Instant::now() < until
-        });
+        let neighbour_handoff = self
+            .zoom_prefetch_until
+            .is_some_and(|until| std::time::Instant::now() < until);
         if ahead < self.page_count() && !zooming && !neighbour_handoff {
             let ppt_ahead = self.px_per_pt(ahead);
             let size_ahead = self.page_size(ahead);
@@ -3827,14 +3957,29 @@ impl Reader {
             Vec::new()
         };
         let frame = self.turn.clone();
+        // Before a fixed page's first bitmap arrives it is painted on plain
+        // white paper. That is invisible while the window is still cloaked,
+        // but if a slow first render outlasts the reveal timeout (or any later
+        // cache miss is slow) a white sheet looks like a blank page. Use a
+        // quiet, themed loading surface until there is something to show.
+        let waiting_for_page = image.is_none()
+            && !self.is_book()
+            && self.cache.any_for_page(ix as u32, self.rotation).is_none();
+        if waiting_for_page && self.trace {
+            self.blank_since
+                .entry(ix as u32)
+                .or_insert_with(std::time::Instant::now);
+        }
         let sheet = div()
             .w(px(w))
             .h(px(h))
             .flex_none()
-            // Paper before the bitmap arrives; the page's own colour once it has.
             // A book is printed on the theme's surface (its pages are
-            // rendered on it too); everything else on white paper.
-            .bg(if self.is_book() {
+            // rendered on it too). A fixed page waiting for its picture uses
+            // the desk colour instead of looking blank white.
+            .bg(if waiting_for_page {
+                st.c(|c| c.desk)
+            } else if self.is_book() {
                 st.c(|c| c.bg)
             } else {
                 self.paper(cx)
@@ -3849,7 +3994,11 @@ impl Reader {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |r, e: &MouseDownEvent, window, cx| {
-                    if r.hand_off_source_click(e.position, e.modifiers.control || e.modifiers.platform, cx) {
+                    if r.hand_off_source_click(
+                        e.position,
+                        e.modifiers.control || e.modifiers.platform,
+                        cx,
+                    ) {
                         return;
                     }
                     if r.classify_hit(e.position) == ReaderHit::Link {
@@ -3923,11 +4072,19 @@ impl Reader {
                 .h(px(h))
             }))
             .when(self.is_pdf() && self.present.is_none(), |d| {
-                d.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    if bounds.intersects(&window.content_mask().bounds) {
-                        frame.borrow_mut().record(bounds, image, radius);
-                    }
-                }).absolute().inset_0().size_full())
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            if bounds.intersects(&window.content_mask().bounds) {
+                                frame.borrow_mut().record(bounds, image, radius);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
             })
             .children(self.markup_overlay(ix, ppt))
             .children(self.note_pins(ix, ppt, &st, cx))
@@ -3940,7 +4097,31 @@ impl Reader {
             .child(self.page_cursor_layer(ix, ppt, st.smart_pan_select, cx))
             .children(self.link_marks(ix, ppt, &st, cx))
             .children(self.select_layer(ix, ppt, &st, cx))
-            .children(self.form_layer(ix, ppt, &st, cx));
+            .children(self.form_layer(ix, ppt, &st, cx))
+            .when(waiting_for_page, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg()
+                                .path(icon("book"))
+                                .size(px(28.0))
+                                .text_color(st.ca(|c| c.muted, 0.42)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(st.ca(|c| c.muted, 0.86))
+                                .child(crate::i18n::tr("Preparing page…")),
+                        ),
+                )
+            });
         sheet.into_any_element()
     }
 
@@ -4492,7 +4673,10 @@ impl Reader {
             let top = self.list.logical_scroll_top().item_ix;
             if self.is_pdf() {
                 let moved = top != self.last_top;
-                let remaining = self.turn.borrow_mut().begin(moved, std::time::Instant::now(), window);
+                let remaining =
+                    self.turn
+                        .borrow_mut()
+                        .begin(moved, std::time::Instant::now(), window);
                 if let Some(remaining) = remaining {
                     self.wake_after(remaining, cx);
                 }

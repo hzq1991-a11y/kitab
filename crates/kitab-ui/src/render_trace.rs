@@ -193,9 +193,8 @@ impl RenderTrace {
 }
 
 pub(crate) fn frame_enabled() -> bool {
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("KITAB_PDF_PIPELINE_TRACE").is_some_and(|p| !p.is_empty())
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("KITAB_PDF_PIPELINE_TRACE").is_some_and(|p| !p.is_empty()))
 }
 
 /// One actual reader view render (not each GPU compositor presentation). The
@@ -231,13 +230,7 @@ pub(crate) fn frame(
 /// is one lookup: a resident same-generation key is a hit; otherwise it is a
 /// miss, even if an identical miss is already pending. Disabled rendering only
 /// checks the cached flag and never writes or walks the cache for this counter.
-pub(crate) fn tile_lookup(
-    page: u32,
-    scale_key: u32,
-    generation: u64,
-    hits: usize,
-    misses: usize,
-) {
+pub(crate) fn tile_lookup(page: u32, scale_key: u32, generation: u64, hits: usize, misses: usize) {
     if !frame_enabled() {
         return;
     }

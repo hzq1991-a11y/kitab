@@ -453,8 +453,7 @@ impl Reader {
                 Some((unit, first)) => {
                     let chars = self.layers.chars.get(&end.0).map_or(&[][..], |c| &c[..]);
                     let span = unit_span(unit, chars, end.1);
-                    let (anchor, head) =
-                        grow_by_unit(first, ((end.0, span.0), (end.0, span.1)));
+                    let (anchor, head) = grow_by_unit(first, ((end.0, span.0), (end.0, span.1)));
                     (Some(anchor), head)
                 }
                 None => (self.select.anchor, end),

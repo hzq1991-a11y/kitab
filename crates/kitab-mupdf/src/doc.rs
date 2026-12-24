@@ -108,6 +108,49 @@ pub(crate) fn open(
     Ok((doc, info))
 }
 
+/// Open and describe a PDF from bytes already in memory. The source file is
+/// never handed to MuPDF, so opening with "keep files unlocked" leaves no
+/// handle on it after the read completes. Workers and render helpers each
+/// parse their own copy from these bytes.
+pub(crate) fn open_pdf_bytes(
+    bytes: &[u8],
+    password: Option<&str>,
+    layout: BookLayout,
+) -> Result<(OpenDoc, DocInfo), OpenError> {
+    if !layout.is_valid() {
+        return Err(failed("bad book layout"));
+    }
+    let mut pdf = PdfDocument::from_bytes(bytes).map_err(failed)?;
+    if pdf.needs_password().map_err(failed)? {
+        let Some(password) = password else {
+            return Err(OpenError::NeedsPassword);
+        };
+        if !authenticate(&mut pdf, password) {
+            return Err(OpenError::WrongPassword);
+        }
+    }
+    let handle = Handle::Pdf(pdf);
+    let count = handle.page_count().map_err(failed)?;
+    let page_count = u32::try_from(count).map_err(|_| failed("negative page count"))?;
+    if page_count > MAX_PAGES {
+        return Err(failed(format!("{page_count} pages is over the limit")));
+    }
+    if page_count == 0 {
+        return Err(failed("the document has no pages"));
+    }
+    let info = describe(&handle, Format::Pdf, page_count, false);
+    let doc = OpenDoc {
+        pdf: handle,
+        page_count,
+        format: Format::Pdf,
+        reflowable: false,
+        right_to_left: false,
+        paper: None,
+        source: None,
+    };
+    Ok((doc, info))
+}
+
 /// Open a document without describing it (no page sizes, outline or
 /// metadata): what a render helper needs, since the reader already has
 /// the description from the first open.
@@ -640,12 +683,16 @@ pub(crate) fn record(
     if doc.reflowable || !matches!(&doc.pdf, Handle::Pdf(_)) {
         return Err("display lists are only enabled for fixed PDF screen rendering".into());
     }
-    let page = doc.pdf.load_page(page_index(doc, index)?).map_err(|e| e.to_string())?;
+    let page = doc
+        .pdf
+        .load_page(page_index(doc, index)?)
+        .map_err(|e| e.to_string())?;
     let bounds = page.bounds().map_err(|e| e.to_string())?;
     let mut list = mupdf::DisplayList::new(bounds).map_err(|e| e.to_string())?;
     {
         let device = Device::from_display_list(&mut list).map_err(|e| e.to_string())?;
-        page.run_with_cookie(&device, &Matrix::IDENTITY, cookie).map_err(|e| e.to_string())?;
+        page.run_with_cookie(&device, &Matrix::IDENTITY, cookie)
+            .map_err(|e| e.to_string())?;
     }
     Ok(RecordedPage { list, bounds })
 }
@@ -655,13 +702,25 @@ pub(crate) fn replay(
     req: &RenderRequest,
     cookie: Option<&mupdf::Cookie>,
 ) -> Result<Bitmap, String> {
-    render_pixels(req, RenderMode::Screen, recorded.bounds, None, |device, ctm, area| {
-        let area = Rect::new(area.x0 as f32, area.y0 as f32, area.x1 as f32, area.y1 as f32);
-        match cookie {
-            Some(c) => recorded.list.run_with_cookie(device, ctm, area, c),
-            None => recorded.list.run(device, ctm, area),
-        }.map_err(|e| e.to_string())
-    })
+    render_pixels(
+        req,
+        RenderMode::Screen,
+        recorded.bounds,
+        None,
+        |device, ctm, area| {
+            let area = Rect::new(
+                area.x0 as f32,
+                area.y0 as f32,
+                area.x1 as f32,
+                area.y1 as f32,
+            );
+            match cookie {
+                Some(c) => recorded.list.run_with_cookie(device, ctm, area, c),
+                None => recorded.list.run(device, ctm, area),
+            }
+            .map_err(|e| e.to_string())
+        },
+    )
 }
 
 /// Render one page or tile to opaque BGRA on a worker.
@@ -675,15 +734,21 @@ pub(crate) fn render(
     if mode == RenderMode::Print && !matches!(&doc.pdf, Handle::Pdf(_)) {
         return Err("print rendering is only supported for PDFs".into());
     }
-    let page = doc.pdf.load_page(page_index(doc, req.page)?).map_err(|e| e.to_string())?;
+    let page = doc
+        .pdf
+        .load_page(page_index(doc, req.page)?)
+        .map_err(|e| e.to_string())?;
     let bounds = page.bounds().map_err(|e| e.to_string())?;
-    let paper = doc.paper.filter(|_| mode == RenderMode::Screen && doc.reflowable);
+    let paper = doc
+        .paper
+        .filter(|_| mode == RenderMode::Screen && doc.reflowable);
     render_pixels(req, mode, bounds, paper, |device, ctm, _| {
         // Both paths retain the existing View usage, including annotations.
         match cookie {
             Some(c) => page.run_with_cookie(device, ctm, c),
             None => page.run(device, ctm),
-        }.map_err(|e| e.to_string())
+        }
+        .map_err(|e| e.to_string())
     })
 }
 
